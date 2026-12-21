@@ -278,3 +278,15 @@ def test_error_is_readable(
     qtbot.waitUntil(lambda: "Não foi possível" in page.status.text(), timeout=5000)
     assert "BOVA11 não tem dado" in page.status.text()
     assert "LookupError" not in page.status.text()
+
+
+def test_benchmarks_follow_same_dates_and_contributions(fakes: None) -> None:
+    out = sim.simulate(
+        make_panel(),
+        [sim.Portfolio("A", "X", {"BOVA11": 1.0})],
+        sim.SimParams(start=pd.Timestamp("2010-01-31"), end=pd.Timestamp("2015-12-31")),
+    )
+    bench = make_panel(["CDI"])  # sem IPCA_6 na base: essa referência fica de fora
+    res = sim.simulate_benchmarks(bench, out)
+    assert set(res) == {"CDI"}
+    assert res["CDI"].metrics["final"] == pytest.approx(10_000 * 1.009**72)

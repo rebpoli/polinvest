@@ -154,6 +154,7 @@ class SimOutput:
     portfolios: list[Portfolio]
     results: dict[str, Result]  # por letra
     errors: dict[str, str] = field(default_factory=dict)  # carteira que falhou → motivo
+    benchmarks: dict[str, Result] = field(default_factory=dict)  # referência (CDI…) → resultado
 
     @property
     def ppy(self) -> int:
@@ -231,6 +232,40 @@ def simulate(panel: ReturnsPanel, portfolios: list[Portfolio], params: SimParams
         except (ValueError, KeyError, LookupError) as exc:
             errors[p.letter] = str(exc)
     return SimOutput(panel, returns, cash, inflation, params, portfolios, results, errors)
+
+
+# Referências de fundo no gráfico do patrimônio: a mesma regra de aportes aplicada a 100% em cada
+# uma (só em BRL). Chave → (nome na legenda, cor).
+BENCHMARKS: dict[str, tuple[str, str]] = {
+    "CDI": ("CDI", "#8b949e"),
+    "IPCA_6": ("IPCA + 6%", "#c9a227"),
+}
+
+
+def simulate_benchmarks(bench: ReturnsPanel, out: SimOutput) -> dict[str, Result]:
+    """Cada referência como carteira de um ativo só, nas mesmas datas, aportes e custos."""
+    results: dict[str, Result] = {}
+    idx = out.returns.index
+    for key in BENCHMARKS:
+        if key not in bench.returns.columns:
+            continue
+        r = bench.returns[[key]].reindex(idx)
+        if r[key].isna().any():  # a referência não cobre o período inteiro: fica de fora
+            continue
+        try:
+            results[key] = backtest.run(
+                r,
+                {key: 1.0},
+                rebalance=out.params.rebalance,
+                contribution=out.params.contribution,
+                periods_per_year=out.ppy,
+                cash=out.cash,
+                inflation=out.inflation,
+                cost=0.0,
+            )
+        except (ValueError, KeyError, LookupError):
+            continue
+    return results
 
 
 @dataclass
@@ -698,6 +733,7 @@ class SimulatorPage(QWidget):
         super().__init__(parent)
         self._db_path = db_path
         self._library: Callable[[], list[SavedPortfolio]] | None = None
+        self._bench_cache: dict[tuple[object, ...], ReturnsPanel] = {}
         self._yahoo = False
         self._assets: list[Asset] = []
         self._started = False
@@ -1014,6 +1050,17 @@ class SimulatorPage(QWidget):
         )
         self.log_btn.toggled.connect(lambda _c: self._draw_wealth())
         bar.addWidget(self.log_btn)
+        self.bench_btn = icons.toggle(
+            "Referências",
+            "compare",
+            "Referências ao fundo",
+            "CDI e IPCA + 6% a.a. com os mesmos aportes, em linhas finas: a carteira precisa "
+            "bater o CDI (risco zero) e, no longo prazo, um juro real decente.",
+            "Só em BRL.",
+            checked=True,
+        )
+        self.bench_btn.toggled.connect(lambda _c: self._draw_wealth())
+        bar.addWidget(self.bench_btn)
         self.readout = QLabel(" ")
         self.readout.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         bar.addWidget(self.readout, 1)
@@ -1383,6 +1430,7 @@ class SimulatorPage(QWidget):
         keys = sorted({k for p in portfolios for k in normalized(p.weights)})
         pkey = params.panel_key(keys)
         cached = self._panel_cache.get(pkey)
+        bench_cache = self._bench_cache
         db = self._db_path
         self._busy, self._rerun = True, False
         self._seq += 1
@@ -1398,7 +1446,19 @@ class SimulatorPage(QWidget):
                 progress(f"carregando {len(keys)} ativos da base local")
                 panel = load_panel_for(db, keys, params)
             progress("simulando as carteiras")
-            return panel, simulate(panel, portfolios, params)
+            out = simulate(panel, portfolios, params)
+            if params.currency == "BRL":
+                bkey = params.panel_key(list(BENCHMARKS))
+                bench = bench_cache.get(bkey)
+                try:
+                    if bench is None:
+                        bench = load_panel_for(db, list(BENCHMARKS), params)
+                        bench_cache.clear()
+                        bench_cache[bkey] = bench
+                    out.benchmarks = simulate_benchmarks(bench, out)
+                except (ValueError, LookupError):
+                    pass  # sem as referências na base: o gráfico mostra só as carteiras
+            return panel, out
 
         job = workers.Job(task, "simulador: simulando carteiras", owner=self)
         job.signals.done.connect(lambda r: self._simulated(seq, pkey, r))
@@ -1481,6 +1541,16 @@ class SimulatorPage(QWidget):
         def y_of(v: np.ndarray) -> np.ndarray:
             return np.where(v > 0, v, np.nan) if log else v
 
+        if self.bench_btn.isChecked():
+            for key, res in out.benchmarks.items():
+                label, bcolor = BENCHMARKS[key]
+                bv = res.wealth.reindex(dates).to_numpy(float)
+                item = self.plot.plot(
+                    x, y_of(bv), name=f"{label} (referência)", connect="finite",
+                    pen=pg.mkPen(bcolor, width=1.2, style=Qt.PenStyle.DotLine),
+                )  # fmt: skip
+                item.setZValue(-5)
+                series[f"{label} (ref.)"] = (res.wealth.astype(float), bcolor)
         for letter, res in out.results.items():
             color = COLORS[LETTERS.index(letter)]
             wv = res.wealth.reindex(dates).to_numpy(float)
