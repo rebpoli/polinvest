@@ -278,3 +278,43 @@ def test_scatter_accepts_frontier_without_index_zero(qtbot: QtBot) -> None:
     )  # fmt: skip
     res = opt.OptimizeResult(candidates=pd.DataFrame(), tested=3, survivors=2, frontier=fr)
     page._draw_scatter(res, Bands(vol=(0.0, 0.2), max_dd=0.3, potential=(0.0, 0.1)), [])
+
+
+def test_optimizer_universe_modes_and_subsets(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polinvest.gui import optimizer_page as page_mod
+    from polinvest.market.portfolios import Holding, PortfolioLibrary, Universe
+
+    panel = _synthetic()
+    keys = list(panel.returns.columns)
+    monkeypatch.setattr(page_mod, "_load_panel", lambda _db, ks, _b, _y: panel)
+    lib = PortfolioLibrary(None)
+    u = Universe("Meu", [Holding(k, 0.0, k, "Teste") for k in keys], {"Dois": keys[:2]})
+    lib.universes.append(u)
+    page = page_mod.OptimizerPage()
+    qtbot.addWidget(page)
+    page.set_library(lib)
+    assert page.universe_combo.count() == 2  # padrão do sistema + o salvo
+    page.select_universe(u.id)
+    assert page.selected_keys() == keys
+    assert not page.universe_list.isEnabled()  # modo "melhor subconjunto": usa todos
+    page.mode_subset.setChecked(True)
+    assert page.universe_list.isEnabled() and page.subset_box.isVisibleTo(page)
+    page.subset_combo.setCurrentIndex(1)
+    page._apply_subset()
+    assert page.selected_keys() == keys[:2]
+    saved: list[tuple[str, str, list[str]]] = []
+    page.save_subset.connect(lambda uid, name, ks: saved.append((uid, name, ks)))
+    monkeypatch.setattr(page_mod.QInputDialog, "getText", lambda *_a, **_k: ("Só dois", True))
+    page._save_subset_clicked()
+    assert saved == [(u.id, "Só dois", keys[:2])]
+    page.set_bands(Bands(vol=(0.0, 0.5), max_dd=0.6, potential=(-0.5, 0.5), k=2))
+    page.run_sync()
+    got: list[str] = []
+    page.approved.connect(lambda _w, _n, notes, uid: got.extend([notes, uid]))
+    page.table.selectRow(sum(1 for r in page.rows if r["_compare"]))
+    page.approve_selected()
+    assert got[1] == u.id and "universo “Meu”, subconjunto escolhido" in got[0]
+    page.mode_best.setChecked(True)
+    assert page.selected_keys() == keys

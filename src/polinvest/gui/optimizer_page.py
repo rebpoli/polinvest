@@ -33,12 +33,14 @@ from PySide6.QtWidgets import (
     QGraphicsRectItem,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QSplitter,
     QTableView,
@@ -177,7 +179,6 @@ class CandidatesModel(QAbstractTableModel):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[dict[str, Any]] = []
-        self._library: Any = None
         self.bands: Bands | None = None
 
     def refresh_row(self, i: int) -> None:
@@ -303,7 +304,8 @@ class OptimizerPage(QWidget):
     """Otimizador em grade: universo, simplicidade (k), objetivo → candidatas e diagnósticos."""
 
     send_to_simulator = Signal(dict, str)  # pesos, nome
-    approved = Signal(dict, str, str)  # pesos, nome, anotações → conjunto de carteiras
+    approved = Signal(dict, str, str, str)  # pesos, nome, anotações, id do universo
+    save_subset = Signal(str, str, list)  # id do universo, nome, chaves
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -318,6 +320,8 @@ class OptimizerPage(QWidget):
         self._job_bands: Bands = self.bands
         self.panel: Any = None
         self.rows: list[dict[str, Any]] = []
+        self.library: Any = None  # PortfolioLibrary (universos salvos), dado pela janela
+        self.universe_id = ""  # "" = padrão do sistema
         pg.setConfigOptions(antialias=True, background="#16191d", foreground="#c9d1d9")
 
         root = QHBoxLayout(self)
@@ -329,6 +333,8 @@ class OptimizerPage(QWidget):
         split.setSizes([520, 420])
         root.addWidget(split, 1)
         self._show_bands()
+        self.refresh_universes()
+        self._mode_changed()
         self._update_count()
 
     # ---------------------------------------------------------- construção
@@ -358,6 +364,45 @@ class OptimizerPage(QWidget):
         lay.addWidget(self.bands_label)
 
         lay.addWidget(self._section("Universo"))
+        self.universe_combo = QComboBox()
+        self.universe_combo.setToolTip(icons.tip(
+            "Universo",
+            "Os universos que você definiu na sessão Carteiras, ou o padrão do sistema (um ativo "
+            "por classe, com histórico longo).",
+        ))  # fmt: skip
+        self.universe_combo.activated.connect(
+            lambda _i: self.select_universe(str(self.universe_combo.currentData()))
+        )
+        lay.addWidget(self.universe_combo)
+        self.mode_best = QRadioButton("Achar o melhor subconjunto")
+        self.mode_best.setToolTip(icons.tip(
+            "Melhor subconjunto",
+            "O otimizador combina livremente os ativos do universo (até k por carteira) e mostra "
+            "as melhores combinações.",
+        ))  # fmt: skip
+        self.mode_subset = QRadioButton("Otimizar num subconjunto que eu escolho")
+        self.mode_subset.setToolTip(icons.tip(
+            "Subconjunto escolhido",
+            "Marque os ativos (ou escolha um subconjunto salvo): o otimizador só usa estes.",
+        ))  # fmt: skip
+        self.mode_best.setChecked(True)
+        self.mode_best.toggled.connect(lambda _on: self._mode_changed())
+        lay.addWidget(self.mode_best)
+        lay.addWidget(self.mode_subset)
+        subset_row = QHBoxLayout()
+        self.subset_combo = QComboBox()
+        self.subset_combo.setToolTip("Subconjuntos salvos neste universo")
+        self.subset_combo.activated.connect(lambda _i: self._apply_subset())
+        subset_row.addWidget(self.subset_combo, 1)
+        self.save_subset_btn = icons.button("", "save", "Salvar subconjunto",
+                                            "Guarda os ativos marcados com um nome, neste "
+                                            "universo.")  # fmt: skip
+        self.save_subset_btn.clicked.connect(self._save_subset_clicked)
+        subset_row.addWidget(self.save_subset_btn)
+        self.subset_box = QWidget()
+        self.subset_box.setLayout(subset_row)
+        subset_row.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.subset_box)
         self.universe_list = QListWidget()
         self.universe_list.setToolTip(icons.tip(
             "Ativos considerados",
@@ -373,16 +418,7 @@ class OptimizerPage(QWidget):
         none_b.clicked.connect(lambda: self._check_all(False))
         sel.addWidget(all_b)
         sel.addWidget(none_b)
-        self.from_button = QPushButton("De uma carteira")
-        self.from_button.setToolTip(icons.tip(
-            "Ativos de interesse de uma carteira",
-            "Marca como universo os ativos de uma das suas carteiras salvas (sessão Carteiras): "
-            "o otimizador procura os melhores pesos entre eles.",
-        ))  # fmt: skip
-        self.from_menu = QMenu(self.from_button)
-        self.from_menu.aboutToShow.connect(self._fill_from_menu)
-        self.from_button.setMenu(self.from_menu)
-        sel.addWidget(self.from_button)
+        self.sel_buttons = (all_b, none_b)
         sel.addStretch(1)
         lay.addLayout(sel)
         add = QHBoxLayout()
@@ -1004,7 +1040,7 @@ class OptimizerPage(QWidget):
             name = self._approved_name(row)
             row["_decision"] = "approved"
             row["_saved_as"] = name
-            self.approved.emit(weights, name, self._approval_notes(row))
+            self.approved.emit(weights, name, self._approval_notes(row), self.universe_id)
             self.progress_label.setText(f"✓ “{name}” foi para Carteiras.")
         self._decided(row)
 
@@ -1048,7 +1084,10 @@ class OptimizerPage(QWidget):
 
         adh = ", ".join(f"{y} anos {num(f'adh_{y}', 'pct0')}" for y in WINDOWS
                         if isinstance(row.get(f"adh_{y}"), (int, float)))  # fmt: skip
-        universe_keys = ", ".join(self.selected_keys())
+        u = self._universe()
+        where = f"universo “{u.name}”" if u is not None else "universo padrão do sistema"
+        mode = "melhor subconjunto" if self.mode_best.isChecked() else "subconjunto escolhido"
+        universe_keys = f"{where}, {mode}: " + ", ".join(self.selected_keys())
         return (
             f"Aprovada no Otimizador em {pd.Timestamp.now():%d/%m/%Y %H:%M}.\n"
             f"Perfil ({profile.nearest_label(bands)}): {bands_summary(bands)}.\n"
@@ -1058,37 +1097,90 @@ class OptimizerPage(QWidget):
             f"{num('neighbors_ok', 'pct0')}.\n"
             f"Aderência ao cone: {adh or '—'}.\n"
             f"Critério: {row.get('rank_reason') or row.get('name')}.\n"
-            f"Universo de interesse: {universe_keys}.\n"
+            f"Ativos considerados — {universe_keys}.\n"
             "Resultado histórico não é promessa."
         )
 
-    # ---------------------------------------------------------- ativos de interesse
-    def set_library(self, provider: Any) -> None:
-        """Carteiras salvas, para usar os ativos de uma delas como universo de interesse."""
-        self._library = provider
+    # ---------------------------------------------------------- universos e subconjuntos
+    def set_library(self, library: Any) -> None:
+        """Universos salvos (sessão Carteiras)."""
+        self.library = library
+        self.refresh_universes()
 
-    def _fill_from_menu(self) -> None:
-        menu = self.from_menu
-        menu.clear()
-        saved = self._library() if self._library is not None else []
-        if not saved:
-            menu.addAction("Nenhuma carteira salva ainda").setEnabled(False)
+    def refresh_universes(self) -> None:
+        combo = self.universe_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Padrão do sistema", "")
+        for u in self.library.universes if self.library is not None else []:
+            combo.addItem(f"{u.name} ({len(u.assets)} ativos)", u.id)
+        i = combo.findData(self.universe_id)
+        if i < 0:  # o universo escolhido foi apagado
+            self.universe_id = ""
+            i = 0
+        combo.setCurrentIndex(i)
+        combo.blockSignals(False)
+        self._fill_subsets()
+
+    def _universe(self) -> Any:
+        if self.library is None or not self.universe_id:
+            return None
+        return self.library.universe(self.universe_id)
+
+    def select_universe(self, uid: str) -> None:
+        """Troca o universo da lista de ativos (todos marcados)."""
+        self.universe_id = uid
+        i = self.universe_combo.findData(uid)
+        if i >= 0:
+            self.universe_combo.setCurrentIndex(i)
+        u = self._universe()
+        if u is None:
+            self.universe_id = ""
+            self._loaded_universe = True
+            self.reload_universe()
+        else:
+            from polinvest.market.universe import Asset, asset_for
+
+            assets = []
+            for h in u.assets:
+                try:
+                    a = asset_for(h.key)
+                except Exception:  # chave desconhecida: rótulo guardado no universo
+                    a = Asset(h.key, h.label or h.key, h.group or "Outros", "BRL")
+                if a.label == a.key and h.label:
+                    a = Asset(h.key, h.label, h.group or a.group, a.currency, a.proxy,
+                              a.proxy_fee, a.note)  # fmt: skip
+                assets.append(a)
+            self.assets = []
+            self._loaded_universe = True
+            self._fill_universe(assets)
+            self._check_all(True)
+        self._fill_subsets()
+        self._mode_changed()
+
+    def _fill_subsets(self) -> None:
+        u = self._universe()
+        self.subset_combo.clear()
+        self.subset_combo.addItem("Subconjuntos salvos…", None)
+        for name, keys in u.subsets.items() if u is not None else []:
+            self.subset_combo.addItem(f"{name} ({len(keys)})", keys)
+        self.subset_combo.setEnabled(u is not None and bool(u.subsets))
+        self.save_subset_btn.setEnabled(u is not None)
+
+    def _mode_changed(self) -> None:
+        best = self.mode_best.isChecked()
+        if best:
+            self._check_all(True)
+        self.universe_list.setEnabled(not best)
+        for b in self.sel_buttons:
+            b.setEnabled(not best)
+        self.subset_box.setVisible(not best)
+        self._update_count()
+
+    def _apply_subset(self) -> None:
+        keys = self.subset_combo.currentData()
+        if not isinstance(keys, list):
             return
-        for sp in saved:
-            act = menu.addAction(f"{sp.name}  ·  {len(sp.holdings)} ativos")
-            act.triggered.connect(lambda _c=False, p=sp: self.use_assets_of(p))
-
-    def use_assets_of(self, portfolio: Any) -> None:
-        """Universo de interesse = os ativos da carteira (acrescenta os que faltam na lista)."""
-        from polinvest.market.universe import Asset
-
-        keys = [h.key for h in portfolio.holdings]
-        have = {a.key for a in self.assets}
-        for h in portfolio.holdings:
-            if h.key not in have:
-                asset = Asset(h.key, h.label or h.key, h.group or "Outros", "BRL")
-                self.assets.append(asset)
-                self._add_item(asset, False)
         self.universe_list.blockSignals(True)
         for i in range(self.universe_list.count()):
             it = self.universe_list.item(i)
@@ -1096,7 +1188,15 @@ class OptimizerPage(QWidget):
             it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self.universe_list.blockSignals(False)
         self._update_count()
-        self.progress_label.setText(f"Universo: os {len(keys)} ativos de “{portfolio.name}”.")
+
+    def _save_subset_clicked(self) -> None:
+        keys = self.selected_keys()
+        if not keys or not self.universe_id:
+            return
+        name, ok = QInputDialog.getText(self, "Salvar subconjunto", "Nome do subconjunto:")
+        if ok and name.strip():
+            self.save_subset.emit(self.universe_id, name.strip(), keys)
+            self._fill_subsets()
 
     def _picked(self) -> tuple[dict[str, float], str] | None:
         row = self._selected_row()

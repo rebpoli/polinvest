@@ -121,7 +121,10 @@ class MainWindow(QMainWindow):
         self.profile.bands_changed.connect(self.optimizer.set_bands)
         self.optimizer.send_to_simulator.connect(self._to_simulator)
         self.optimizer.approved.connect(self._approve_portfolio)
-        self.optimizer.set_library(lambda: list(self.portfolios.library.items))
+        self.optimizer.set_library(self.portfolios.library)
+        self.optimizer.save_subset.connect(self.portfolios.save_subset)
+        self.portfolios.library_changed.connect(self.optimizer.refresh_universes)
+        self.portfolios.optimize_universe.connect(self._optimize_universe)
         for page in (self.portfolios, self.simulator, self.profile, self.optimizer):
             page.set_enable_yahoo(self.settings.enable_yahoo)
         self.optimizer.set_bands(self.profile.current_bands())
@@ -638,9 +641,17 @@ class MainWindow(QMainWindow):
         self.portfolios.save_from(weights, name)
         self.set_session("portfolios")
 
-    def _approve_portfolio(self, weights: dict[str, float], name: str, notes: str) -> None:
-        """Otimizador → conjunto de carteiras, sem sair da revisão das candidatas."""
-        self.portfolios.add_approved(weights, name, notes)
+    def _approve_portfolio(
+        self, weights: dict[str, float], name: str, notes: str, universe_id: str
+    ) -> None:
+        """Otimizador → carteiras do universo, sem sair da revisão das candidatas."""
+        self.portfolios.add_approved(weights, name, notes, universe_id)
+
+    def _optimize_universe(self, universe_id: str) -> None:
+        """Carteiras → Otimizador com o universo escolhido."""
+        self.optimizer.refresh_universes()
+        self.optimizer.select_universe(universe_id)
+        self.set_session("optimizer")
 
     def _to_simulator(self, weights: dict[str, float], name: str) -> None:
         """Otimizador → Simulador: a carteira escolhida vai para a simulação com aportes."""

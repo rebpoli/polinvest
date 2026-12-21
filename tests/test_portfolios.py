@@ -78,32 +78,59 @@ def _page(qtbot: QtBot, tmp_path: Path) -> PortfoliosPage:
     return page
 
 
-def test_click_mosaic_builds_portfolio_and_autosaves(qtbot: QtBot, tmp_path: Path) -> None:
+def test_default_universe_and_universe_editing(qtbot: QtBot, tmp_path: Path) -> None:
     page = _page(qtbot, tmp_path)
-    assert page.current is None
+    lib = page.library
+    assert [u.name for u in lib.universes] == ["Universo padrão"]  # criado na 1ª vez
+    u = page.new_universe("Renda fixa e bolsa")
+    assert page.universe is u and page.current is None  # editando o universo
     cat = {i.key: i for i in _items()}
-    page.toggle_item(cat["CDI"])  # sem carteira: cria uma
+    page.toggle_item(cat["CDI"])  # sem carteira aberta: clique põe/tira do universo
     page.toggle_item(cat["BOVA11"])
-    assert page.current is not None
-    assert page.picker.weights() == pytest.approx({"CDI": 0.5, "BOVA11": 0.5})
+    page.toggle_item(cat["PETR4"])
+    page.toggle_item(cat["PETR4"])
+    assert u.asset_keys() == ["CDI", "BOVA11"]
     assert page.mosaic.selected == {"CDI", "BOVA11"}
-    page.name_edit.setText("Meio a meio")
-    page.name_edit.textEdited.emit("Meio a meio")
+    again = PortfolioLibrary(tmp_path / "carteiras.json")
+    assert again.universe(u.id) is not None and again.universe(u.id).asset_keys() == [  # type: ignore[union-attr]
+        "CDI",
+        "BOVA11",
+    ]
+
+
+def test_portfolio_from_universe_autosaves(qtbot: QtBot, tmp_path: Path) -> None:
+    page = _page(qtbot, tmp_path)
+    u = page.new_universe("U")
+    cat = {i.key: i for i in _items()}
+    for k in ("CDI", "BOVA11", "IMAB"):
+        page.toggle_item(cat[k])
+    p = page.new_portfolio("Meio a meio")
+    assert p.universe_id == u.id and page.current is p
+    # "Só o universo": o mosaico mostra só os ativos do universo
+    assert {i.key for i in page.mosaic.visible_items()} == {"CDI", "BOVA11", "IMAB"}
+    page.toggle_item(cat["CDI"])
+    page.toggle_item(cat["BOVA11"])
+    assert page.picker.weights() == pytest.approx({"CDI": 0.5, "BOVA11": 0.5})
     page.save_now()
     data = json.loads((tmp_path / "carteiras.json").read_text(encoding="utf-8"))
-    saved = data["carteiras"][0]
-    assert saved["name"] == "Meio a meio"
+    saved = next(c for c in data["carteiras"] if c["name"] == "Meio a meio")
+    assert saved["universe_id"] == u.id
     assert {h["key"]: h["weight"] for h in saved["holdings"]} == pytest.approx(
         {"CDI": 0.5, "BOVA11": 0.5}
     )
-    assert saved["holdings"][0]["group"] == "Caixa"
+    # ativo de fora do universo (filtro desligado) entra na carteira e no universo
+    page.only_universe.setChecked(False)
+    page.toggle_item(cat["PETR4"])
+    assert "PETR4" in u.asset_keys()
     page.toggle_item(cat["CDI"])  # clicar de novo tira
-    assert page.picker.weights() == pytest.approx({"BOVA11": 1.0})
+    assert "CDI" not in page.picker.weights()
 
 
 def test_manual_weights_stop_auto_equal(qtbot: QtBot, tmp_path: Path) -> None:
     page = _page(qtbot, tmp_path)
+    page.new_portfolio()
     cat = {i.key: i for i in _items()}
+    page.only_universe.setChecked(False)
     page.toggle_item(cat["CDI"])
     page.toggle_item(cat["IMAB"])
     page.picker._rows[0].spin.setValue(70.0)  # o usuário mexe num peso
@@ -112,10 +139,25 @@ def test_manual_weights_stop_auto_equal(qtbot: QtBot, tmp_path: Path) -> None:
     assert page.picker.weights() == pytest.approx({"CDI": 0.7, "IMAB": 0.3, "PETR4": 0.0})
 
 
+def test_delete_universe_keeps_portfolios_as_orphans(qtbot: QtBot, tmp_path: Path) -> None:
+    page = _page(qtbot, tmp_path)
+    u = page.new_universe("Some")
+    p = page.new_portfolio("Fica")
+    page.select_universe(u.id)
+    page.delete_universe(confirm=False)
+    assert page.library.universe(u.id) is None
+    assert page.library.get(p.id) is not None
+    assert p in page.library.portfolios_of("")
+
+
 def test_list_duplicate_delete_and_simulate(qtbot: QtBot, tmp_path: Path) -> None:
     page = _page(qtbot, tmp_path)
     p = page.save_from({"CDI": 0.3, "BOVA11": 0.7}, "Otimizada #1")
     assert page.list.count() == 1 and page.current is p
+    approved = page.add_approved({"CDI": 1.0}, "Aprovada", "nota", page.universe.id)  # type: ignore[union-attr]
+    assert approved.universe_id == p.universe_id and page.list.count() == 2
+    page.library.remove(approved.id)
+    page.select(p.id)
     page.duplicate()
     assert page.list.count() == 2
     assert page.current is not None and page.current.name == "Otimizada #1 (cópia)"
