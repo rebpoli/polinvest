@@ -127,6 +127,15 @@ CREATE TABLE IF NOT EXISTS fund_stats (    -- recalculada a cada atualização (
     holders INTEGER, ret_12m DOUBLE, ret_36m_aa DOUBLE, ret_60m_aa DOUBLE, vol_12m DOUBLE,
     max_dd_36m DOUBLE, cdi_12m DOUBLE
 );
+CREATE TABLE IF NOT EXISTS fund_extrato (  -- extrato anual CVM: regras do fundo (o mais recente)
+    fund_id VARCHAR PRIMARY KEY, date DATE, condominio VARCHAR, dias_resgate DOUBLE,
+    dias_conversao DOUBLE, carencia DOUBLE, tipo_dia VARCHAR, taxa_adm DOUBLE, taxa_perf VARCHAR,
+    aplic_min DOUBLE, cred_priv BOOLEAN, max_cred_priv DOUBLE, exterior BOOLEAN, max_exterior DOUBLE
+);
+CREATE TABLE IF NOT EXISTS fund_override (  -- ajustes manuais da classificação efetiva
+    fund_id VARCHAR NOT NULL, field VARCHAR NOT NULL, value VARCHAR NOT NULL, updated_at TIMESTAMPTZ,
+    PRIMARY KEY (fund_id, field)
+);
 CREATE TABLE IF NOT EXISTS b3_files (
     name         VARCHAR PRIMARY KEY,   -- ex.: A2024, D18122026
     rows         BIGINT NOT NULL,
@@ -568,8 +577,17 @@ class DataStore:
     def fund_info(self, fund_id: str) -> dict[str, object]:
         """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
         out: dict[str, object] = {}
-        for table in ("fund_registry", "fund_lamina", "fund_stats"):
-            cur = self.con.execute(f"SELECT * FROM {table} WHERE fund_id = ?", [fund_id])
+        tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato"]
+        if self._run(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
+        )[0][0]:
+            tables.append("fund_rating")
+        for table in tables:
+            base = fund_id.split("-")[0]  # subclasse herda cadastro, lâmina e extrato da classe
+            cur = self.con.execute(
+                f"SELECT * FROM {table} WHERE fund_id IN (?, ?) ORDER BY fund_id = ? DESC LIMIT 1",
+                [fund_id, base, fund_id],
+            )
             row = cur.fetchone()
             if row is not None:
                 cols = [d[0] for d in cur.description or []]
@@ -577,31 +595,103 @@ class DataStore:
                     out[f"{table.removeprefix('fund_')}.{c}"] = v
         return out
 
-    def funds_table(self) -> pd.DataFrame:
-        """Fundos ativos com cadastro, lâmina e estatísticas (tela Fundos)."""
+    def upsert_fund_extrato(self, frame: pd.DataFrame) -> None:
+        """Mantém o extrato mais recente de cada fundo."""
+        self.con.register("incoming_ext", frame)
+        try:
+            self._run(
+                "INSERT OR REPLACE INTO fund_extrato SELECT i.* FROM incoming_ext i "
+                "LEFT JOIN fund_extrato e USING (fund_id) WHERE e.date IS NULL OR i.date >= e.date"
+            )
+        finally:
+            self.con.unregister("incoming_ext")
+
+    def _funds_base(self) -> pd.DataFrame:
+        """Fundos ativos (sem exclusivos, exceto previdência) com cadastro, lâmina, extrato e números."""
         from polinvest.data.sources.cvm import PREV_PATTERN
 
-        return self.con.execute(
-            """
-            SELECT s.fund_id, coalesce(r.name, l.fantasy_name, s.fund_id) AS name,
-                   coalesce(r.classe_anbima, r.classe, '') AS classe, coalesce(nullif(r.gestor, ''), r.administrador, '') AS gestor,
+        return (
+            self.con.execute(
+                """
+            SELECT s.fund_id,
+                   coalesce(r.name, l.fantasy_name, s.fund_id)
+                       || CASE WHEN contains(s.fund_id, '-') THEN ' (subclasse ' || split_part(s.fund_id, '-', 2) || ')'
+                               ELSE '' END AS name,
+                   coalesce(r.classe_anbima, r.classe, '') AS classe,
+                   coalesce(nullif(r.gestor, ''), r.administrador, '') AS gestor,
                    CASE WHEN prev THEN 'Previdência (via plano PGBL/VGBL)' ELSE coalesce(r.publico, '') END
                        AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
-                   s.pl, s.holders, coalesce(l.taxa_adm, r.taxa_adm) AS taxa_adm, l.risco, l.aplic_min,
-                   l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS dias_resgate,
+                   s.pl, s.holders,
+                   coalesce(l.taxa_adm, e.taxa_adm, r.taxa_adm) AS taxa_adm,
+                   CASE WHEN l.taxa_adm IS NOT NULL THEN 'lâmina'
+                        WHEN e.taxa_adm IS NOT NULL THEN 'extrato ' || strftime(e.date, '%m/%Y')
+                        WHEN r.taxa_adm IS NOT NULL THEN 'cadastro antigo' END AS taxa_src,
+                   coalesce(l.taxa_perf, e.taxa_perf, r.taxa_perf) AS taxa_perf,
+                   l.risco AS risco_lamina, coalesce(l.aplic_min, e.aplic_min) AS aplic_min,
+                   coalesce(e.condominio, r.condominio, '') AS condominio,
+                   e.dias_resgate AS ext_dias, e.tipo_dia AS ext_tipo_dia, e.date AS ext_date,
+                   e.carencia, l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS lam_dias,
                    s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
                    s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
             FROM fund_stats s
             LEFT JOIN (
                 SELECT *, (regexp_matches(upper(name), $prev) OR classe_anbima ILIKE 'previd%') AS prev
                 FROM fund_registry
-            ) r USING (fund_id)
-            LEFT JOIN fund_lamina l USING (fund_id)
+            ) r ON r.fund_id = split_part(s.fund_id, '-', 1)   -- subclasse herda o cadastro da classe
+            LEFT JOIN fund_lamina l ON l.fund_id IN (s.fund_id, split_part(s.fund_id, '-', 1))
+            LEFT JOIN fund_extrato e ON e.fund_id = split_part(s.fund_id, '-', 1)
             WHERE coalesce(r.exclusivo, false) = false OR prev
             ORDER BY s.pl DESC NULLS LAST
             """,
-            {"prev": PREV_PATTERN},
-        ).df()
+                {"prev": PREV_PATTERN},
+            )
+            .df()
+            .drop_duplicates("fund_id")
+        )
+
+    def fund_overrides(self) -> dict[tuple[str, str], str]:
+        rows = self._run("SELECT fund_id, field, value FROM fund_override")
+        return {(str(f), str(k)): str(v) for f, k, v in rows}
+
+    def set_fund_override(self, fund_id: str, field: str, value: str | None) -> None:
+        """Ajuste manual de tipo/risco/liquidez efetivos (None volta ao automático)."""
+        if value is None:
+            self._run("DELETE FROM fund_override WHERE fund_id = ? AND field = ?", [fund_id, field])
+        else:
+            self._run(
+                "INSERT OR REPLACE INTO fund_override VALUES (?, ?, ?, ?)",
+                [fund_id, field, value, datetime.now(UTC)],
+            )
+
+    def rate_funds(self) -> int:
+        """Recalcula a classificação efetiva e as estrelas de todos os fundos (tabela fund_rating)."""
+        from polinvest.market.fund_rating import build
+
+        base = self._funds_base()
+        rating = (
+            build(base, self.fund_overrides())
+            if not base.empty
+            else pd.DataFrame({"fund_id": pd.Series(dtype=str)})
+        )
+        self.con.register("incoming_rating", rating)
+        try:
+            self._run("CREATE OR REPLACE TABLE fund_rating AS SELECT * FROM incoming_rating")
+        finally:
+            self.con.unregister("incoming_rating")
+        return len(rating)
+
+    def funds_table(self) -> pd.DataFrame:
+        """Fundos ativos + classificação efetiva e estrelas (tela Fundos)."""
+        base = self._funds_base()
+        if base.empty:
+            return base
+        has = self._run(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
+        )[0][0]
+        if not has or not self._run("SELECT count(*) FROM fund_rating")[0][0]:
+            self.rate_funds()
+        rating = self.con.execute("SELECT * FROM fund_rating").df()
+        return base.merge(rating, on="fund_id", how="left")
 
     def compute_fund_stats(self) -> int:
         """Retornos (12/36/60 meses), volatilidade, pior queda e % do CDI de cada fundo ativo."""

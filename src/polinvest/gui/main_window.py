@@ -127,6 +127,7 @@ class MainWindow(QMainWindow):
         self.workspace.presets_changed.connect(self._on_presets)
         self.overview.open_in_chart.connect(self.add_to_chart)
         self.funds.focused.connect(self.info.show_key)
+        self.funds.fund_changed.connect(lambda k: self.info.show_key(k, force=True))
         self.funds.add_to_chart.connect(self._add_fund)
         self.funds.remove_from_chart.connect(self.workspace.remove_key)
         self.funds.update_requested.connect(self._scoped_update)

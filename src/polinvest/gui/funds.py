@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPersistentModelIndex, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QPersistentModelIndex,
+    QPoint,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -27,7 +34,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableView,
     QVBoxLayout,
@@ -37,6 +46,15 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, theme, workers
+from polinvest.market.fund_rating import (
+    BY_CODE,
+    CLASSES,
+    LIQUIDITY,
+    RISK_LEVELS,
+    SHORT,
+    WEIGHTS,
+    star_text,
+)
 from polinvest.market.items import FUND_PREFIX
 
 Index = QModelIndex | QPersistentModelIndex
@@ -45,18 +63,29 @@ Index = QModelIndex | QPersistentModelIndex
 COLUMNS: list[tuple[str, str, str, str]] = [
     ("add", "", "add", "Adicionar ao gráfico"),
     ("name", "Fundo", "text", "Nome na CVM"),
-    ("classe", "Classe", "text", "Classificação ANBIMA (ou classe CVM)"),
+    ("stars", "Nota", "stars", "1 a 5 estrelas comparando com os fundos do mesmo tipo efetivo"),
+    ("tipo", "Tipo", "tipo", "Tipo efetivo (o que o fundo faz na prática). Clique direito ajusta."),
+    (
+        "risco",
+        "Risco",
+        "risk",
+        "Risco efetivo 1–5 pela oscilação real da cota. Clique direito ajusta.",
+    ),
+    (
+        "liquidez",
+        "Liquidez",
+        "liq",
+        "Prazo do pedido de resgate até o dinheiro. Clique direito ajusta.",
+    ),
     ("pl", "PL R$ mi", "mi", "Patrimônio líquido, em milhões de reais"),
-    ("holders", "Cotistas", "int", "Número de cotistas"),
-    ("taxa_adm", "Taxa", "fee", "% a.a. (lâmina ou cadastro)"),
-    ("risco", "Risco", "int", "1 (menor) a 5 (maior), segundo o próprio gestor"),
+    ("taxa_adm", "Taxa", "fee", "Taxa de administração, % a.a. (lâmina ou extrato da CVM)"),
     ("ret_12m", "12m", "pct", "Retorno em 12 meses da cota (já líquido de taxas, sem impostos)"),
     ("ret_36m_aa", "3a a.a.", "pct", "Retorno de 3 anos, ao ano"),
     ("ret_60m_aa", "5a a.a.", "pct", "Retorno de 5 anos, ao ano"),
     ("vol_12m", "Vol 12m", "vol", "Volatilidade anualizada dos retornos diários"),
     ("max_dd_36m", "Queda 3a", "vol", "Pior queda: maior queda desde um pico nos últimos 3 anos"),
-    ("dias_resgate", "Resgate", "days", "Dias até o dinheiro (cotização + pagamento)"),
 ]
+SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
 PCT_COLS = {"pct", "vol"}
 
 
@@ -84,7 +113,72 @@ def _fmt(kind: str, v: Any) -> str:
         return fmt.num(float(v) * 100, 0) + "%"
     if kind == "days":
         return f"D+{int(v)}"
+    if kind == "stars":
+        return star_text(v)
+    if kind == "risk":
+        return str(int(v))
     return str(v)
+
+
+LIQ_SHORT = {LIQUIDITY[5]: "Fechado", LIQUIDITY[6]: "?"}
+
+
+def liquidity_text(row: pd.Series) -> str:
+    days = row.get("liq_dias")
+    if row.get("liquidez_manual") or days is None or days != days:
+        return LIQ_SHORT.get(str(row.get("liquidez")), str(row.get("liquidez", "")).split(" (")[0])
+    return f"D+{int(days)}"
+
+
+AXIS_NAMES = {"tipo": "Tipo efetivo", "risco": "Risco efetivo", "liquidez": "Liquidez efetiva"}
+
+
+def axis_tooltip(row: pd.Series, col: str) -> str:
+    e = html.escape
+    value = row.get(col)
+    if col == "tipo":
+        cls = BY_CODE.get(str(value))
+        shown = f"{value} — {cls.name}" if cls else str(value)
+        extra = f"<br>{e(cls.hint)}" if cls else ""
+        extra += f"<br>Classe oficial: {e(str(row.get('classe') or '—'))}"
+    elif col == "risco":
+        shown = _fmt("risk", value) if value == value else "—"
+        extra = ""
+    else:
+        shown = str(value)
+        extra = ""
+    lines = [f"<b>{AXIS_NAMES[col]}: {e(shown)}</b>{extra}"]
+    if row.get(f"{col}_manual"):
+        auto = row.get(f"{col}_auto")
+        auto_txt = _fmt("risk", auto) if col == "risco" else str(auto)
+        lines.append(f"✎ ajustado à mão (automático seria: {e(auto_txt)})")
+    lines.append(f"Por quê: {e(str(row.get(f'{col}_why') or '—'))}")
+    lines.append("<i>Clique direito para ajustar</i>")
+    return "<br>".join(lines)
+
+
+def stars_tooltip(row: pd.Series) -> str:
+    stars = row.get("stars")
+    if stars is None or pd.isna(stars):  # aceita int do numpy/pandas (Int64), não só int do Python
+        n = row.get("peers")
+        why = (
+            "menos de 12 meses de cota"
+            if row.get("ret_12m") != row.get("ret_12m")
+            else f"poucos pares ({n})"
+        )
+        return f"Sem nota: {html.escape(why)}"
+    lines = [
+        f"<b>{star_text(stars)}</b> entre {int(row.get('peers') or 0)} fundos {html.escape(str(row.get('tipo')))}"
+    ]
+    for label, (col, _hi, w) in WEIGHTS.items():
+        p = row.get("p_" + col)
+        if isinstance(p, float) and p == p:
+            lines.append(
+                f"{html.escape(label)}: melhor que {p * 100:.0f}% dos pares (peso {w * 100:.0f}%)"
+            )
+        else:
+            lines.append(f"{html.escape(label)}: sem dado")
+    return "<br>".join(lines)
 
 
 class FundsModel(QAbstractTableModel):
@@ -136,6 +230,11 @@ class FundsModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if col == "name":
                 return short_name(str(v))
+            if kind == "liq":
+                return liquidity_text(row) + (" ✎" if row.get("liquidez_manual") else "")
+            if kind in ("tipo", "risk"):
+                mark = " ✎" if row.get(f"{col}_manual") else ""
+                return ("" if v is None or v != v else _fmt(kind, v)) + mark
             return _fmt(kind, v)
         if role == Qt.ItemDataRole.UserRole:  # ordenação numérica
             return (
@@ -143,8 +242,16 @@ class FundsModel(QAbstractTableModel):
                 if isinstance(v, (int, float)) and v == v
                 else (str(v) if kind == "text" else float("-inf"))
             )
-        if role == Qt.ItemDataRole.TextAlignmentRole and kind != "text":
+        if role == Qt.ItemDataRole.TextAlignmentRole and kind not in (
+            "text",
+            "tipo",
+            "risk",
+            "liq",
+            "stars",
+        ):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole and kind == "stars":
+            return QColor("#e3b341")
         if (
             role == Qt.ItemDataRole.ForegroundRole
             and kind == "pct"
@@ -160,6 +267,10 @@ class FundsModel(QAbstractTableModel):
                     f"<br>Gestor: {html.escape(str(row.get('gestor') or '—'))}"
                     f"<br><i>Duplo clique copia o nome</i>"
                 )
+            if kind in ("tipo", "risk", "liq"):
+                return axis_tooltip(row, col)
+            if kind == "stars":
+                return stars_tooltip(row)
             if kind == "text":
                 return f"{html.escape(str(v))}<br><i>Duplo clique copia</i>"
             return "Duplo clique copia o valor"
@@ -178,8 +289,11 @@ class FundsModel(QAbstractTableModel):
         if kind == "add":
             return
         self.beginResetModel()
+        key = SORT_KEY.get(col, col)
+        if key not in self.df:
+            key = col
         self.df = self.df.sort_values(
-            col, ascending=order == Qt.SortOrder.AscendingOrder, na_position="last", kind="stable"
+            key, ascending=order == Qt.SortOrder.AscendingOrder, na_position="last", kind="stable"
         ).reset_index(drop=True)
         self.endResetModel()
 
@@ -229,76 +343,43 @@ def search_mask(df: pd.DataFrame, text: str) -> pd.Series:
     return mask
 
 
-# Filtros simples (painel à esquerda). Grupos: dentro do grupo, OU; entre grupos, E.
-# Regras sobre classificação ANBIMA, nome e benchmark (texto sem acentos, maiúsculo).
-_RF = r"^(?:RENDA FIXA|PREVIDENCIA RF)"
+# Filtros simples (painel à esquerda), sobre a classificação EFETIVA (tipo, risco, liquidez).
+# Dentro do grupo, OU; entre grupos, E.
 QUICK_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
-    ("Tipo", [
-        ("DI / pós-fixado", "Renda fixa que acompanha o CDI/Selic (referenciado DI, simples, pós)."),
-        ("Prefixado", "Renda fixa com taxa prefixada (títulos pré, IRF-M)."),
-        ("Inflação (IPCA)", "Renda fixa atrelada à inflação (IPCA, IMA-B, NTN-B)."),
-        ("Crédito privado", "Renda fixa com títulos de empresas (debêntures, CDBs, crédito livre)."),
-        ("Multimercado", "Mistura classes e estratégias (juros, moedas, bolsa); inclui balanceados."),
-        ("Ações", "Investe principalmente em ações (bolsa)."),
-        ("Exterior e câmbio", "Investe no exterior ou acompanha o dólar."),
-        ("Previdência", "Fundos de previdência: você investe por um plano PGBL/VGBL."),
-    ]),
-    ("Risco (oscilação em 12 meses)", [
-        ("Baixo", "Volatilidade anual abaixo de 1,5% (típico de DI e renda fixa curta)."),
-        ("Médio", "Volatilidade anual entre 1,5% e 10% (renda fixa longa, inflação, multimercados)."),
-        ("Alto", "Volatilidade anual de 10% ou mais (ações, câmbio, multimercados agressivos)."),
-    ]),
+    ("Tipo", [(f"{c.code} · {SHORT[c.code]}", f"{c.name}. {c.hint}") for c in CLASSES]),
+    ("Risco", [(f"{n} · {name}", "Pela oscilação real da cota: volatilidade em 12 meses e pior queda em 3 anos.")
+               for n, name in RISK_LEVELS.items()]),
+    ("Liquidez", [(liq, "Prazo do pedido de resgate até o dinheiro na conta (extrato/lâmina CVM).")
+                  for liq in LIQUIDITY]),
+    ("Nota", [(star_text(n), f"{n} estrelas na comparação com os fundos do mesmo tipo") for n in (5, 4, 3, 2, 1)]),
+    ("Veículo", [("Previdência", "Fundos de previdência: você investe por um plano PGBL/VGBL.")]),
     ("Histórico", [
         ("3 anos ou mais", "Cota na base há pelo menos 3 anos."),
         ("5 anos ou mais", "Cota na base há pelo menos 5 anos."),
     ]),
 ]  # fmt: skip
-RISK_LIMITS = (0.015, 0.10)
 BRAND_GROUP = "Gestor / banco"
 
 
 def quick_tags(df: pd.DataFrame) -> pd.DataFrame:
-    """Uma coluna booleana por filtro simples (nome do filtro → máscara)."""
-    classe = df["classe"].fillna("").map(fold)
-    text = (df["name"].fillna("") + " " + df["benchmark"].fillna("")).map(fold)
-    is_rf = classe.str.contains(_RF, regex=True)
-
-    def has(pattern: str, series: pd.Series = text) -> pd.Series:
-        return series.str.contains(pattern, regex=True)
-
-    infl = has(r"IPCA|IMA-?B|\bIMAB|INFLA|NTN-?B|IGP-?M|INPC") | has("INDEXADOS", classe)
-    pre = has(r"\bPRE\b|PRE-?FIXAD|PREFIXAD|IRF-?M|JURO PREFIXADO")
-    credit = has("CREDITO LIV", classe) | has(r"CREDITO PRIVADO|CRED\.? PRIV|DEBENTURE|INCENTIVAD")
-    di = (
-        is_rf
-        & ~infl
-        & ~pre
-        & (
-            has(r"\bDI\b|CDI|SELIC|REFERENCIADO|POS-?FIXAD|\bPOS\b|SIMPLES|TESOURO SELIC|LFT")
-            | has("DURACAO BAIXA|SIMPLES", classe)
-        )
-    )
+    """Uma coluna booleana por filtro simples (rótulo do filtro → máscara)."""
+    tags: dict[str, pd.Series] = {}
+    tipo = df.get("tipo", pd.Series("", index=df.index)).fillna("")
+    for c in CLASSES:
+        tags[f"{c.code} · {SHORT[c.code]}"] = tipo == c.code
+    risco = pd.to_numeric(df.get("risco", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    for n, name in RISK_LEVELS.items():
+        tags[f"{n} · {name}"] = risco == n
+    liq = df.get("liquidez", pd.Series("", index=df.index)).fillna("")
+    for label in LIQUIDITY:
+        tags[label] = liq == label
+    stars = pd.to_numeric(df.get("stars", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    for n in (5, 4, 3, 2, 1):
+        tags[star_text(n)] = stars == n
+    tags["Previdência"] = df["publico"].fillna("").str.contains("previd", case=False)
     years = (pd.to_datetime(df["last_date"]) - pd.to_datetime(df["first_date"])).dt.days / 365.25
-    vol = df["vol_12m"].astype(float)
-    lo, hi = RISK_LIMITS
-    tags = {
-        "DI / pós-fixado": di,
-        "Prefixado": is_rf & pre,
-        "Inflação (IPCA)": (is_rf | has("PREVIDENCIA RF", classe)) & infl,
-        "Crédito privado": is_rf & credit,
-        "Multimercado": has(r"^MULTIMERCADO|^PREVIDENCIA MULTIMERCADO|BALANCEADO", classe)
-        | (~is_rf & ~has(r"ACOES|CAMBIAL", classe) & has(r"MULTIMERCADO")),
-        "Ações": has(r"^ACOES|^PREVIDENCIA ACOES|MONO ACAO|FECHADOS DE ACOES", classe)
-        | (~is_rf & has(r"\bACOES\b|\bFIA\b|EQUITY")),
-        "Exterior e câmbio": has(r"EXTERIOR|CAMBIAL", classe)
-        | has(r"DOLAR|\bUSD\b|S&P|NASDAQ|GLOBAL"),
-        "Previdência": df["publico"].fillna("").str.contains("previd", case=False),
-        "Baixo": vol < lo,
-        "Médio": (vol >= lo) & (vol < hi),
-        "Alto": vol >= hi,
-        "3 anos ou mais": years >= 3,
-        "5 anos ou mais": years >= 5,
-    }
+    tags["3 anos ou mais"] = years >= 3
+    tags["5 anos ou mais"] = years >= 5
     return pd.DataFrame(
         {f"tag:{k}": v.fillna(False).astype(bool) for k, v in tags.items()}, index=df.index
     )
@@ -515,6 +596,7 @@ class FundsPage(QWidget):
     remove_from_chart = Signal(str)
     update_requested = Signal(list)  # escopo da atualização: ["FUNDOS"]
     message = Signal(str)  # aviso curto para a barra de status (ex.: "Copiado: …")
+    fund_changed = Signal(str)  # classificação ajustada à mão → painel Sobre recarrega
 
     def __init__(
         self,
@@ -532,12 +614,17 @@ class FundsPage(QWidget):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.quick = QuickFilters()
         self.quick.changed.connect(self.apply_filters)
-        self.quick.setMinimumWidth(190)
+        quick_scroll = QScrollArea()  # muitos filtros: rola em vez de impor altura mínima à janela
+        quick_scroll.setWidget(self.quick)
+        quick_scroll.setWidgetResizable(True)
+        quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        quick_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        quick_scroll.setMinimumWidth(236)
         main = QWidget()
-        self.splitter.addWidget(self.quick)
+        self.splitter.addWidget(quick_scroll)
         self.splitter.addWidget(main)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([220, 1100])
+        self.splitter.setSizes([240, 1100])
         outer.addWidget(self.splitter)
         lay = QVBoxLayout(main)
         lay.setContentsMargins(14, 10, 14, 10)
@@ -601,20 +688,15 @@ class FundsPage(QWidget):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        widths = {
-            "classe": 170,
-            "pl": 74,
-            "holders": 70,
-            "taxa_adm": 52,
-            "risco": 46,
-            "dias_resgate": 60,
-        }
+        widths = {"stars": 66, "tipo": 62, "risco": 40, "liquidez": 58, "pl": 72, "taxa_adm": 50}
         for i, (col, *_rest) in enumerate(COLUMNS[2:], start=2):
-            self.table.setColumnWidth(i, widths.get(col, 62))
+            self.table.setColumnWidth(i, widths.get(col, 58))
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setColumnWidth(0, 28)
         self.table.clicked.connect(self._clicked)
         self.table.doubleClicked.connect(self._double)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.selectionModel().currentRowChanged.connect(self._row_changed)
         lay.addWidget(self.table, 1)
         note = QLabel(
@@ -661,6 +743,8 @@ class FundsPage(QWidget):
         if not df.empty:
             df = df.assign(_hay=haystack(df))  # texto de busca preparado uma vez
             df = df.join(quick_tags(df))
+            fechado = df["liquidez"] == LIQUIDITY[5]
+            df["liq_sort"] = df["liq_dias"].where(~fechado, 1e6)
             df = df.assign(_brand=df["gestor"].fillna("").map(brand_of))
             self.quick.set_brands(df["_brand"].value_counts())
             self.quick.set_counts(
@@ -733,6 +817,66 @@ class FundsPage(QWidget):
             (self.remove_from_chart if fid in self.model.active else self.add_to_chart).emit(
                 FUND_PREFIX + fid
             )
+
+    # ajuste manual da classificação efetiva --------------------------------------------------
+    def _context_menu(self, pos: QPoint) -> None:
+        index = self.table.indexAt(pos)
+        fid = self._fund_at(index)
+        if fid is None:
+            return
+        row = self.model.df.iloc[index.row()]
+        menu = QMenu(self)
+        title = menu.addAction(short_name(str(row["name"]))[:60])
+        title.setEnabled(False)
+        options: dict[str, list[tuple[str, str]]] = {
+            "tipo": [(c.code, f"{c.code} · {c.name}") for c in CLASSES],
+            "risco": [(str(n), f"{n} · {name}") for n, name in RISK_LEVELS.items()],
+            "liquidez": [(liq, liq) for liq in LIQUIDITY],
+        }
+        for field, choices in options.items():
+            sub = menu.addMenu(AXIS_NAMES[field])
+            auto = row.get(f"{field}_auto")
+            auto_txt = _fmt("risk", auto) if field == "risco" else str(auto)
+            manual = bool(row.get(f"{field}_manual"))
+            act = sub.addAction(f"Automático ({auto_txt})")
+            act.setCheckable(True)
+            act.setChecked(not manual)
+            act.triggered.connect(lambda _c=False, f=field: self.set_override(fid, f, None))
+            sub.addSeparator()
+            current = (
+                str(int(row[field]))
+                if field == "risco" and row.get(field) == row.get(field)
+                else str(row.get(field))
+            )
+            for value, label in choices:
+                a = sub.addAction(label)
+                a.setCheckable(True)
+                a.setChecked(manual and value == current)
+                a.triggered.connect(lambda _c=False, f=field, v=value: self.set_override(fid, f, v))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def set_override(self, fund_id: str, field: str, value: str | None) -> None:
+        """Grava o ajuste (None = volta ao automático) e recalcula classificação e estrelas."""
+        db_path = self._db_path
+
+        def task(_p: Callable[[str], None]) -> str:
+            with DataStore(db_path) as store:
+                store.set_fund_override(fund_id, field, value)
+                store.rate_funds()
+            return fund_id
+
+        what = "automático" if value is None else value
+        self.status.setText(
+            f"Salvando {AXIS_NAMES[field].lower()} = {what} e recalculando as notas…"
+        )
+        job = workers.Job(task, "recalculando classificação dos fundos")
+        job.signals.done.connect(lambda _r: self._override_saved(fund_id))
+        job.signals.failed.connect(lambda m: self.status.setText(f"Falha ao salvar: {m}"))
+        workers.start(job)
+
+    def _override_saved(self, fund_id: str) -> None:
+        self.refresh()
+        self.fund_changed.emit(FUND_PREFIX + fund_id)
 
     def _double(self, index: QModelIndex) -> None:
         """Duplo clique copia a célula (o nome sai completo) para a área de transferência."""

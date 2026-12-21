@@ -158,9 +158,63 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
             parts.append(f"<h4>{e(title)}</h4><table>{body}</table>")
 
     risk = g("lamina.risco")
-    taxa = g("lamina.taxa_adm") if g("lamina.taxa_adm") is not None else g("registry.taxa_adm")
+    taxa, taxa_src = None, ""
+    for key, src in (
+        ("lamina.taxa_adm", "lâmina"),
+        ("extrato.taxa_adm", "extrato CVM"),
+        ("registry.taxa_adm", "cadastro antigo"),
+    ):
+        if g(key) is not None:
+            taxa, taxa_src = g(key), src
+            break
     days = g("lamina.dias_cotizacao")
     pay = g("lamina.dias_pagamento")
+    ext_days = g("extrato.dias_resgate")
+    if ext_days is not None:
+        kind = "corridos" if "corrid" in str(g("extrato.tipo_dia") or "") else "úteis"
+        resgate = f"D+{int(float(ext_days))} ({kind}) do pedido até o dinheiro (extrato CVM)"
+    elif isinstance(days, (int, float)):
+        resgate = f"cotização D+{int(float(days))}, pagamento D+{int(float(pay or 0))} (lâmina)"
+    else:
+        resgate = "—"
+
+    if g("rating.tipo"):
+        from polinvest.market.fund_rating import BY_CODE, RISK_LEVELS, WEIGHTS, star_text
+
+        cls = BY_CODE.get(str(g("rating.tipo")))
+        rows = []
+        for field, label, shown in (
+            ("tipo", "Tipo", f"{g('rating.tipo')} — {cls.name}" if cls else str(g("rating.tipo"))),
+            (
+                "risco",
+                "Risco",
+                f"{g('rating.risco')} · {RISK_LEVELS.get(int(g('rating.risco') or 0), '')}",
+            ),
+            ("liquidez", "Liquidez", str(g("rating.liquidez") or "—")),
+        ):
+            manual = " ✎ ajustado à mão" if g(f"rating.{field}_manual") else ""
+            why = e(str(g(f"rating.{field}_why") or ""))
+            rows.append(
+                f"<tr><td style='color:#8b949e;padding-right:10px;vertical-align:top'>{label}</td>"
+                f"<td><b>{e(shown)}</b>{e(manual)}<br><span style='color:#8b949e'>{why}</span></td></tr>"
+            )
+        stars = g("rating.stars")
+        if stars is not None:
+            detail = []
+            for crit, (col, _hi, _w) in WEIGHTS.items():
+                pv = g(f"rating.p_{col}")
+                if pv is not None:
+                    detail.append(f"{crit}: melhor que {float(pv) * 100:.0f}%")
+            nota = (f"<b style='color:#e3b341'>{star_text(stars)}</b> entre {int(g('rating.peers') or 0)} fundos "
+                    f"{e(str(g('rating.tipo')))}<br><span style='color:#8b949e'>{e('; '.join(detail))}</span>")  # fmt: skip
+        else:
+            nota = "<span style='color:#8b949e'>sem nota (menos de 12 meses de cota ou poucos pares)</span>"
+        rows.append(
+            f"<tr><td style='color:#8b949e;padding-right:10px;vertical-align:top'>Nota</td><td>{nota}</td></tr>"
+        )
+        parts.append("<h4>Classificação efetiva</h4><table>" + "".join(rows) + "</table>"
+                     "<p style='color:#8b949e'>Ajuste com o clique direito na tabela de fundos.</p>")  # fmt: skip
+
     table("Números (cota diária da CVM)", [
         ("Última cota", f"{fmt.num(float(g('stats.quota') or 0), 6)} em {g('stats.last_date'):%d/%m/%Y}" if g("stats.last_date") else "—"),
         ("Cota desde", f"{g('stats.first_date'):%d/%m/%Y}" if g("stats.first_date") else "—"),
@@ -172,12 +226,16 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
         ("Patrimônio", f"R$ {fmt.num(float(g('stats.pl') or 0) / 1e6, 1)} mi" if g("stats.pl") else "—"),
         ("Cotistas", fmt.num(float(g("stats.holders") or 0), 0) if g("stats.holders") else "—"),
     ])  # fmt: skip
-    table("Custos e regras (lâmina)", [
-        ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a." if isinstance(taxa, (int, float)) else "—"),
-        ("Taxa de performance", str(g("lamina.taxa_perf") or g("registry.taxa_perf") or "—")),
+    aplic = g("lamina.aplic_min") if g("lamina.aplic_min") is not None else g("extrato.aplic_min")
+    carencia = g("extrato.carencia")
+    table("Custos e regras (CVM)", [
+        ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nos arquivos abertos"),
+        ("Taxa de performance", str(g("lamina.taxa_perf") or g("extrato.taxa_perf") or g("registry.taxa_perf") or "—")),
         ("Risco (1 a 5, do gestor)", f"{int(float(risk))}" if isinstance(risk, (int, float)) else "—"),
-        ("Aplicação mínima", f"R$ {fmt.num(float(g('lamina.aplic_min') or 0), 2)}" if g("lamina.aplic_min") is not None else "—"),
-        ("Resgate", f"cotização D+{int(float(days))}, pagamento D+{int(float(pay or 0))}" if isinstance(days, (int, float)) else "—"),
+        ("Aplicação mínima", f"R$ {fmt.num(float(aplic), 2)}" if isinstance(aplic, (int, float)) else "—"),
+        ("Resgate", resgate),
+        ("Carência", f"{int(float(carencia))} dias" if isinstance(carencia, (int, float)) and carencia > 0 else "—"),
+        ("Condomínio", str(g("extrato.condominio") or "—")),
         ("Crédito privado", f"até {fmt.num(float(g('lamina.pct_credito_privado') or 0), 0)} % do PL" if g("lamina.pct_credito_privado") else "—"),
         ("Exterior", f"até {fmt.num(float(g('lamina.pct_exterior') or 0), 0)} % do PL" if g("lamina.pct_exterior") else "—"),
         ("Remuneração do distribuidor", str(g("lamina.remun_distribuidor") or "—")[:200]),
@@ -281,8 +339,8 @@ class InfoDock(QDockWidget):
             w, h = self.DETACHED_SIZE
             self.resize(w, h)
 
-    def show_key(self, key: str) -> None:
-        if not key or key == self.key:
+    def show_key(self, key: str, force: bool = False) -> None:
+        if not key or (key == self.key and not force):
             return
         self.key = key
         self.view.setHtml(describe_key(key, self._db_path))

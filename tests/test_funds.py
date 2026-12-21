@@ -208,18 +208,25 @@ def test_quick_filters_brands_names_and_copy(qtbot: QtBot) -> None:
         "vol_12m": [0.002, 0.2, 0.004, 0.05], "pl": 1e9, "has_lamina": True,
         "first_date": [date(2015, 1, 2)] * 4, "last_date": [date(2026, 12, 18)] * 4,
     })  # fmt: skip
+    df = df.assign(tipo=["RF-DI", "RV", "RF-DI", "RF-IPCA"], risco=[1, 5, 1, 3],
+                   liquidez=["Diária (até D+1)"] * 4, liq_dias=[0.0, 30.0, 1.0, 1.0],
+                   stars=pd.array([5, 3, 4, None], dtype="Int64"), score=[0.9, 0.5, 0.7, None])  # fmt: skip
     tags = quick_tags(df)
-    assert list(tags["tag:DI / pós-fixado"]) == [True, False, False, False]
-    assert list(tags["tag:Ações"]) == [False, True, False, False]
-    assert list(tags["tag:Inflação (IPCA)"]) == [False, False, False, True]
+    assert list(tags["tag:RF-DI · pós/DI"]) == [True, False, True, False]
     assert list(tags["tag:Previdência"]) == [False, False, True, False]
-    assert list(tags["tag:Baixo"]) == [True, False, True, False]
-    assert set(filter_funds(df, quick={"Tipo": {"Ações", "Previdência"}})["fund_id"]) == {"2", "3"}
+    assert list(tags["tag:1 · Muito baixo"]) == [True, False, True, False]
+    assert (
+        set(filter_funds(df, quick={"Tipo": {"RV · ações"}, "Veículo": {"Previdência"}})["fund_id"])
+        == set()
+    )
+    assert set(filter_funds(df, quick={"Tipo": {"RV · ações", "RF-DI · pós/DI"}})["fund_id"]) == {
+        "1",
+        "2",
+        "3",
+    }
     assert set(filter_funds(df, quick={"Gestor / banco": {"XP"}})["fund_id"]) == {"2", "3"}
     assert set(
-        filter_funds(
-            df, quick={"Gestor / banco": {"XP"}, "Risco (oscilação em 12 meses)": {"Baixo"}}
-        )["fund_id"]
+        filter_funds(df, quick={"Gestor / banco": {"XP"}, "Risco": {"1 · Muito baixo"}})["fund_id"]
     ) == {"3"}
 
     page = FundsPage(loader=lambda: df.assign(ret_12m=0.1, ret_36m_aa=None, ret_60m_aa=None, max_dd_36m=-0.01,
@@ -236,5 +243,91 @@ def test_quick_filters_brands_names_and_copy(qtbot: QtBot) -> None:
     idx = page.model.index(1, 1)
     page._double(idx)
     assert QGuiApplication.clipboard().text() == page.model.df.iloc[1]["name"]
+    assert page.model.data(page.model.index(0, 2)).startswith("★")  # coluna Nota
     page.quick.clear()
     assert page.model.rowCount() == 4
+
+
+def test_effective_class_risk_liquidity() -> None:
+    from polinvest.market.fund_rating import guess_class, guess_liquidity, guess_risk
+
+    # previdência "multimercado" que na prática é DI (caso TREND PÓS II)
+    code, why = guess_class("Previdência Multimercado Livre", "TREND PÓS II XP SEGUROS PREVIDENCIÁRIO FC MULTIMERCADO",
+                            "DI de um dia", 0.001)  # fmt: skip
+    assert code == "RF-DI" and "na prática" in why
+    assert (
+        guess_class("Multimercados Macro", "VERDE AM", "DI de um dia", 0.06)[0] == "MM"
+    )  # classe vence
+    assert guess_class("Renda Fixa Indexados", "X", "IPCA", 0.04)[0] == "RF-IPCA"
+    assert guess_class("Renda Fixa Duração Livre Crédito Livre", "X", "DI", 0.01)[0] == "RF-CP"
+    assert guess_class("Ações Invest. no Exterior", "X S&P", "", 0.2)[0] == "RV-EXT"
+    assert guess_class("Previdência Balanceados de 15-30", "X", "", 0.03)[0] == "BAL"
+    assert guess_risk("RF-DI", 0.001, 0.0)[0] == 1
+    assert guess_risk("RF-CP", 0.002, 0.0)[0] == 2  # piso do crédito privado
+    assert guess_risk("RV", 0.22, -0.35)[0] == 5
+    assert guess_risk("MM", 0.04, -0.20)[0] == 4  # queda pesa mesmo com volatilidade média
+    assert guess_risk("RV", float("nan"), float("nan"))[0] == 5  # estimado pelo tipo
+    nan = float("nan")
+    assert guess_liquidity("Fechado", nan, "", None, nan, "RV")[0].startswith("Fechado")
+    assert guess_liquidity("Aberto", 31.0, "dias corridos", date(2025, 3, 1), nan, "MM")[
+        0
+    ].startswith("Longa")
+    assert guess_liquidity("Aberto", nan, "", None, 1.0, "RF-DI")[0].startswith("Diária")
+    assert guess_liquidity("", nan, "", None, nan, "RF-DI")[0] == "Não informada"
+
+
+def test_stars_by_peers_and_manual_override(tmp_path: Path) -> None:
+    from polinvest.market.fund_rating import rate
+
+    rng = np.random.default_rng(1)
+    n = 40
+    df = pd.DataFrame({
+        "classe_ef": ["RF-DI"] * n, "ret_12m": np.linspace(0.10, 0.15, n), "ret_36m_aa": np.linspace(0.09, 0.13, n),
+        "vol_12m": rng.uniform(0.001, 0.003, n), "max_dd_36m": -rng.uniform(0, 0.002, n),
+        "taxa_adm": rng.uniform(0.1, 1.0, n), "cdi_12m": 0.12,
+    })  # fmt: skip
+    r = rate(df)
+    assert r["stars"].notna().all() and set(r["stars"]) <= {1, 2, 3, 4, 5}
+    assert r["stars"].iloc[-1] >= 4 and r["stars"].iloc[0] <= 2  # melhor retorno → mais estrelas
+    assert (r["stars"] == 5).sum() == 4  # 10% dos 40
+
+    with DataStore(tmp_path / "f.duckdb") as store:
+        _seed_store(store)
+        store.compute_fund_stats()
+        t = store.funds_table()
+        assert t.iloc[0]["tipo"] == "RF-DI" and not t.iloc[0]["tipo_manual"]
+        store.set_fund_override("11111111000111", "tipo", "RF-CP")
+        store.rate_funds()
+        t = store.funds_table()
+        assert (
+            t.iloc[0]["tipo"] == "RF-CP"
+            and t.iloc[0]["tipo_manual"]
+            and t.iloc[0]["tipo_auto"] == "RF-DI"
+        )
+        store.set_fund_override("11111111000111", "tipo", None)
+        store.rate_funds()
+        assert store.funds_table().iloc[0]["tipo"] == "RF-DI"
+
+
+def test_parse_extrato_uses_total_redemption_days() -> None:
+    head = "TP_FUNDO_CLASSE;CNPJ_FUNDO_CLASSE;DT_COMPTC;CONDOM;QT_DIA_CONVERSAO_COTA;QT_DIA_PAGTO_COTA;QT_DIA_RESGATE_COTAS;QT_DIA_PAGTO_RESGATE;TP_DIA_PAGTO_RESGATE;TAXA_ADM;TAXA_PERFM;APLIC_MIN"
+    rows = ["FIF;11.111.111/0001-11;2025-03-01;ABERTO;30;2;;32;DIAS CORRIDOS;1.5;20;1000",
+            "FIF;22.222.222/0001-22;2025-03-01;FECHADO;0;0;;0;DIAS ÚTEIS;3151.2;;0"]  # fmt: skip
+    ext = cvm.parse_extrato(("\n".join([head, *rows])).encode("latin-1"))
+    a = ext.set_index("fund_id")
+    assert (
+        a.loc["11111111000111", "dias_resgate"] == 32 and a.loc["11111111000111", "taxa_adm"] == 1.5
+    )
+    assert a.loc["22222222000122", "condominio"] == "Fechado"
+    assert (
+        a.loc["22222222000122", "taxa_adm"] != a.loc["22222222000122", "taxa_adm"]
+    )  # R$ descartado
+
+
+def test_stars_tooltip_accepts_pandas_int() -> None:
+    from polinvest.gui.funds import stars_tooltip
+
+    row = pd.DataFrame({"stars": pd.array([4], dtype="Int64"), "peers": [1205], "tipo": ["RF-DI"],
+                        "ret_12m": [0.14], "p_ret_12m": [0.82]}).iloc[0]  # fmt: skip
+    tip = stars_tooltip(row)
+    assert "★★★★☆" in tip and "1205" in tip and "Sem nota" not in tip

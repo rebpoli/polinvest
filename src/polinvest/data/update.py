@@ -57,6 +57,7 @@ def scopes() -> dict[str, list[str] | None]:
 REGISTRY_REFRESH_DAYS = 7
 LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
 RECENT_MONTHS = 2
+EXTRATO_YEARS = 4  # cada fundo entrega o extrato uma vez por ano, em meses diferentes
 # muda quando o critério de leitura do informe diário muda: força reprocessar (da cópia local)
 DAILY_VERSION = "CVM_D2"
 
@@ -140,8 +141,30 @@ def update_funds(
         if cached is None:
             store.record_raw(raw)
         new += store.ingest_funds_daily(name, frame)
+    # 4) extrato anual (prazo de resgate, taxas, condomínio): últimos 4 anos; os 2 mais novos semanalmente
+    for yy in range(today.year - EXTRATO_YEARS + 1, today.year + 1):
+        ename = f"CVM_EXT_{yy}"
+        fresh = yy >= today.year - 1
+        if store.b3_file_done(ename) and not (
+            fresh and not store.b3_file_recent(ename, today - timedelta(days=REGISTRY_REFRESH_DAYS))
+        ):
+            continue
+        say(f"Fundos: extrato anual {yy} (prazos de resgate e taxas)…")
+        try:
+            with store.released():
+                raw = dl.get(
+                    "cvm", cvm.extrato_url(yy), name=f"extrato_fi_{yy}.csv", check=cvm.expect_csv
+                )
+                ext = cvm.parse_extrato(raw.content)
+        except NotFound:
+            continue
+        store.record_raw(raw)
+        store.upsert_fund_extrato(ext)
+        store.mark_b3_file(ename, len(ext))
     say("Fundos: calculando retornos, volatilidade e pior queda…")
     n = store.compute_fund_stats()
+    say("Fundos: classificação efetiva (tipo, risco, liquidez) e estrelas…")
+    store.rate_funds()
     say(f"Fundos: {n} fundos ativos com estatísticas")
     return UpdateResult("FUNDOS", new, store.fund_rows(), store.fund_last_date(), 0, 0)
 

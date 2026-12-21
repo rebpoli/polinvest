@@ -244,3 +244,54 @@ def months_between(first: date, last: date) -> list[tuple[int, int]]:
         out.append((y, m))
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     return out
+
+
+# --- Extrato anual (dados cadastrais e regras de cada fundo; ~13 mil fundos por ano) -------------
+def extrato_url(year: int) -> str:
+    return f"{BASE}DOC/EXTRATO/DADOS/extrato_fi_{year}.csv"
+
+
+EXTRATO_COLUMNS = [
+    "fund_id", "date", "condominio", "dias_resgate", "dias_conversao", "carencia", "tipo_dia",
+    "taxa_adm", "taxa_perf", "aplic_min", "cred_priv", "max_cred_priv", "exterior", "max_exterior",
+]  # fmt: skip
+MAX_FEE = (
+    10.0  # % a.a.; valores acima disso no extrato são em R$ (fundos fechados) e são descartados
+)
+
+
+def parse_extrato(content: bytes) -> pd.DataFrame:
+    """CSV do extrato anual → uma linha por fundo (a mais recente do arquivo)."""
+    df = pd.read_csv(
+        io.BytesIO(content), sep=";", encoding="latin-1", dtype=str, on_bad_lines="skip"
+    )
+    cnpj = df.get("CNPJ_FUNDO_CLASSE", df.get("CNPJ_FUNDO"))
+    if cnpj is None:
+        raise InvalidContent("extrato sem coluna de CNPJ")
+
+    def num(col: str) -> pd.Series:
+        return pd.to_numeric(df.get(col, pd.Series(index=df.index, dtype=str)), errors="coerce")
+
+    def flag(col: str) -> pd.Series:
+        return df.get(col, pd.Series("", index=df.index)).fillna("").str.upper().str.startswith("S")
+
+    fee = num("TAXA_ADM")
+    out = pd.DataFrame({
+        "fund_id": _digits(cnpj),
+        "date": pd.to_datetime(df["DT_COMPTC"], errors="coerce").dt.date,
+        "condominio": df.get("CONDOM", pd.Series("", index=df.index)).fillna("").str.title(),
+        # prazo do pedido até o dinheiro (meta_extrato_fi: "contado a partir da data do pedido")
+        "dias_resgate": num("QT_DIA_PAGTO_RESGATE").fillna(num("QT_DIA_CONVERSAO_COTA") + num("QT_DIA_PAGTO_COTA")),
+        "dias_conversao": num("QT_DIA_CONVERSAO_COTA"),
+        "carencia": num("QT_DIA_RESGATE_COTAS"),
+        "tipo_dia": df.get("TP_DIA_PAGTO_RESGATE", pd.Series("", index=df.index)).fillna("").str.lower(),
+        "taxa_adm": fee.where(fee <= MAX_FEE),
+        "taxa_perf": df.get("TAXA_PERFM", pd.Series(index=df.index, dtype=str)),
+        "aplic_min": num("APLIC_MIN"),
+        "cred_priv": flag("ATIVO_CRED_PRIV"),
+        "max_cred_priv": num("APLIC_MAX_ATIVO_CRED_PRIV"),
+        "exterior": flag("INVEST_EXTERIOR"),
+        "max_exterior": num("APLIC_MAX_ATIVO_EXTERIOR"),
+    })  # fmt: skip
+    out = out[(out["fund_id"].str.len() > 0) & out["date"].notna()]
+    return out.sort_values("date").drop_duplicates("fund_id", keep="last").reset_index(drop=True)
