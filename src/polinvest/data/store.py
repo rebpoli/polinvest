@@ -132,7 +132,11 @@ CREATE TABLE IF NOT EXISTS fund_stats (    -- recalculada a cada atualização (
 CREATE TABLE IF NOT EXISTS fund_portfolio (  -- carteira (CDA CVM), já aberta através de fundos investidos
     fund_id VARCHAR PRIMARY KEY, date DATE, levels INTEGER, SOB DOUBLE, BAN DOUBLE, CRED DOUBLE,
     ACOES DOUBLE, EXT DOUBLE, CAIXA DOUBLE, FUNDO DOUBLE, CONF DOUBLE, OUTRO DOUBLE,
-    credito VARCHAR, credito_why VARCHAR
+    credito VARCHAR, credito_why VARCHAR, detail_date DATE, sigilo DOUBLE
+);
+CREATE TABLE IF NOT EXISTS cda_positions (    -- posições da CDA já lidas, por mês (evita reler o zip)
+    month VARCHAR, fund_id VARCHAR, date DATE, bucket VARCHAR, label VARCHAR, child VARCHAR,
+    fidc_like BOOLEAN, value DOUBLE
 );
 CREATE TABLE IF NOT EXISTS fund_holdings (   -- maiores posições de cada fundo (após abrir fundos investidos)
     fund_id VARCHAR, rank INTEGER, label VARCHAR, bucket VARCHAR, weight DOUBLE
@@ -299,6 +303,9 @@ class DataStore:
         self.con = _connect(self.path, wait_seconds)
         for stmt in filter(str.strip, SCHEMA.split(";")):
             self._run(stmt)
+        if "detail_date" not in self._columns("fund_portfolio"):  # base de versão anterior
+            self._run("ALTER TABLE fund_portfolio ADD COLUMN detail_date DATE")
+            self._run("ALTER TABLE fund_portfolio ADD COLUMN sigilo DOUBLE")
 
     def _run(self, sql: str, params: list[object] | None = None) -> list[tuple[object, ...]]:
         """Executa e consome o resultado (o DuckDB 2 exige isso antes do próximo comando)."""
@@ -671,7 +678,7 @@ class DataStore:
             self._run("DELETE FROM fund_portfolio")
             self._run(
                 "INSERT INTO fund_portfolio SELECT fund_id, date, levels, SOB, BAN, CRED, ACOES, EXT, "
-                "CAIXA, FUNDO, CONF, OUTRO, credito, credito_why FROM incoming_pf"
+                "CAIXA, FUNDO, CONF, OUTRO, credito, credito_why, detail_date, sigilo FROM incoming_pf"
             )
             self._run("DELETE FROM fund_holdings")
             self._run(
@@ -680,6 +687,42 @@ class DataStore:
         finally:
             self.con.unregister("incoming_pf")
             self.con.unregister("incoming_top")
+
+    def cda_months(self) -> set[str]:
+        return {str(r[0]) for r in self._run("SELECT DISTINCT month FROM cda_positions")}
+
+    def replace_cda_month(self, month: str, pos: pd.DataFrame) -> None:
+        """Guarda as posições lidas de um mês da CDA (substitui a versão anterior do mês)."""
+        frame = pos.assign(month=month)[
+            ["month", "fund_id", "date", "bucket", "label", "child", "fidc_like", "value"]
+        ]
+        self.con.register("incoming_cda", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run("DELETE FROM cda_positions WHERE month = ?", [month])
+            self._run("INSERT INTO cda_positions SELECT * FROM incoming_cda")
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_cda")
+
+    def cda_positions(self, months: list[str]) -> list[pd.DataFrame]:
+        """Posições guardadas dos meses pedidos (um DataFrame por mês); apaga os meses fora da lista."""
+        if months:
+            marks = ", ".join("?" for _ in months)
+            self._run(f"DELETE FROM cda_positions WHERE month NOT IN ({marks})", list(months))
+        out = []
+        for m in months:
+            df = self.con.execute(
+                "SELECT fund_id, date, bucket, label, child, fidc_like, value FROM cda_positions "
+                "WHERE month = ?",
+                [m],
+            ).df()
+            if not df.empty:
+                out.append(df)
+        return out
 
     def fund_holdings(self, fund_id: str) -> list[tuple[str, str, float]]:
         """Maiores posições (rótulo, grupo, peso) do fundo; subclasse usa a carteira da classe."""

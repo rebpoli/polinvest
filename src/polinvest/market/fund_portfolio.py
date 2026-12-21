@@ -27,34 +27,46 @@ RF_MIN = 0.3  # só classifica crédito se renda fixa for ≥ 30% do que se conh
 UNKNOWN_MAX = 0.4  # com mais de 40% em fundos sem carteira ou confidencial, não decide
 
 
-CONF_MAX = 0.2  # acima disso o mês está "fechado": prefere um mês anterior já liberado
+OPEN_MAX = 0.01  # carteira "aberta": até 1% em posições confidenciais
+_CONF_LABEL = "Posição confidencial"
 
 
-def latest_positions(months: list[pd.DataFrame]) -> pd.DataFrame:
-    """Junta vários meses de ``cvm.parse_cda``: cada fundo fica com o mês mais recente em que a
-    carteira está aberta (até 20% em posições confidenciais). A CVM deixa o gestor esconder
-    posições por 90 dias ou mais e, vencido o prazo, republica o mês com o detalhe; então um mês
-    anterior costuma mostrar o que o mais novo esconde. Sem mês aberto, fica o mais recente."""
+def _all(months: list[pd.DataFrame]) -> pd.DataFrame:
     if not months:
         return pd.DataFrame(
             columns=["fund_id", "date", "bucket", "label", "child", "fidc_like", "value"]
         )
     allm = pd.concat(months, ignore_index=True)
-    by_month = allm.groupby(["fund_id", "date"])
-    conf = (
-        (
-            allm["value"]
-            .where(allm["label"].str.startswith("Posição confidencial"), 0.0)
-            .groupby([allm["fund_id"], allm["date"]])
-            .sum()
-            / by_month["value"].sum()
-        )
-        .rename("conf")
-        .reset_index()
-    )
-    conf["open"] = conf["conf"] <= CONF_MAX
-    # mês escolhido: o mais recente aberto; se nenhum, o mais recente
-    conf = conf.sort_values(["fund_id", "open", "date"])
+    allm["date"] = pd.to_datetime(allm["date"]).dt.date
+    return allm
+
+
+def confidential_share(pos: pd.DataFrame) -> pd.DataFrame:
+    """Parte de cada carteira mensal (fund_id, date) em posições confidenciais."""
+    hidden = pos["value"].where(pos["label"].str.startswith(_CONF_LABEL), 0.0)
+    keys = [pos["fund_id"], pos["date"]]
+    share = hidden.groupby(keys).sum() / pos["value"].groupby(keys).sum()
+    return share.rename("conf").reset_index()
+
+
+def latest_positions(months: list[pd.DataFrame]) -> pd.DataFrame:
+    """Cada fundo com o mês mais recente que tem (base do resumo: a carteira de hoje)."""
+    allm = _all(months)
+    last = allm.groupby("fund_id")["date"].transform("max")
+    return allm[allm["date"] == last].reset_index(drop=True)
+
+
+def open_positions(months: list[pd.DataFrame]) -> pd.DataFrame:
+    """Cada fundo com a **última carteira aberta** (até 1% confidencial): base da lista detalhada.
+    A regra permite omitir posições por até 6 meses; vencido o prazo, a CVM republica o mês com o
+    detalhe. Sem mês aberto na janela, fica o mês com menos sigilo (o mais recente, no empate)."""
+    allm = _all(months)
+    if allm.empty:
+        return allm
+    conf = confidential_share(allm)
+    conf["open"] = conf["conf"] <= OPEN_MAX
+    conf["neg_conf"] = -conf["conf"].round(3)
+    conf = conf.sort_values(["fund_id", "open", "neg_conf", "date"])
     pick = conf.drop_duplicates("fund_id", keep="last")[["fund_id", "date"]]
     return allm.merge(pick, on=["fund_id", "date"]).reset_index(drop=True)
 
@@ -146,12 +158,44 @@ def credit_from_anbima(classe_anbima: str) -> str | None:
     return None
 
 
-def summarize(pos: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(resumo por fundo, maiores posições). Resumo: fund_id, date, níveis, % por grupo,
-    credito, credito_why."""
+def chain_dates(pos: pd.DataFrame, min_weight: float = 0.05) -> pd.Series:
+    """Data mais antiga entre a carteira do fundo e as dos fundos investidos relevantes (≥5%)
+    que foram abertos com ela: é a data da lista detalhada."""
+    own = pos.groupby("fund_id")["date"].max()
+    w = _weights(pos)
+    edges = w[(w["bucket"] == "FUNDO") & w["child"].isin(own.index) & (w["child"] != w["fund_id"])
+              & (w["w"] >= min_weight)][["fund_id", "child"]].drop_duplicates()  # fmt: skip
+    dates = own.copy()
+    for _ in range(MAX_DEPTH):
+        child_min = edges.assign(d=edges["child"].map(dates)).groupby("fund_id")["d"].min()
+        merged = pd.concat([dates, child_min.reindex(dates.index)], axis=1).min(axis=1)
+        if merged.equals(dates):
+            break
+        dates = merged
+    return dates
+
+
+def summarize(
+    pos: pd.DataFrame, detail: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(resumo por fundo, maiores posições). O resumo (% por grupo, crédito) usa ``pos`` — a
+    carteira mais recente; as maiores posições usam ``detail`` — a última carteira aberta de cada
+    fundo (padrão: a mesma). Resumo: fund_id, date, níveis, % por grupo, credito, credito_why,
+    detail_date (data da lista detalhada) e sigilo (parte confidencial na carteira mais recente)."""
+    cols = [
+        "fund_id",
+        "date",
+        "levels",
+        *BUCKETS,
+        "credito",
+        "credito_why",
+        "detail_date",
+        "sigilo",
+    ]
     if pos.empty:
-        return (pd.DataFrame(columns=["fund_id", "date", "levels", *BUCKETS, "credito", "credito_why"]),
+        return (pd.DataFrame(columns=cols),
                 pd.DataFrame(columns=["fund_id", "rank", "label", "bucket", "weight"]))  # fmt: skip
+    detail = pos if detail is None or detail.empty else detail
     dates = pos.groupby("fund_id")["date"].max()
     w, depth = look_through(pos)
     by = w.pivot_table(index="fund_id", columns="bucket", values="w", aggfunc="sum", fill_value=0.0)
@@ -160,19 +204,22 @@ def summarize(pos: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             by[b] = 0.0
     by = by[BUCKETS]
     cls = [credit_class(r) for _i, r in by.iterrows()]
+    hidden = w["w"].where(w["label"].str.startswith(_CONF_LABEL), 0.0).groupby(w["fund_id"]).sum()
+    wd, _depth = look_through(detail) if detail is not pos else (w, depth)
     summary = by.assign(
         credito=[c[0] for c in cls], credito_why=[c[1] for c in cls],
         date=dates.reindex(by.index), levels=depth.reindex(by.index).fillna(0).astype(int),
+        detail_date=chain_dates(detail).reindex(by.index),
+        sigilo=hidden.reindex(by.index).fillna(0.0),
     ).reset_index()  # fmt: skip
     top = (
-        w[w["bucket"] != "CAIXA"]
+        wd[wd["bucket"] != "CAIXA"]
         .groupby(["fund_id", "label", "bucket"], as_index=False)["w"]
         .sum()
         .sort_values(["fund_id", "w"], ascending=[True, False])
     )
     top["rank"] = top.groupby("fund_id").cumcount() + 1
     top = top[top["rank"] <= TOP_N].rename(columns={"w": "weight"})
-    cols = ["fund_id", "date", "levels", *BUCKETS, "credito", "credito_why"]
     return summary[cols], top[["fund_id", "rank", "label", "bucket", "weight"]].reset_index(
         drop=True
     )

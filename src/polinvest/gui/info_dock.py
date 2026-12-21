@@ -159,6 +159,8 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
             )
             parts.append(f"<h4>{e(title)}</h4><table>{body}</table>")
 
+    last_q = g("stats.last_date")
+    upto = f", até {last_q:%d/%m/%Y}" if hasattr(last_q, "strftime") else ""
     risk = g("lamina.risco")
     taxa, taxa_src = None, ""
     for key, src in (
@@ -169,6 +171,15 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
     ):
         if g(key) is not None:
             taxa, taxa_src = g(key), src
+            when = (
+                g("lamina.date")
+                if key.startswith("lamina")
+                else g("extrato.date")
+                if key.startswith("extrato")
+                else None
+            )
+            if hasattr(when, "strftime"):
+                taxa_src += f" de {when:%m/%Y}"
             if key.startswith("fee_hist") and g("fee_hist.desde") is not None:
                 d = g("fee_hist.desde")
                 taxa_src += f", desde {d:%m/%Y}; pode ter mudado" if hasattr(d, "strftime") else ""
@@ -230,9 +241,10 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
             f"<tr><td style='color:#8b949e;padding-right:10px;vertical-align:top'>Nota</td><td>{nota}</td></tr>"
         )
         parts.append("<h4>Classificação efetiva</h4><table>" + "".join(rows) + "</table>"
-                     "<p style='color:#8b949e'>Ajuste com o clique direito na tabela de fundos.</p>")  # fmt: skip
+                     f"<p style='color:#8b949e'>Nota com cotas{upto.replace(',', '') or ''}. "
+                     "Ajuste com o clique direito na tabela de fundos.</p>")  # fmt: skip
 
-    table("Números (cota diária da CVM)", [
+    table(f"Números (cota diária da CVM{upto})", [
         ("Última cota", f"{fmt.num(float(g('stats.quota') or 0), 6)} em {g('stats.last_date'):%d/%m/%Y}" if g("stats.last_date") else "—"),
         ("Cota desde", f"{g('stats.first_date'):%d/%m/%Y}" if g("stats.first_date") else "—"),
         ("12 meses", _pct(g("stats.ret_12m"), 1, signed=True)),
@@ -264,10 +276,30 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
         )
         levels = int(g("portfolio.levels") or 0)
         via = f"; aberta através de {levels} nível(is) de fundos investidos" if levels else ""
+        when = g("portfolio.date")
+        detail_when = g("portfolio.detail_date") or when
+        hidden = float(g("portfolio.sigilo") or 0.0)
+        secret = (
+            f" {fmt.num(hidden * 100, 0)}% dela está em sigilo (a regra permite omitir o ativo por até "
+            "6 meses; o grupo é informado)."
+            if hidden >= 0.01
+            else ""
+        )
+        older = (
+            f"última carteira aberta, de {detail_when:%m/%Y}"
+            if hasattr(detail_when, "strftime") and detail_when != when
+            else f"carteira de {detail_when:%m/%Y}"
+            if hasattr(detail_when, "strftime")
+            else ""
+        )
         parts.append(
-            f"<h4>Carteira (CVM, {g('portfolio.date'):%m/%Y})</h4><table>{''.join(bars)}</table>"
-            f"<p style='color:#8b949e'>Composição e Diversificação das Aplicações{via}.</p>"
-            + (f"<b>Maiores posições</b><table>{top}</table>" if top else "")
+            f"<h4>Carteira (CVM, resumo de {when:%m/%Y})</h4><table>{''.join(bars)}</table>"
+            f"<p style='color:#8b949e'>Composição e Diversificação das Aplicações de {when:%m/%Y}{via}.{secret}</p>"
+            + (
+                f"<b>Maiores posições</b> <span style='color:#8b949e'>({older})</span><table>{top}</table>"
+                if top
+                else ""
+            )
         )
 
     if g("style.bench"):
@@ -294,7 +326,13 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
             and down == down
         ):
             rows_s.append(("Captura alta / queda", f"{up * 100:.0f}% / {down * 100:.0f}%"))
-        table("Estilo e índice (análise dos retornos semanais)", rows_s)
+        wk = g("style.weeks")
+        span = (
+            f", {int(wk)} semanas{upto.replace(', até', ' até')}"
+            if isinstance(wk, (int, float)) and wk == wk
+            else ""
+        )
+        table(f"Estilo e índice (retornos semanais{span})", rows_s)
 
     table("Custos e regras (CVM)", [
         ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nos arquivos abertos"),
@@ -304,6 +342,7 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
         ("Resgate", resgate),
         ("Carência", f"{int(float(carencia))} dias" if isinstance(carencia, (int, float)) and carencia > 0 else "—"),
         ("Condomínio", str(g("extrato.condominio") or "—")),
+        ("Regras do extrato de", f"{g('extrato.date'):%m/%Y}" if hasattr(g("extrato.date"), "strftime") else "—"),
         ("Crédito privado", f"até {fmt.num(float(g('lamina.pct_credito_privado') or 0), 0)} % do PL" if g("lamina.pct_credito_privado") else "—"),
         ("Exterior", f"até {fmt.num(float(g('lamina.pct_exterior') or 0), 0)} % do PL" if g("lamina.pct_exterior") else "—"),
         ("Remuneração do distribuidor", str(g("lamina.remun_distribuidor") or "—")[:200]),

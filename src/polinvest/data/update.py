@@ -57,11 +57,12 @@ def scopes() -> dict[str, list[str] | None]:
 REGISTRY_REFRESH_DAYS = 7
 LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
 RECENT_MONTHS = 2
-CDA_MONTHS = 6  # carteiras: 6 meses publicados (cada fundo fica com o mais novo sem sigilo)
-CDA_LOOKBACK = 10  # a CDA sai com 1–3 meses de atraso; procura até 10 meses para trás
-# a CVM republica o mês quando vence o sigilo das posições confidenciais (90 dias é o comum;
-# alguns fundos têm prazo maior): baixa de novo o mês depois desses marcos
-CDA_RELEASE_DAYS = (95, 185)
+CDA_MONTHS = 9  # carteiras: 9 meses publicados (sigilo de até 6 meses + atraso de publicação)
+CDA_LOOKBACK = 12  # a CDA sai com 1–3 meses de atraso; procura até 12 meses para trás
+# a CVM republica o mês quando vence o sigilo (até ~6 meses): enquanto o mês tem menos de
+# CDA_SECRECY_DAYS, baixa de novo uma vez por mês (os 2 mais novos, toda semana)
+CDA_SECRECY_DAYS = 215
+CDA_RECHECK_DAYS = 30
 EXTRATO_YEARS = 4  # cada fundo entrega o extrato uma vez por ano, em meses diferentes
 # muda quando o critério de leitura do informe diário muda: força reprocessar (da cópia local)
 DAILY_VERSION = "CVM_D2"
@@ -193,29 +194,36 @@ def update_funds(
 def update_fund_portfolios(
     store: DataStore, dl: Downloader, today: date, say: Callable[[str], None]
 ) -> int:
-    """Baixa os meses recentes da CDA (os 2 mais novos são revistos semanalmente; os demais,
-    de novo quando vence o sigilo das posições confidenciais) e recalcula as carteiras."""
+    """Baixa os meses recentes da CDA e recalcula as carteiras se algo mudou. Os 2 meses mais
+    novos são revistos toda semana; os demais, uma vez por mês enquanto ainda podem ter posições
+    em sigilo (a CVM republica o mês aberto quando o prazo vence). Cada mês lido fica guardado
+    na base, e só o mês novo ou republicado é lido de novo."""
     from polinvest.market import fund_portfolio
 
-    contents: list[bytes] = []
+    months: list[str] = []
     changed = False
+    have = store.cda_months()
     yy, mm = today.year, today.month
     for _ in range(CDA_LOOKBACK):
         yy, mm = (yy - 1, 12) if mm == 1 else (yy, mm - 1)
-        if len(contents) == CDA_MONTHS:
+        if len(months) == CDA_MONTHS:
             break
-        name, fname = f"CVM_CDA_{yy}{mm:02d}", f"cda_fi_{yy}{mm:02d}.zip"
-        fresh = len(contents) < 2 and not store.b3_file_recent(
-            name, today - timedelta(days=REGISTRY_REFRESH_DAYS)
-        )
-        month_end = (date(yy + mm // 12, mm % 12 + 1, 1)) - timedelta(days=1)
-        for days in CDA_RELEASE_DAYS:
-            release = month_end + timedelta(days=days)
-            if today >= release and not store.b3_file_recent(name, release):
-                fresh = True  # baixado antes de vencer o sigilo: a versão nova vem aberta
+        key = f"{yy}{mm:02d}"
+        name, fname = f"CVM_CDA_{key}", f"cda_fi_{key}.zip"
+        month_end = date(yy + mm // 12, mm % 12 + 1, 1) - timedelta(days=1)
+        fresh = (len(months) < 2 and not store.b3_file_recent(name, today - timedelta(days=REGISTRY_REFRESH_DAYS))) or (
+            (today - month_end).days <= CDA_SECRECY_DAYS
+            and not store.b3_file_recent(name, today - timedelta(days=CDA_RECHECK_DAYS))
+        )  # fmt: skip
         cached = _archived(dl, "cvm", fname)
         if store.b3_file_done(name) and cached is not None and not fresh:
-            contents.append(cached.read_bytes())
+            if key not in have:  # baixado antes desta versão: lê a cópia local uma vez
+                say(f"Fundos: lendo carteira {mm:02d}/{yy} (cópia local)…")
+                with store.released():
+                    pos = cvm.parse_cda(cached.read_bytes())
+                store.replace_cda_month(key, pos)
+                changed = True
+            months.append(key)
             continue
         say(f"Fundos: carteiras {mm:02d}/{yy} (composição da CVM)…")
         try:
@@ -225,15 +233,24 @@ def update_fund_portfolios(
             continue  # mês ainda não publicado
         store.record_raw(raw)
         store.mark_b3_file(name, len(raw.content))
-        contents.append(raw.content)
+        same = cached is not None and cached.name.endswith(raw.sha256[:12])
+        if same and key in have:  # republicação ainda não saiu: nada a reler
+            months.append(key)
+            continue
+        with store.released():
+            pos = cvm.parse_cda(raw.content)
+        store.replace_cda_month(key, pos)
+        months.append(key)
         changed = True
     empty = not store._run("SELECT count(*) FROM fund_portfolio")[0][0]
-    if not contents or not (changed or empty):
+    if not months or not (changed or empty):
         return 0
-    say("Fundos: abrindo carteiras (fundos que investem em fundos)…")
+    say("Fundos: abrindo carteiras (resumo do mês mais recente, detalhe da última aberta)…")
+    data = store.cda_positions(months)
     with store.released():
-        months = [cvm.parse_cda(c) for c in contents]
-        summary, top = fund_portfolio.summarize(fund_portfolio.latest_positions(months))
+        summary, top = fund_portfolio.summarize(
+            fund_portfolio.latest_positions(data), fund_portfolio.open_positions(data)
+        )
     store.replace_fund_portfolio(summary, top)
     return len(summary)
 

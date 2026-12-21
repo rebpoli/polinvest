@@ -166,7 +166,7 @@ def test_fee_history_from_registry_archive() -> None:
 def test_prefers_month_without_confidential_positions() -> None:
     from datetime import date
 
-    from polinvest.market.fund_portfolio import latest_positions
+    from polinvest.market.fund_portfolio import latest_positions, open_positions, summarize
 
     def month(d: date, rows: list[tuple[str, str, str, float]]) -> pd.DataFrame:
         return pd.DataFrame(
@@ -179,8 +179,14 @@ def test_prefers_month_without_confidential_positions() -> None:
     nov = month(date(2026, 11, 30), [("M", "SOB", "Posição confidencial (Títulos Públicos)", 80.0),
                                      ("M", "SOB", "LFT 2029", 20.0), ("A", "SOB", "LFT 2028", 10.0),
                                      ("C", "CONF", "Posição confidencial (Ações)", 5.0)])  # fmt: skip
-    pos = latest_positions([aug, nov])
+    pos = open_positions([aug, nov])
     picked = pos.drop_duplicates("fund_id").set_index("fund_id")["date"]
     assert picked["M"] == date(2026, 8, 31)  # novembro 80% sigiloso: usa agosto, já liberado
     assert picked["A"] == date(2026, 11, 30)  # aberto: o mais recente
     assert picked["C"] == date(2026, 11, 30)  # sem mês aberto: o mais recente mesmo assim
+    # resumo pelo mês mais recente (novembro), maiores posições pela última carteira aberta
+    summary, top = summarize(latest_positions([aug, nov]), pos)
+    m = summary.set_index("fund_id").loc["M"]
+    assert m["date"] == date(2026, 11, 30) and m["detail_date"] == date(2026, 8, 31)
+    assert abs(m["sigilo"] - 0.8) < 1e-9 and abs(m["SOB"] - 1.0) < 1e-9
+    assert top[top.fund_id == "M"].iloc[0]["label"] == "NTN-B 2050"  # detalhe sem "confidencial"

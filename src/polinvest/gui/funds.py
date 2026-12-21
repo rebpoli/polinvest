@@ -112,7 +112,7 @@ COLUMNS: list[tuple[str, str, str, str]] = [
         "senão, o que domina a análise de estilo (⚠ = declara outro).",
     ),
     ("excess_12m", "vs índ.", "pct", "Retorno em 12 meses menos o do índice de comparação (p.p.)"),
-    ("pl", "PL R$ mi", "mi", "Patrimônio líquido, em milhões de reais"),
+    ("pl", "PL mi", "mi", "Patrimônio líquido, em milhões de reais"),
     (
         "taxa_adm",
         "Taxa",
@@ -127,6 +127,7 @@ COLUMNS: list[tuple[str, str, str, str]] = [
 ]
 SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
 MAX_SORT = 4  # critérios de ordenação encadeados
+DATA_COL_WIDTH = 62  # largura única das colunas de dados (depois de +, Fundo e Nota)
 # colunas em que o 1º clique ordena do menor para o maior (texto, custo, risco, prazo)
 ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_adm", "bench", "vol_12m"}
 SortKeys = list[tuple[str, bool]]  # (coluna, crescente?) na ordem de prioridade
@@ -909,12 +910,10 @@ class FundsPage(QWidget):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        widths = {
-            "stars": 98, "bench": 58, "excess_12m": 48, "tipo": 54, "credito": 44, "risco": 38,
-            "liquidez": 44, "pl": 66, "taxa_adm": 44, "ret_12m": 54,
-        }  # fmt: skip
-        for i, (col, *_rest) in enumerate(COLUMNS[2:], start=2):
-            self.table.setColumnWidth(i, widths.get(col, 50))
+        # "+", Fundo (estica) e Nota têm largura própria; as demais, todas iguais
+        self.table.setColumnWidth(2, 98)
+        for i in range(3, len(COLUMNS)):
+            self.table.setColumnWidth(i, DATA_COL_WIDTH)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setColumnWidth(0, 28)
         self.table.clicked.connect(self._clicked)
