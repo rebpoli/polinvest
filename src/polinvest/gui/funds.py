@@ -129,7 +129,7 @@ COLUMNS: list[tuple[str, str, str, str]] = [
 ]
 SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
 MAX_SORT = 4  # critérios de ordenação encadeados
-DATA_COL_WIDTH = 62  # largura única das colunas de dados (depois de +, Fundo e Nota)
+DATA_COL_WIDTH = 70  # largura única das colunas de dados (depois de +, Fundo e Nota)
 # colunas em que o 1º clique ordena do menor para o maior (texto, custo, risco, prazo)
 ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_adm", "bench", "vol_12m"}
 SortKeys = list[tuple[str, bool]]  # (coluna, crescente?) na ordem de prioridade
