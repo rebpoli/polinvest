@@ -168,13 +168,45 @@ def guess_class(classe: str, name: str, benchmark: str, vol: float) -> tuple[str
     return "OUTRO", f"classe oficial não reconhecida ({classe})"
 
 
+def by_portfolio(
+    code: str, why: str, cart: object, cart_date: object, name: str, benchmark: str, vol: float
+) -> tuple[str, str]:
+    """O que o fundo tem (carteira CDA da CVM) corrige o que o regulamento permite: classe
+    "crédito livre" ou nome "crédito privado" com carteira em títulos públicos não é RF-CP;
+    RF-DI/RF-LP com metade da renda fixa em crédito privado é RF-CP."""
+    if not isinstance(cart, str) or cart in ("", "Não informado"):
+        return code, why
+    when = f" ({cart_date:%m/%Y})" if hasattr(cart_date, "strftime") else ""
+    if code == "RF-CP" and cart in ("Soberano", "Bancário"):
+        text = f"{fold(name)} {fold(benchmark)}"
+        what = "títulos públicos" if cart == "Soberano" else "títulos de bancos"
+        if _IPCA.search(text):
+            new = "RF-IPCA"
+        elif _PRE.search(text):
+            new = "RF-PRE"
+        elif vol == vol and vol < DI_MAX_VOL:
+            new = "RF-DI"
+        else:
+            new = "RF-LP"
+        return new, f"{why}, mas a carteira CVM{when} é quase só {what} (crédito: {cart.lower()})"
+    if code in ("RF-DI", "RF-LP") and cart == "Crédito privado":
+        return (
+            "RF-CP",
+            f"{why}, mas a carteira CVM{when} tem metade ou mais da renda fixa em crédito privado",
+        )
+    return code, why
+
+
 def classify(df: pd.DataFrame) -> pd.DataFrame:
-    """Colunas classe_auto e classe_auto_why para cada fundo."""
+    """Colunas classe_auto e classe_auto_why para cada fundo (classe oficial, nome, oscilação
+    e, quando há, a carteira da CVM)."""
+    none = pd.Series(None, index=df.index, dtype=object)
     rows = [
-        guess_class(c, n, b, v)
-        for c, n, b, v in zip(
+        by_portfolio(*guess_class(c, n, b, v), cart, cd, n, b, v)
+        for c, n, b, v, cart, cd in zip(
             df["classe"].fillna(""), df["name"].fillna(""), df["benchmark"].fillna(""),
-            df["vol_12m"].astype(float), strict=True,
+            df["vol_12m"].astype(float), df.get("cart_credito", none), df.get("cart_date", none),
+            strict=True,
         )
     ]  # fmt: skip
     return pd.DataFrame(rows, columns=["classe_auto", "classe_auto_why"], index=df.index)

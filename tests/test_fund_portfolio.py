@@ -85,3 +85,19 @@ def test_credit_from_anbima_when_no_portfolio() -> None:
     assert (
         guess_credit("Misto", "da renda fixa: ...", None, "Soberano")[0] == "Misto"
     )  # carteira manda
+
+
+def test_type_follows_portfolio() -> None:
+    from datetime import date
+
+    from polinvest.market.fund_rating import by_portfolio
+
+    d = date(2026, 10, 31)
+    code, why = by_portfolio("RF-CP", "classe oficial: renda fixa crédito livre", "Soberano", d,
+                             "FUNDO X RF CRÉDITO PRIVADO", "DI de um dia", 0.0005)  # fmt: skip
+    assert code == "RF-DI" and "carteira CVM (10/2026)" in why and "títulos públicos" in why
+    assert by_portfolio("RF-CP", "", "Bancário", d, "X IPCA", "", 0.03)[0] == "RF-IPCA"
+    assert by_portfolio("RF-CP", "", "Soberano", d, "X", "", 0.03)[0] == "RF-LP"
+    assert by_portfolio("RF-DI", "", "Crédito privado", d, "X", "", 0.001)[0] == "RF-CP"
+    assert by_portfolio("RF-CP", "", "Misto", d, "X", "", 0.001)[0] == "RF-CP"  # misto continua
+    assert by_portfolio("RF-CP", "", None, None, "X", "", 0.001)[0] == "RF-CP"  # sem carteira
