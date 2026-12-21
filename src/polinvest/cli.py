@@ -40,7 +40,14 @@ def _cmd_data_update(args: argparse.Namespace) -> int:
 
     with DataStore() as store:
         print(f"Base: {store.path}")
-        results = update_all(store, args.series or None, progress=print, full=args.full)
+        results = update_all(
+            store,
+            args.series or None,
+            progress=print,
+            full=args.full,
+            enable_yahoo=args.yahoo or Settings.load().enable_yahoo,
+            cotahist_from=args.cotahist_desde,
+        )
     failed = [r for r in results if r.failure]
     print(f"\n{len(results) - len(failed)} séries atualizadas, {len(failed)} com falha.")
     return 1 if failed else 0
@@ -50,21 +57,23 @@ def _cmd_data_status(_: argparse.Namespace) -> int:
     from polinvest.data.store import DataStore
 
     with DataStore() as store:
-        rows = store.status()
+        rows = store.status() + store.dataset_status()
         print(f"Base: {store.path}\n")
     if not rows:
         print("Base vazia. Rode: polinvest data update")
         return 0
     print(
-        f"{'Série':<12} {'Nome':<20} {'Fonte':<6} {'Início':<11} {'Fim':<11} {'Obs.':>7}  Qualidade"
+        f"{'Série':<12} {'Nome':<40} {'Fonte':<9} {'Início':<11} {'Fim':<11} {'Obs.':>10}  Qualidade"
     )
-    print("-" * 86)
+    print("-" * 112)
     for r in rows:
         first = f"{r.first_date:%d/%m/%Y}" if r.first_date else "—"
         last = f"{r.last_date:%d/%m/%Y}" if r.last_date else "—"
         quality = "ok" if not (r.errors or r.warnings) else f"{r.errors} erros, {r.warnings} avisos"
         print(
-            f"{r.series_id:<12} {r.name:<20} {r.source:<6} {first:<11} {last:<11} {r.n_obs:>7}  {quality}"
+            f"{r.series_id:<12} {r.name[:40]:<40} {r.source:<9} {first:<11} {last:<11} {r.n_obs:>10,}  {quality}".replace(
+                ",", "."
+            )
         )
     return 0
 
@@ -132,8 +141,20 @@ def build_parser() -> argparse.ArgumentParser:
     data = sub.add_parser("data", help="base de dados histórica local")
     dsub = data.add_subparsers(dest="data_cmd", required=True)
     up = dsub.add_parser("update", help="baixa/atualiza as séries (incremental)")
-    up.add_argument("series", nargs="*", help=f"séries (padrão: todas): {', '.join(SERIES)}")
+    up.add_argument(
+        "series",
+        nargs="*",
+        help=f"séries ou conjuntos (padrão: todos): {', '.join([*SERIES, 'TESOURO', 'COTAHIST', 'OHLC'])}",
+    )
     up.add_argument("--full", action="store_true", help="rebaixa todo o histórico")
+    up.add_argument("--yahoo", action="store_true", help="inclui o OHLC do provedor opcional Yahoo")
+    up.add_argument(
+        "--cotahist-desde",
+        type=int,
+        default=1994,
+        metavar="ANO",
+        help="primeiro ano do COTAHIST da B3 (padrão 1994; mínimo 1986; anos recentes têm ~100 MB)",
+    )
     up.set_defaults(func=_cmd_data_update)
     st = dsub.add_parser("status", help="cobertura e qualidade de cada série")
     st.set_defaults(func=_cmd_data_status)

@@ -200,8 +200,6 @@ def _seed(db: Path) -> None:
 
 
 def test_data_page_multi_selection_periods_and_base(qtbot, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
-    from PySide6.QtCore import QItemSelectionModel
-
     from polinvest.gui import plotkit
     from polinvest.gui.data_page import DataPage
 
@@ -209,10 +207,7 @@ def test_data_page_multi_selection_periods_and_base(qtbot, tmp_path: Path) -> No
     _seed(db)
     page = DataPage(db)
     qtbot.addWidget(page)
-    sm = page.table.selectionModel()
-    flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
-    for r in range(2):
-        sm.select(page.table.model().index(r, 0), flags)
+    page.select_series(["CDI", "PTAX_USD"])
     assert page.selected_ids() == ["CDI", "PTAX_USD"]
     drawn = page.cross.series
     assert len(drawn) == 2

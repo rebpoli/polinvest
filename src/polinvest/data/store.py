@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS ohlc (
     source  VARCHAR NOT NULL,
     PRIMARY KEY (key, date)
 );
+ALTER TABLE ohlc ADD COLUMN IF NOT EXISTS adj_close DOUBLE;  -- fechamento ajustado (proventos)
 CREATE TABLE IF NOT EXISTS tesouro (
     tipo         VARCHAR NOT NULL,
     vencimento   DATE NOT NULL,
@@ -65,6 +68,28 @@ CREATE TABLE IF NOT EXISTS tesouro (
     pu_venda     DOUBLE,
     pu_base      DOUBLE,
     PRIMARY KEY (tipo, vencimento, date)
+);
+CREATE TABLE IF NOT EXISTS b3_daily (
+    ticker    VARCHAR NOT NULL,
+    date      DATE NOT NULL,
+    open      DOUBLE,
+    high      DOUBLE,
+    low       DOUBLE,
+    close     DOUBLE NOT NULL,
+    avg       DOUBLE,
+    trades    BIGINT,
+    quantity  BIGINT,
+    volume    DOUBLE,            -- R$
+    bdi       VARCHAR,           -- 02 ação, 12 FII, 14 ETF…
+    especi    VARCHAR,
+    name      VARCHAR,
+    isin      VARCHAR,
+    PRIMARY KEY (ticker, date)
+);
+CREATE TABLE IF NOT EXISTS b3_files (
+    name         VARCHAR PRIMARY KEY,   -- ex.: A2024, D18122026
+    rows         BIGINT NOT NULL,
+    ingested_at  TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS quality_issues (
     series_id    VARCHAR NOT NULL,
@@ -133,6 +158,16 @@ class DataStore:
     @property
     def raw_dir(self) -> Path:
         return self.path.parent / "raw"
+
+    @contextmanager
+    def released(self) -> Iterator[None]:
+        """Solta a base durante uma operação longa sem banco (ex.: download de 100 MB), para
+        que o app e outros processos possam lê-la; reabre ao final."""
+        self.con.close()
+        try:
+            yield
+        finally:
+            self.con = _connect(self.path, 60.0)
 
     def close(self) -> None:
         self.con.close()
@@ -219,15 +254,22 @@ class DataStore:
                 "low": frame.get("low"),
                 "close": frame["close"].astype(float),
                 "source": source,
+                "adj_close": frame.get("adj_close", None),
             }
         ).dropna(subset=["close"])
         before = self._ohlc_count(key)
         self.con.register("incoming_ohlc", data)
         try:
-            self._run("INSERT OR REPLACE INTO ohlc SELECT * FROM incoming_ohlc")
+            self._run(
+                "INSERT OR REPLACE INTO ohlc (key, date, open, high, low, close, source, adj_close) "
+                "SELECT key, date, open, high, low, close, source, adj_close FROM incoming_ohlc"
+            )
         finally:
             self.con.unregister("incoming_ohlc")
         return self._ohlc_count(key) - before
+
+    def ohlc_total(self) -> int:
+        return int(str(self._run("SELECT count(*) FROM ohlc")[0][0]))
 
     def _ohlc_count(self, key: str) -> int:
         return int(str(self._run("SELECT count(*) FROM ohlc WHERE key = ?", [key])[0][0]))
@@ -235,7 +277,8 @@ class DataStore:
     def get_ohlc(self, key: str) -> pd.DataFrame:
         """DataFrame indexado por data com colunas open, high, low, close."""
         df = self.con.execute(
-            "SELECT date, open, high, low, close FROM ohlc WHERE key = ? ORDER BY date", [key]
+            "SELECT date, open, high, low, close, adj_close FROM ohlc WHERE key = ? ORDER BY date",
+            [key],
         ).df()
         df.index = pd.DatetimeIndex(df.pop("date"))
         return df
@@ -243,6 +286,82 @@ class DataStore:
     def ohlc_last_date(self, key: str) -> date | None:
         value = self._run("SELECT max(date) FROM ohlc WHERE key = ?", [key])[0][0]
         return value if isinstance(value, date) else None
+
+    # --- B3 COTAHIST ---
+    def b3_file_done(self, name: str) -> bool:
+        return bool(self._run("SELECT count(*) FROM b3_files WHERE name = ?", [name])[0][0])
+
+    def ingest_b3(self, name: str, frame: pd.DataFrame) -> int:
+        """Grava um arquivo COTAHIST (anual ou diário) numa transação. Retorna linhas novas."""
+        before = self.b3_count()
+        self.con.register("incoming_b3", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run(
+                "INSERT OR REPLACE INTO b3_daily SELECT ticker, date, open, high, low, close, avg, "
+                "trades, quantity, volume, bdi, especi, name, isin FROM incoming_b3"
+            )
+            self._run(
+                "INSERT OR REPLACE INTO b3_files VALUES (?, ?, ?)",
+                [name, len(frame), datetime.now(UTC)],
+            )
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_b3")
+        return self.b3_count() - before
+
+    def b3_count(self) -> int:
+        return int(str(self._run("SELECT count(*) FROM b3_daily")[0][0]))
+
+    def b3_range(self) -> tuple[date | None, date | None]:
+        lo, hi = self._run("SELECT min(date), max(date) FROM b3_daily")[0]
+        return (lo if isinstance(lo, date) else None, hi if isinstance(hi, date) else None)
+
+    def get_b3_ohlc(self, ticker: str) -> pd.DataFrame:
+        df = self.con.execute(
+            "SELECT date, open, high, low, close, volume FROM b3_daily WHERE ticker = ? ORDER BY date",
+            [ticker],
+        ).df()
+        df.index = pd.DatetimeIndex(df.pop("date"))
+        return df
+
+    def dataset_status(self) -> list[SeriesStatus]:
+        """Conjuntos que não são séries únicas (Tesouro, COTAHIST, OHLC) para a tela Dados."""
+        out = []
+        for sid, name, source, unit, sql in [
+            (
+                "TESOURO",
+                "Tesouro Direto (todos os títulos)",
+                "tesouro",
+                "taxa e PU",
+                "SELECT min(date), max(date), count(*) FROM tesouro",
+            ),
+            (
+                "COTAHIST",
+                "B3: OHLC de todos os ativos à vista",
+                "b3",
+                "R$ (sem ajuste)",
+                "SELECT min(date), max(date), count(*) FROM b3_daily",
+            ),
+            (
+                "OHLC",
+                "OHLC dos indicadores (Bitstamp, Yahoo)",
+                "vários",
+                "OHLC",
+                "SELECT min(date), max(date), count(*) FROM ohlc",
+            ),
+        ]:
+            lo, hi, n = self._run(sql)[0]
+            if n:
+                first = lo if isinstance(lo, date) else None
+                last = hi if isinstance(hi, date) else None
+                out.append(
+                    SeriesStatus(sid, name, source, unit, "D", first, last, int(str(n)), None, 0, 0)
+                )
+        return out
 
     def replace_tesouro(self, frame: pd.DataFrame) -> int:
         """Substitui a tabela do Tesouro pelo arquivo completo. Retorna linhas novas."""

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
 from polinvest.data.catalog import SERIES, SeriesSpec
 from polinvest.data.derived import DERIVED
-from polinvest.data.download import Downloader
-from polinvest.data.sources import anbima, b3, bcb, tesouro
+from polinvest.data.download import Downloader, NotFound
+from polinvest.data.sources import anbima, b3, bcb, cotahist, tesouro
 from polinvest.data.store import DataStore
 from polinvest.data.validate import validate
 
@@ -30,7 +30,111 @@ class UpdateResult:
 FETCHERS = {"bcb": bcb.fetch, "b3": b3.fetch, "anbima": anbima.fetch}
 
 # Conjuntos que não são uma série única (tabelas próprias)
-DATASETS = {"TESOURO": "Tesouro Direto (taxas e preços)"}
+DATASETS = {
+    "TESOURO": "Tesouro Direto (taxas e preços)",
+    "COTAHIST": "B3 COTAHIST (OHLC diário de todos os ativos à vista)",
+    "OHLC": "OHLC diário dos indicadores do painel (Bitstamp, Yahoo)",
+}
+DAILY_LOOKBACK_DAYS = 31  # lacuna maior que isso no ano corrente → baixa o arquivo anual
+
+
+def update_cotahist(
+    store: DataStore,
+    dl: Downloader,
+    today: date,
+    *,
+    first_year: int,
+    progress: Progress | None = None,
+) -> UpdateResult:
+    """Anuais completos uma vez; no ano corrente, arquivos diários só dos dias que faltam."""
+    say = progress or (lambda _m: None)
+    new = 0
+    for year in range(first_year, today.year):
+        name = f"A{year}"
+        if store.b3_file_done(name):
+            continue
+        say(f"COTAHIST {year}: baixando arquivo anual…")
+        with store.released():  # download e leitura sem segurar a base
+            raw = dl.get(
+                "b3_cotahist",
+                cotahist.annual_url(year),
+                name=f"COTAHIST_{name}.zip",
+                check=cotahist.expect_zip,
+            )
+            frame = cotahist.parse(raw.content)
+        store.record_raw(raw)
+        new += store.ingest_b3(name, frame)
+        say(f"COTAHIST {year}: ok ({store.b3_count():,} linhas no total)".replace(",", "."))
+
+    _lo, last = store.b3_range()
+    year_start = date(today.year, 1, 1)
+    if (
+        last is None
+        or last < year_start - timedelta(days=1)
+        or (today - last).days > DAILY_LOOKBACK_DAYS
+    ):
+        # ano corrente sem dados (ou lacuna grande): o anual do ano traz tudo até ontem
+        name = f"A{today.year}"
+        say(f"COTAHIST {today.year}: baixando arquivo do ano até hoje…")
+        try:
+            with store.released():
+                raw = dl.get(
+                    "b3_cotahist",
+                    cotahist.annual_url(today.year),
+                    name=f"COTAHIST_{name}.zip",
+                    check=cotahist.expect_zip,
+                )
+                frame = cotahist.parse(raw.content)
+            store.record_raw(raw)
+            new += store.ingest_b3(f"{name}_parcial_{today:%Y%m%d}", frame)
+        except NotFound:
+            pass  # início de janeiro: o arquivo do ano ainda não existe
+        _lo, last = store.b3_range()
+
+    d = (last or year_start) + timedelta(days=1)
+    while d <= today:
+        if d.weekday() < 5:
+            name = f"D{d:%d%m%Y}"
+            if not store.b3_file_done(name):
+                try:
+                    raw = dl.get(
+                        "b3_cotahist",
+                        cotahist.daily_url(d),
+                        name=f"COTAHIST_{name}.zip",
+                        check=cotahist.expect_zip,
+                    )
+                except NotFound:
+                    d += timedelta(days=1)
+                    continue  # feriado ou pregão ainda não publicado
+                store.record_raw(raw)
+                new += store.ingest_b3(name, cotahist.parse(raw.content))
+                say(f"COTAHIST {d:%d/%m/%Y}: ok")
+        d += timedelta(days=1)
+    _lo, last = store.b3_range()
+    return UpdateResult("COTAHIST", new, store.b3_count(), last, 0, 0)
+
+
+def update_ohlc(
+    store: DataStore, dl: Downloader, *, enable_yahoo: bool, progress: Progress | None = None
+) -> UpdateResult:
+    """Baixa (incremental) o OHLC diário de todos os indicadores com fonte remota."""
+    from polinvest.market.history import HISTORY, _load_remote
+
+    say = progress or (lambda _m: None)
+    new, failures = 0, []
+    before = store.ohlc_total()
+    for key, spec in HISTORY.items():
+        if spec.provider == "bitstamp" or (
+            spec.provider == "yahoo" and enable_yahoo and not spec.symbol.endswith(".SA")
+        ):
+            say(f"OHLC {key} ({spec.provider})…")
+            try:
+                _load_remote(key, spec, store, True, dl)
+            except Exception as exc:
+                failures.append(f"{key}: {exc}"[:80])
+    new = store.ohlc_total() - before
+    fail = "; ".join(failures[:3]) + (f" (+{len(failures) - 3})" if len(failures) > 3 else "")
+    return UpdateResult("OHLC", new, store.ohlc_total(), None, 0, 0, fail)
 
 
 def update_tesouro(store: DataStore, dl: Downloader, today: date) -> UpdateResult:
@@ -80,6 +184,8 @@ def update_all(
     progress: Progress | None = None,
     full: bool = False,
     downloader: Downloader | None = None,
+    enable_yahoo: bool = False,
+    cotahist_from: int = cotahist.DEFAULT_FIRST_YEAR,
 ) -> list[UpdateResult]:
     """Atualiza as séries pedidas (padrão: todas). Uma falha não interrompe as demais."""
     today = date.today()
@@ -94,12 +200,18 @@ def update_all(
     try:
         for n, sid in enumerate(ids, 1):
             name = SERIES[sid].name if sid in SERIES else DATASETS[sid]
-            source = SERIES[sid].source if sid in SERIES else "tesouro"
+            source = SERIES[sid].source if sid in SERIES else sid.lower()
             if progress:
                 progress(f"[{n}/{len(ids)}] {name} ({source})…")
             try:
-                if sid in DATASETS:
+                if sid == "TESOURO":
                     res = update_tesouro(store, dl, today)
+                elif sid == "COTAHIST":
+                    res = update_cotahist(
+                        store, dl, today, first_year=cotahist_from, progress=progress
+                    )
+                elif sid == "OHLC":
+                    res = update_ohlc(store, dl, enable_yahoo=enable_yahoo, progress=progress)
                 else:
                     res = update_series(store, dl, SERIES[sid], today, full=full)
             except Exception as exc:  # falha isolada por série
@@ -108,7 +220,7 @@ def update_all(
                         sid, 0, store.count(sid), store.last_date(sid), 0, 0, str(exc)
                     )
                 else:
-                    res = UpdateResult(sid, 0, store.tesouro_count(), None, 0, 0, str(exc))
+                    res = UpdateResult(sid, 0, 0, None, 0, 0, str(exc))
             results.append(res)
             if progress:
                 msg = res.failure or f"+{res.new_rows} novas, {res.total_rows} no total"

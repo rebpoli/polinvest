@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +29,8 @@ from polinvest.gui.pages import PAGES, InfoPage
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
+
+AUTO_UPDATE_HOURS = 12
 
 
 class TipFilter(QObject):
@@ -107,6 +110,9 @@ class MainWindow(QMainWindow):
 
         self._build_view_bar()
         self._on_data_changed()
+        if auto_refresh and self.settings.auto_update and self._needs_daily_update():
+            # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela
+            QTimer.singleShot(1500, self._auto_update)
 
     # barra superior ---------------------------------------------------------------------------
     def _build_toolbar(self) -> None:
@@ -241,6 +247,23 @@ class MainWindow(QMainWindow):
         win.show()
         self.charts = [c for c in self.charts if c.isVisible()] + [win]
         return win
+
+    def _needs_daily_update(self) -> bool:
+        try:
+            last = datetime.fromisoformat(self.settings.last_auto_update)
+        except ValueError:
+            return True
+        return datetime.now(UTC) - last > timedelta(hours=AUTO_UPDATE_HOURS)
+
+    def _auto_update(self) -> None:
+        if not self.data_page.update_btn.isEnabled():
+            return  # já há uma atualização rodando
+        self.statusBar().showMessage(
+            "Atualizando a base diária em segundo plano (a primeira vez baixa anos de histórico)…"
+        )
+        self.data_page.start_update()
+        self.settings.last_auto_update = datetime.now(UTC).isoformat()
+        self._save()
 
     def _on_data_changed(self) -> None:
         summary = self.data_page.summary()

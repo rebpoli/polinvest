@@ -139,6 +139,8 @@ def parse_yahoo_history(payload: dict[str, Any]) -> pd.DataFrame:
             "high": quote.get("high"),
             "low": quote.get("low"),
             "close": quote.get("close"),
+            "adj_close": ((result["indicators"].get("adjclose") or [{}])[0].get("adjclose"))
+            or None,
         }
     )
     return df.dropna(subset=["close"]).drop_duplicates("date", keep="last").reset_index(drop=True)
@@ -245,6 +247,17 @@ def load_history(
             pass
     if spec.provider == "local":
         return History(spec, _from_local(store, spec), "base local (fonte oficial)", spec.note)
+    if spec.symbol.endswith(".SA"):
+        # ativo da B3: OHLC oficial do COTAHIST, já pré-carregado (sem ir à web)
+        b3 = store.get_b3_ohlc(key)
+        if not b3.empty:
+            b3spec = replace(spec, provider="b3", ohlc=True)
+            note = (
+                "preços oficiais da B3 sem ajuste de proventos (DIVO11 e afins reinvestem na cota)"
+            )
+            return History(
+                b3spec, b3[["open", "high", "low", "close"]], "B3 COTAHIST (base local)", note
+            )
     if spec.provider == "yahoo" and not enable_yahoo:
         if spec.fallback_local:
             local = replace(spec, provider="local", symbol=spec.fallback_local, ohlc=False)

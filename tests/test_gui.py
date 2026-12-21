@@ -126,9 +126,9 @@ def test_data_page_update_and_plot(qtbot: QtBot, tmp_path: Path) -> None:
     page = w.data_page
     assert page.table.rowCount() == 0
     page.update_btn.click()
-    qtbot.waitUntil(lambda: page.table.rowCount() == 1, timeout=5000)
+    qtbot.waitUntil(lambda: page.row_of("CDI") >= 0, timeout=5000)
     assert "Concluído" in page.progress.text()
     assert "1 séries" in w.snapshot_label.text()
-    page.table.selectRow(0)
+    page.select_series(["CDI"])
     assert "CDI" in page.plot_title.text()
     assert len(page.plot.listDataItems()) == 1

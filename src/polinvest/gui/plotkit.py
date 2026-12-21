@@ -291,3 +291,19 @@ class BaseSelector(QWidget):
     @property
     def mode(self) -> str:
         return self._mode
+
+
+def series_color(series_id: str) -> str:
+    """Cor fixa da série: matiz do grupo; o prazo mais curto tem a cor mais forte (degradê)."""
+    from PySide6.QtGui import QColor
+
+    from polinvest.data.groups import OTHER, group_of
+
+    group, idx = group_of(series_id)
+    if group is OTHER or group.name.startswith("Conjuntos"):
+        return "#8b949e"
+    n = len(group.ids)
+    t = idx / (n - 1) if n > 1 else 0.0  # 0 = mais curto (forte) … 1 = mais longo (claro)
+    sat = 0.95 - 0.60 * t
+    val = 1.00 - 0.10 * t
+    return str(QColor.fromHsvF(group.hue / 360.0, sat, val).name())

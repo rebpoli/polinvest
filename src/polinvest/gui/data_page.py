@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -22,32 +22,40 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest.data.catalog import SERIES
+from polinvest.data.groups import ordered
 from polinvest.data.store import DataStore, DataStoreBusy, SeriesStatus
 from polinvest.data.transforms import accumulate, epoch_seconds
 from polinvest.data.update import UpdateResult, update_all
 from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui.plotkit import series_color
 
-SERIES_COLORS = [
-    theme.ACCENT,
-    "#f0b429",
-    "#98c379",
-    "#e06c75",
-    "#c678dd",
-    "#56b6c2",
-    "#d19a66",
-    "#be5046",
-]
 COLUMNS = ["Série", "Nome", "Fonte", "Unidade", "Início", "Fim", "Obs.", "Qualidade"]
 
 Updater = Callable[[DataStore, Callable[[str], None]], list[UpdateResult]]
 
 
 def default_updater(store: DataStore, progress: Callable[[str], None]) -> list[UpdateResult]:
-    return update_all(store, progress=progress)
+    from polinvest.settings import Settings
+
+    return update_all(store, progress=progress, enable_yahoo=Settings.load().enable_yahoo)
 
 
-# séries da base que têm visualizador (chave do HISTORY)
-CHART_KEYS = {"CDI": "CDI", "PTAX_USD": "USDBRL", "SELIC_META": "SELIC", "IPCA": "IPCA12"}
+def _chart_keys() -> dict[str, str]:
+    """Série da base → chave do visualizador completo (quando existe)."""
+    from polinvest.market.history import HISTORY
+
+    keys = {h.symbol: k for k, h in HISTORY.items() if h.provider == "local"}
+    keys["IPCA"] = "IPCA12"
+    return keys
+
+
+CHART_KEYS = _chart_keys()
+
+
+def _swatch(color: str) -> QIcon:
+    pm = QPixmap(12, 12)
+    pm.fill(QColor(color))
+    return QIcon(pm)
 
 
 class DataPage(QWidget):
@@ -199,34 +207,65 @@ class DataPage(QWidget):
     def reload(self) -> None:
         try:
             with self._store() as store:
-                self._statuses = store.status()
+                self._statuses = store.status() + store.dataset_status()
         except DataStoreBusy as exc:
             # outro processo atualizando: não trava o app; tenta de novo em alguns segundos
             self.progress.setText(f"{exc}. Nova tentativa em 10 s…")
             QTimer.singleShot(10_000, self.reload)
             return
-        self.table.setRowCount(len(self._statuses))
-        for r, st in enumerate(self._statuses):
-            quality = (
-                "ok"
-                if not (st.errors or st.warnings)
-                else f"{st.errors} erros, {st.warnings} avisos"
+        by_id = {st.series_id: st for st in self._statuses}
+        groups = ordered(list(by_id))
+        self.table.clearSpans()
+        self.table.setRowCount(sum(len(ids) + 1 for _g, ids in groups))
+        r = 0
+        for group, ids in groups:
+            # linha de título do grupo (não selecionável)
+            head = QTableWidgetItem(group.name)
+            head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            font = head.font()
+            font.setBold(True)
+            head.setFont(font)
+            head.setForeground(
+                pg.mkColor(
+                    series_color(ids[0]) if not group.name.startswith("Conjuntos") else theme.MUTED
+                )
             )
-            cells = [
-                st.series_id,
-                st.name,
-                st.source,
-                st.unit,
-                f"{st.first_date:%d/%m/%Y}" if st.first_date else "—",
-                f"{st.last_date:%d/%m/%Y}" if st.last_date else "—",
-                f"{st.n_obs:,}".replace(",", "."),
-                quality,
-            ]
-            for c, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                if c == 7 and st.errors:
-                    item.setForeground(pg.mkColor(theme.DOWN))
-                self.table.setItem(r, c, item)
+            head.setBackground(pg.mkColor("#1c2128"))
+            self.table.setItem(r, 0, head)
+            for c in range(1, len(COLUMNS)):
+                filler = QTableWidgetItem("")
+                filler.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                filler.setBackground(pg.mkColor("#1c2128"))
+                self.table.setItem(r, c, filler)
+            self.table.setSpan(r, 0, 1, len(COLUMNS))
+            r += 1
+            for sid in ids:
+                st = by_id[sid]
+                quality = (
+                    "ok"
+                    if not (st.errors or st.warnings)
+                    else f"{st.errors} erros, {st.warnings} avisos"
+                )
+                cells = [
+                    st.series_id,
+                    st.name,
+                    st.source,
+                    st.unit,
+                    f"{st.first_date:%d/%m/%Y}" if st.first_date else "—",
+                    f"{st.last_date:%d/%m/%Y}" if st.last_date else "—",
+                    f"{st.n_obs:,}".replace(",", "."),
+                    quality,
+                ]
+                color = series_color(sid)
+                for c, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    if c == 0:
+                        item.setIcon(_swatch(color))
+                        item.setForeground(pg.mkColor(color))
+                    if c == 7 and st.errors:
+                        item.setForeground(pg.mkColor(theme.DOWN))
+                    self.table.setItem(r, c, item)
+                r += 1
         if not self._statuses:
             self.progress.setText(
                 'Base vazia. Clique em "Atualizar dados" (o primeiro download leva alguns minutos).'
@@ -319,6 +358,25 @@ class DataPage(QWidget):
                 out.append(item.text())
         return out
 
+    def row_of(self, series_id: str) -> int:
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 0)
+            if item is not None and item.text() == series_id:
+                return r
+        return -1
+
+    def select_series(self, series_ids: list[str]) -> None:
+        """Seleciona as séries (como Ctrl+clique em cada uma)."""
+        from PySide6.QtCore import QItemSelectionModel
+
+        sm = self.table.selectionModel()
+        sm.clearSelection()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for sid in series_ids:
+            r = self.row_of(sid)
+            if r >= 0:
+                sm.select(self.table.model().index(r, 0), flags)
+
     def selected_id(self) -> str | None:
         ids = self.selected_ids()
         return ids[0] if ids else None
@@ -351,7 +409,8 @@ class DataPage(QWidget):
         end = max(s.index[-1] for s in raw.values())
         multi = len(raw) > 1
         drawn: dict[str, tuple[pd.Series, str]] = {}
-        for color, (sid, s) in zip(SERIES_COLORS, raw.items(), strict=False):
+        for sid, s in raw.items():
+            color = series_color(sid)
             spec = SERIES[sid]
             accum = self.accum_box.isChecked() and spec.kind.compounds
             if accum:
@@ -388,15 +447,29 @@ class DataPage(QWidget):
 
         first = min(s.index[0] for s, _ in drawn.values())
         base_note = ""
-        if self.base.mode != plotkit.BASE_NONE or multi:
+        any_level = any(
+            (self.accum_box.isChecked() and SERIES[k].kind.compounds)
+            or SERIES[k].kind.name in ("PRICE", "INDEX_LEVEL")
+            for k in raw
+        )
+        if any_level and (self.base.mode != plotkit.BASE_NONE or multi):
             mode = self.base.mode if self.base.mode != plotkit.BASE_NONE else plotkit.BASE_PERIOD
             base_note = (
                 "índices e preços em " + plotkit.base_description(mode, first).split(" (")[0]
             )
         if multi:
-            self.plot_title.setText(f"{len(drawn)} séries · {base_note}")
-            sources = "; ".join(
-                f"{SERIES[k].name}: {SERIES[k].source.upper()} {SERIES[k].source_code}" for k in raw
+            self.plot_title.setText(
+                f"{len(drawn)} séries"
+                + (f" · {base_note}" if base_note else " · taxas em % a.a. (valores originais)")
+            )
+            names = {
+                "bcb": "Banco Central",
+                "b3": "B3",
+                "anbima": "ANBIMA",
+                "derivado": "derivadas (Tesouro/BCB)",
+            }
+            sources = ", ".join(
+                sorted({names.get(SERIES[k].source, SERIES[k].source) for k in raw})
             )
             self.source_note.setText(f"{first:%d/%m/%Y} a {end:%d/%m/%Y} · Fontes: {sources}")
         else:

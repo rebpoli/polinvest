@@ -57,7 +57,13 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   - **Tesouro Direto:** taxas e PUs de todos os títulos desde 2004.
   - **Curva sintética:** BR1Y…BR10Y (título mais próximo do prazo, como o TVC:BR10Y) e versões de prazo constante (_CM); juro real BR5Y…BR30Y_REAL; inflação implícita BEI5Y/BEI10Y.
   - **Painel:** grupos recolhíveis (Brasil, Juros, ETFs B3, EUA, Juros EUA, ETFs EUA, commodities, moedas); janela da curva de juros; painel "Sobre o ativo" (acoplável/solto) e barra "Exibir".
-- [ ] **F1.3b Pré-carregamento diário (OHLC)**: B3 COTAHIST (todos os ativos à vista, desde 1986), Yahoo com fechamento ajustado (se ativado), atualização diária automática em segundo plano. Base para o otimizador de alta performance, sem ir à web a cada uso.
+- [x] **F1.3b Pré-carregamento diário** (21/12/2026): tudo o que é diário fica na base local; a web só completa o que falta.
+  - **B3 COTAHIST**: OHLC, volume e negócios de todos os ativos à vista (ações, FIIs, ETFs, BDRs) desde 1994 (`--cotahist-desde 1986` para o histórico inteiro); anuais uma vez, depois só os arquivos diários. A base é liberada durante cada download, para o app continuar lendo.
+  - **OHLC dos indicadores**: Bitstamp e, se ativado, Yahoo com fechamento ajustado por proventos.
+  - **Atualização automática** em segundo plano ao abrir o app (a cada 12 h).
+  - Candles oficiais da B3 no visualizador (ETFs e ações) sem Yahoo.
+  - Tela Dados: séries agrupadas por tipo, em ordem de prazo, com cor fixa por tipo (degradê: prazo curto mais forte), a mesma cor usada no gráfico.
+- [ ] **F1.3c Ajuste de proventos da B3**: dividendos, JCP, desdobramentos e grupamentos (B3 / CVM) para preços ajustados e retorno total dos ativos do COTAHIST.
 - [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).
 - [ ] **F1.6** Séries derivadas por classe de ativo + snapshots.

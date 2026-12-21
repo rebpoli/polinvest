@@ -258,3 +258,20 @@ def test_view_bar_toggles(qtbot, tmp_path: Path) -> None:  # type: ignore[no-unt
     assert w.market.yahoo_box.isChecked()
     w.open_curve()
     assert "Curva" in w.info.view.toPlainText()
+
+
+def test_series_groups_and_gradient_colors() -> None:
+    from PySide6.QtGui import QColor
+
+    from polinvest.data.catalog import SERIES
+    from polinvest.data.groups import GROUPS, group_of
+    from polinvest.gui.plotkit import series_color
+
+    grouped = {s for g in GROUPS for s in g.ids}
+    assert set(SERIES) <= grouped  # toda série tem grupo
+    g, i = group_of("BR10Y")
+    assert g.ids[:4] == ("BR1Y", "BR2Y", "BR5Y", "BR10Y") and i == 3
+    short, long_ = QColor(series_color("BR1Y")), QColor(series_color("BR10Y"))
+    assert short.hsvHue() == long_.hsvHue()  # mesmo tipo, mesma cor
+    assert short.hsvSaturation() > long_.hsvSaturation()  # curto mais forte
+    assert QColor(series_color("BR5Y_REAL")).hsvHue() != short.hsvHue()  # outro tipo, outra cor
