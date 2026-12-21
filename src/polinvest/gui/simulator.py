@@ -155,6 +155,7 @@ class SimOutput:
     results: dict[str, Result]  # por letra
     errors: dict[str, str] = field(default_factory=dict)  # carteira que falhou → motivo
     benchmarks: dict[str, Result] = field(default_factory=dict)  # referência (CDI…) → resultado
+    bench_returns: pd.DataFrame = field(default_factory=pd.DataFrame)  # mesmas datas de returns
 
     @property
     def ppy(self) -> int:
@@ -246,6 +247,7 @@ def simulate_benchmarks(bench: ReturnsPanel, out: SimOutput) -> dict[str, Result
     """Cada referência como carteira de um ativo só, nas mesmas datas, aportes e custos."""
     results: dict[str, Result] = {}
     idx = out.returns.index
+    out.bench_returns = bench.returns.reindex(idx)
     for key in BENCHMARKS:
         if key not in bench.returns.columns:
             continue
@@ -285,10 +287,16 @@ PERCENTILES = (5, 25, 50, 75, 95)
 
 
 def rolling_for(out: SimOutput, letter: str, years: int) -> backtest.RollingResult:
-    p = next(x for x in out.portfolios if x.letter == letter)
-    w = normalized(p.weights)
+    """Janelas móveis de uma carteira (letra) ou de uma referência (chave de BENCHMARKS)."""
+    if letter in BENCHMARKS:
+        w = {letter: 1.0}
+        returns = out.bench_returns
+    else:
+        p = next(x for x in out.portfolios if x.letter == letter)
+        w = normalized(p.weights)
+        returns = out.returns
     return backtest.rolling(
-        out.returns[list(w)],
+        returns[list(w)],
         w,
         years=years,
         rebalance=out.params.rebalance,
@@ -1059,7 +1067,7 @@ class SimulatorPage(QWidget):
             "Só em BRL.",
             checked=True,
         )
-        self.bench_btn.toggled.connect(lambda _c: self._draw_wealth())
+        self.bench_btn.toggled.connect(self._bench_toggled)
         bar.addWidget(self.bench_btn)
         self.readout = QLabel(" ")
         self.readout.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1515,7 +1523,21 @@ class SimulatorPage(QWidget):
 
     # --- resultados: patrimônio ----------------------------------------------------------------
     def _names(self) -> dict[str, str]:
-        return {p.letter: p.name for p in self._out.portfolios} if self._out else {}
+        names = {p.letter: p.name for p in self._out.portfolios} if self._out else {}
+        names.update({k: f"{label} (ref.)" for k, (label, _c) in BENCHMARKS.items()})
+        return names
+
+    @staticmethod
+    def _color(x: str) -> str:
+        """Cor de uma carteira (letra) ou de uma referência (chave)."""
+        return BENCHMARKS[x][1] if x in BENCHMARKS else COLORS[LETTERS.index(x)]
+
+    def _bench_toggled(self, _on: bool) -> None:
+        self._draw_wealth()
+        self._refresh_tab()
+
+    def _show_bench(self) -> bool:
+        return self.bench_btn.isChecked()
 
     def _draw_wealth(self) -> None:
         out = self._out
@@ -1625,7 +1647,7 @@ class SimulatorPage(QWidget):
         if out is None:
             return
         years = int(self.roll_years.currentData())
-        letters = list(out.results)
+        letters = list(out.results) + list(out.benchmarks)
         missing = [x for x in letters if (self._seq, years, x) not in self._rolling_cache]
         if not missing:
             self._fill_rolling()
@@ -1670,10 +1692,9 @@ class SimulatorPage(QWidget):
         if self._out is None:
             return {}
         years = int(self.roll_years.currentData())
+        keys = list(self._out.results) + (list(self._out.benchmarks) if self._show_bench() else [])
         return {
-            x: s
-            for x in self._out.results
-            if (s := self._rolling_cache.get((self._seq, years, x))) is not None
+            x: s for x in keys if (s := self._rolling_cache.get((self._seq, years, x))) is not None
         }
 
     def _fill_rolling(self) -> None:
@@ -1700,7 +1721,7 @@ class SimulatorPage(QWidget):
             if c in tips:
                 _header(t, j, tip=icons.tip(c, tips[c]))
         for i, (x, s) in enumerate(sums.items()):
-            _header(t, i, vertical=True, color=COLORS[LETTERS.index(x)])
+            _header(t, i, vertical=True, color=self._color(x))
             vals = ([str(s.windows)] + [pct(s.twr[q], signed=True) for q in PERCENTILES]
                     + [pct(s.worst_twr, signed=True)] + [money(s.final[q], cur) for q in (5, 50, 95)]
                     + [money(s.worst_final, cur), pct(s.pct_real_loss, decimals=0)])  # fmt: skip
@@ -1748,6 +1769,18 @@ class SimulatorPage(QWidget):
             line = np.nanpercentile(arr, q, axis=1)
             self.roll_plot.plot(x, line, pen=pg.mkPen(color.lighter(130), width=w, style=style),
                                 name=f"percentil {q}")  # fmt: skip
+        # referências: mediana das janelas (mesmos aportes), pontilhada
+        for key, bs in sums.items():
+            if key not in BENCHMARKS or bs.paths.empty:
+                continue
+            barr = bs.paths.astype(float).to_numpy(float)
+            bx = np.arange(barr.shape[0], dtype=float) / out.ppy
+            label, bcolor = BENCHMARKS[key]
+            item = self.roll_plot.plot(
+                bx, np.nanpercentile(barr, 50, axis=1), name=f"{label} (ref., mediana)",
+                pen=pg.mkPen(bcolor, width=1.6, style=Qt.PenStyle.DotLine),
+            )  # fmt: skip
+            item.setZValue(5)
         self.roll_plot.addItem(
             pg.InfiniteLine(pos=100, angle=0, pen=pg.mkPen(theme.MUTED, width=1))
         )
@@ -1777,6 +1810,8 @@ class SimulatorPage(QWidget):
         cache = dict(self._panel_cache)
         db = self._db_path
         seq = self._seq
+        bench_keys = list(out.benchmarks) if self._show_bench() else []
+        bench_cache = self._bench_cache
 
         def task(
             _p: Callable[[str], None],
@@ -1793,6 +1828,16 @@ class SimulatorPage(QWidget):
                 rows.append(replay_crisis(panel.returns, w, crisis, after_months=after,
                                           rebalance=params.rebalance, ppy=panel.periods_per_year,
                                           letter=p.letter))  # fmt: skip
+            if bench_keys:
+                bkey = params.panel_key(list(BENCHMARKS))
+                bench = bench_cache.get(bkey)
+                if bench is None:
+                    bench = load_panel_for(db, list(BENCHMARKS), params)
+                for bk in bench_keys:
+                    if bk in bench.returns.columns:
+                        rows.append(replay_crisis(bench.returns, {bk: 1.0}, crisis,
+                                                  after_months=after, rebalance=params.rebalance,
+                                                  ppy=bench.periods_per_year, letter=bk))  # fmt: skip
             return rows, cache
 
         self.crisis_table.clear()
@@ -1844,7 +1889,7 @@ class SimulatorPage(QWidget):
         axis = cast(plotkit.SessionAxis, self.crisis_plot.getAxis("bottom"))
         axis.set_dates(all_dates)
         for i, r in enumerate(rows):
-            _header(t, i, vertical=True, color=COLORS[LETTERS.index(r.letter)])
+            _header(t, i, vertical=True, color=self._color(r.letter))
             if not r.covered:
                 vals = ["—", "—", "—", "—", f"sem dados: {r.note}"]
             else:
@@ -1858,8 +1903,12 @@ class SimulatorPage(QWidget):
                 t.setItem(i, j, it)
             if r.covered and len(r.path):
                 x = plotkit.positions(pd.DatetimeIndex(r.path.index), all_dates)
-                self.crisis_plot.plot(x, r.path.to_numpy(float), name=names.get(r.letter, r.letter),
-                                      pen=pg.mkPen(COLORS[LETTERS.index(r.letter)], width=1.8))  # fmt: skip
+                ref = r.letter in BENCHMARKS
+                pen = pg.mkPen(self._color(r.letter), width=1.4 if ref else 1.8,
+                               style=Qt.PenStyle.DotLine if ref else Qt.PenStyle.SolidLine)  # fmt: skip
+                item = self.crisis_plot.plot(x, r.path.to_numpy(float),
+                                             name=names.get(r.letter, r.letter), pen=pen)  # fmt: skip
+                item.setZValue(-5 if ref else 0)
         hh = t.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(len(cols) - 1, QHeaderView.ResizeMode.Stretch)

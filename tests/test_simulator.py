@@ -290,3 +290,11 @@ def test_benchmarks_follow_same_dates_and_contributions(fakes: None) -> None:
     res = sim.simulate_benchmarks(bench, out)
     assert set(res) == {"CDI"}
     assert res["CDI"].metrics["final"] == pytest.approx(10_000 * 1.009**72)
+
+
+def test_rolling_for_benchmark_uses_bench_returns(fakes: None) -> None:
+    out = sim.simulate(make_panel(), [sim.Portfolio("A", "X", {"BOVA11": 1.0})], sim.SimParams())
+    sim.simulate_benchmarks(make_panel(["CDI"]), out)
+    rr = sim.rolling_for(out, "CDI", 5)
+    s = sim.summarize_rolling(rr, out.inflation, real=False, ppy=12)
+    assert s.twr[50] == pytest.approx(1.009**12 - 1)
