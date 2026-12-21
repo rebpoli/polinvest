@@ -275,3 +275,13 @@ def test_series_groups_and_gradient_colors() -> None:
     assert short.hsvHue() == long_.hsvHue()  # mesmo tipo, mesma cor
     assert short.hsvSaturation() > long_.hsvSaturation()  # curto mais forte
     assert QColor(series_color("BR5Y_REAL")).hsvHue() != short.hsvHue()  # outro tipo, outra cor
+
+
+def test_panel_shows_etfs_instead_of_indices() -> None:
+    from polinvest.market.history import HISTORY
+    from polinvest.quotes.catalog import DEFAULT_PANEL, INDICATORS
+
+    assert "BOVA11" in DEFAULT_PANEL and "DIVO11" in DEFAULT_PANEL
+    assert "IBOV" not in DEFAULT_PANEL and "IDIV" not in DEFAULT_PANEL
+    assert INDICATORS["BOVA11"].group == "Brasil"
+    assert "IBOV" in HISTORY  # índice continua disponível para gráficos e comparações

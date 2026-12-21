@@ -22,9 +22,9 @@ def fake_fetcher(keys: Sequence[str], enable_yahoo: bool) -> list[Quote]:
     now = datetime.now(UTC)
     out = []
     for k in keys:
-        if k == "IBOV" and not enable_yahoo:
+        if k == "SPX" and not enable_yahoo:
             out.append(
-                unavailable(k, "Ibovespa", "Yahoo (opcional)", "provedor opcional desativado")
+                unavailable(k, "S&P 500", "Yahoo (opcional)", "provedor opcional desativado")
             )
         else:
             out.append(Quote(k, k, "teste", 100.0, 1.0, 1.0, now, (99.0, 100.0)))
@@ -51,15 +51,15 @@ def test_market_panel_refresh_shows_values(qtbot: QtBot) -> None:
     qtbot.waitUntil(lambda: panel.rows["USDBRL"].value.text() != "…", timeout=3000)
     assert panel.rows["USDBRL"].value.text() == "100,0000"
     assert panel.rows["USDBRL"].change.text() == "+1,00%"
-    assert panel.rows["IBOV"].value.text() == "—"
-    assert "desativado" in panel.rows["IBOV"].info.text()
+    assert panel.rows["SPX"].value.text() == "—"
+    assert "desativado" in panel.rows["SPX"].info.text()
 
 
 def test_yahoo_toggle_updates_settings_and_refreshes(qtbot: QtBot) -> None:
     w = make(qtbot)
     w.market.yahoo_box.setChecked(True)
     assert w.settings.enable_yahoo
-    qtbot.waitUntil(lambda: w.market.rows["IBOV"].value.text() == "100", timeout=3000)
+    qtbot.waitUntil(lambda: w.market.rows["SPX"].value.text() not in ("—", "…"), timeout=3000)
 
 
 def test_currency_and_real_toggles(qtbot: QtBot) -> None:

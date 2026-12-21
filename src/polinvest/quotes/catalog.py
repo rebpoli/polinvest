@@ -81,9 +81,12 @@ INDICATORS: dict[str, Indicator] = {
     i.key: i
     for i in [
         # Brasil
-        _b3("IBOV", "Ibovespa", "Brasil", decimals=0, tip="Principal índice da B3"),
+        _b3("BOVA11", "BOVA11 (Ibovespa)", "Brasil", tip="ETF do Ibovespa: negociável, com candles oficiais"),
         _b3("IFIX", "IFIX", "Brasil", decimals=0, tip="Índice de fundos imobiliários"),
         _b3("SMLL", "Small caps (SMLL)", "Brasil", decimals=0),
+        _b3("DIVO11", "DIVO11 (dividendos)", "Brasil", tip="ETF do IDIV: reinveste os dividendos na cota"),
+        # índices só para gráficos e comparações (fora do painel padrão)
+        _b3("IBOV", "Ibovespa", "Brasil", decimals=0, tip="Principal índice da B3"),
         _b3("IDIV", "Dividendos (IDIV)", "Brasil", decimals=0),
         # Juros Brasil
         Indicator("CDI", "CDI (a.a.)", "bcb", "4389", "%", group="Juros Brasil"),
@@ -96,9 +99,7 @@ INDICATORS: dict[str, Indicator] = {
         Indicator("BR10Y", "Juro pré 10 anos (DI1)", "di1", "10", "%", 3, group="Juros Brasil"),
         *_di_contracts(),
         # ETFs B3
-        _b3("BOVA11", "BOVA11 (Ibovespa)", "ETFs B3"),
         _b3("SMAL11", "SMAL11 (small caps)", "ETFs B3"),
-        _b3("DIVO11", "DIVO11 (dividendos)", "ETFs B3"),
         _b3("IVVB11", "IVVB11 (S&P 500 em R$)", "ETFs B3"),
         _b3("B5P211", "B5P211 (IMA-B 5)", "ETFs B3"),
         _b3("IMAB11", "IMAB11 (IMA-B)", "ETFs B3"),
@@ -143,4 +144,5 @@ INDICATORS: dict[str, Indicator] = {
     ]
 }  # fmt: skip
 
-DEFAULT_PANEL: list[str] = list(INDICATORS)
+HIDDEN_FROM_PANEL = {"IBOV", "IDIV"}  # o painel mostra BOVA11 e DIVO11 no lugar
+DEFAULT_PANEL: list[str] = [k for k in INDICATORS if k not in HIDDEN_FROM_PANEL]
