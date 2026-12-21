@@ -229,3 +229,23 @@ def test_candle_interval_selector(qtbot: QtBot) -> None:
     ws.interval.setCurrentText("Auto")
     assert ws.bar_interval() == "D"  # 1 ano: diário
     assert ws.current_preset("x").interval == "Auto"
+
+
+def test_candles_also_in_log_scale(qtbot: QtBot) -> None:
+    from polinvest.gui.chart import CandlestickItem
+
+    ws = _workspace(qtbot)
+    ws.add_key("PETR4")
+    qtbot.waitUntil(lambda: "PETR4" in ws.items, timeout=3000)
+    ws.base.set_mode(plotkit_none())
+    ws.log_box.setChecked(True)
+    candles = [i for i in ws.pi.items if isinstance(i, CandlestickItem)]
+    assert candles, "com escala log os candles continuam"
+    top = candles[0].boundingRect().bottom()  # em log10: preços 100–131 viram ~2,0–2,12
+    assert 1.9 < top < 2.3
+
+
+def plotkit_none() -> str:
+    from polinvest.gui import plotkit
+
+    return plotkit.BASE_NONE

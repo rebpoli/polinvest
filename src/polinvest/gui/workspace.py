@@ -877,15 +877,20 @@ class ChartWorkspace(QWidget):
             color = self.colors[k]
             if not is_rate:
                 label = items[k].label
-                if k == candle_key and not log:
+                if k == candle_key:
                     o = items[k].ohlc
                     assert o is not None
                     clip = plotkit.clip_period(o["close"], self.periods.days, end)
                     o = ind.resample_ohlc(o.loc[clip.index], bar).reindex(s.index)
                     sc = scales[k]
+                    # em escala log o gráfico trabalha em log10(y): o candle vai já convertido
+                    conv = (
+                        (lambda a: np.log10(np.where(a > 0, a, np.nan))) if log else (lambda a: a)
+                    )
                     self.pi.addItem(CandlestickItem(
-                        plotkit.positions(pd.DatetimeIndex(s.index), dates), o["open"].to_numpy() * sc,
-                        o["high"].to_numpy() * sc, o["low"].to_numpy() * sc, s.to_numpy(), 1.0,
+                        plotkit.positions(pd.DatetimeIndex(s.index), dates),
+                        conv(o["open"].to_numpy() * sc), conv(o["high"].to_numpy() * sc),
+                        conv(o["low"].to_numpy() * sc), conv(s.to_numpy()), 1.0,
                     ))  # fmt: skip
                     self.legend.addItem(pg.PlotDataItem(pen=pg.mkPen(color)), label)
                 else:

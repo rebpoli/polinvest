@@ -74,12 +74,20 @@ class CandlestickItem(pg.GraphicsObject):  # type: ignore[misc]
             p.setBrush(up_brush if up else down_brush)
             p.drawRect(QRectF(xi - w, oi, 2 * w, ci - oi))
         p.end()
+        # área exata (a da QPicture é em inteiros: grosseira em escala log, onde y ≈ 2,0–2,1)
+        ok = ~(np.isnan(h) | np.isnan(low))
+        if ok.any():
+            x0, x1 = float(np.min(x[ok])) - w, float(np.max(x[ok])) + w
+            y0, y1 = float(np.nanmin(low[ok])), float(np.nanmax(h[ok]))
+            self._rect = QRectF(x0, y0, x1 - x0, max(y1 - y0, 1e-9))
+        else:
+            self._rect = QRectF()
 
     def paint(self, painter: QPainter, *args: object) -> None:
         painter.drawPicture(0, 0, self._picture)
 
     def boundingRect(self) -> QRectF:
-        return QRectF(self._picture.boundingRect())
+        return self._rect
 
 
 @dataclass
