@@ -1,0 +1,60 @@
+"""Ponto de entrada da GUI: `polinvest-gui`."""
+
+from __future__ import annotations
+
+import ctypes.util
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication
+
+from polinvest.gui.main_window import MainWindow
+from polinvest.gui.theme import STYLESHEET
+from polinvest.settings import Settings
+
+WSLG_RUNTIME = Path("/mnt/wslg/runtime-dir")
+
+
+def _wayland_socket() -> Path | None:
+    """Localiza o socket Wayland. No WSL o XDG_RUNTIME_DIR às vezes não aponta para o
+    diretório do WSLg; nesse caso usa o caminho absoluto do socket."""
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return None
+    if os.path.isabs(name):
+        return Path(name) if Path(name).exists() else None
+    for base in (os.environ.get("XDG_RUNTIME_DIR"), str(WSLG_RUNTIME)):
+        if base and (Path(base) / name).exists():
+            return Path(base) / name
+    return None
+
+
+def _pick_platform() -> None:
+    """Escolhe o backend gráfico do Qt, respeitando escolhas explícitas diferentes de 'xcb'.
+
+    O plugin xcb do Qt 6 exige libxcb-cursor0; sem ela, usa Wayland (WSLg) quando houver."""
+    current = os.environ.get("QT_QPA_PLATFORM", "")
+    if current not in ("", "xcb"):
+        return
+    socket = _wayland_socket()
+    if socket is None:
+        return
+    os.environ["WAYLAND_DISPLAY"] = str(socket)
+    has_xcb_cursor = ctypes.util.find_library("xcb-cursor") is not None
+    os.environ["QT_QPA_PLATFORM"] = "xcb;wayland" if has_xcb_cursor else "wayland;xcb"
+
+
+def main() -> int:
+    _pick_platform()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Polinvest")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLESHEET)
+    window = MainWindow(Settings.load())
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

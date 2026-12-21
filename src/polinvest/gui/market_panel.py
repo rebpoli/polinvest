@@ -1,0 +1,209 @@
+"""Painel lateral direito "Mercado hoje" (RF-13)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import datetime
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from polinvest import fmt
+from polinvest.gui import theme
+from polinvest.gui.sparkline import Sparkline
+from polinvest.quotes import INDICATORS, Quote, fetch_quotes
+
+Fetcher = Callable[[Sequence[str], bool], list[Quote]]
+
+STALE_MINUTES = 30  # acima disso, mostra "atrasado/encerrado"
+
+
+def default_fetcher(keys: Sequence[str], enable_yahoo: bool) -> list[Quote]:
+    return fetch_quotes(keys, enable_yahoo=enable_yahoo)
+
+
+class _Signals(QObject):
+    done = Signal(list)
+
+
+class _FetchJob(QRunnable):
+    def __init__(self, fetcher: Fetcher, keys: Sequence[str], enable_yahoo: bool) -> None:
+        super().__init__()
+        self.signals = _Signals()
+        self._fetcher, self._keys, self._yahoo = fetcher, list(keys), enable_yahoo
+
+    def run(self) -> None:
+        self.signals.done.emit(self._fetcher(self._keys, self._yahoo))
+
+
+class QuoteRow(QFrame):
+    def __init__(self, key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("quoteRow")
+        self.key = key
+        ind = INDICATORS[key]
+        grid = QGridLayout(self)
+        grid.setContentsMargins(10, 6, 10, 6)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(1)
+
+        self.name = QLabel(ind.label)
+        self.value = QLabel("…")
+        self.value.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.value.setStyleSheet("font-weight: 600;")
+        self.change = QLabel("")
+        self.change.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.info = QLabel("")
+        self.info.setObjectName("muted")
+        self.spark = Sparkline()
+
+        grid.addWidget(self.name, 0, 0)
+        grid.addWidget(self.value, 0, 1)
+        grid.addWidget(self.info, 1, 0)
+        grid.addWidget(self.change, 1, 1)
+        grid.addWidget(self.spark, 0, 2, 2, 1)
+        grid.setColumnStretch(0, 1)
+
+    def show_quote(self, q: Quote) -> None:
+        ind = INDICATORS[q.key]
+        if not q.ok or q.value is None:
+            self.value.setText("—")
+            self.change.setText("")
+            self.info.setText(q.note)
+            self.info.setToolTip(q.note)
+            self.spark.set_values(())
+            return
+        self.value.setText(fmt.num(q.value, ind.decimals) + (f" {ind.unit}" if ind.unit else ""))
+        is_rate = ind.unit == "%"
+        self.change.setText(fmt.change(q.change_pct, q.change_abs, is_rate=is_rate))
+        delta = q.change_abs if q.change_abs is not None else q.change_pct
+        color = theme.MUTED if not delta else (theme.UP if delta > 0 else theme.DOWN)
+        self.change.setStyleSheet(f"color: {color};")
+
+        when = fmt.when(q.timestamp, date_only=ind.provider == "bcb")
+        age = q.age_minutes()
+        stale = ind.provider != "bcb" and age is not None and age > STALE_MINUTES
+        self.info.setText(f"{when}{' · atrasado' if stale else ''}")
+        tip = f"Fonte: {q.source}" + (f"\n{q.note}" if q.note else "")
+        if stale:
+            tip += "\nCotação com mais de 30 min (mercado fechado ou dado atrasado)."
+        self.info.setToolTip(tip)
+        self.spark.set_values(q.history[-30:])
+
+
+class MarketPanel(QFrame):
+    """Lista de indicadores do dia, atualizada em segundo plano."""
+
+    yahoo_toggled = Signal(bool)
+
+    def __init__(
+        self,
+        keys: Sequence[str],
+        *,
+        enable_yahoo: bool = False,
+        refresh_seconds: int = 60,
+        fetcher: Fetcher = default_fetcher,
+        auto_refresh: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("panel")
+        self.setMinimumWidth(300)
+        self._keys = list(keys)
+        self._fetcher = fetcher
+        self._enable_yahoo = enable_yahoo
+        self._busy = False
+        self._pool = QThreadPool.globalInstance()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 8, 0, 6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(10, 0, 10, 4)
+        title = QLabel("Mercado hoje")
+        title.setObjectName("panelTitle")
+        self.refresh_btn = QPushButton("⟳")
+        self.refresh_btn.setToolTip("Atualizar agora")
+        self.refresh_btn.setFixedWidth(34)
+        self.refresh_btn.clicked.connect(self.refresh)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self.refresh_btn)
+        outer.addLayout(header)
+
+        self.status = QLabel("carregando…")
+        self.status.setObjectName("muted")
+        self.status.setContentsMargins(10, 0, 10, 4)
+        outer.addWidget(self.status)
+
+        body = QWidget()
+        rows = QVBoxLayout(body)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        self.rows: dict[str, QuoteRow] = {}
+        for k in self._keys:
+            row = QuoteRow(k)
+            self.rows[k] = row
+            rows.addWidget(row)
+        rows.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        self.yahoo_box = QCheckBox(
+            "Ativar provedor opcional Yahoo\n(IBOV, S&&P 500, futuros; uso pessoal)"
+        )
+        self.yahoo_box.setToolTip(
+            "Fonte não oficial, com termos de uso restritivos. Desligada por padrão (decisão D-10)."
+        )
+        self.yahoo_box.setChecked(enable_yahoo)
+        self.yahoo_box.toggled.connect(self._on_yahoo)
+        box_wrap = QHBoxLayout()
+        box_wrap.setContentsMargins(10, 6, 10, 0)
+        box_wrap.addWidget(self.yahoo_box)
+        outer.addLayout(box_wrap)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(max(15, refresh_seconds) * 1000)
+        self.timer.timeout.connect(self.refresh)
+        if auto_refresh:
+            self.timer.start()
+            QTimer.singleShot(0, self.refresh)
+
+    def refresh(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.refresh_btn.setEnabled(False)
+        self.status.setText("atualizando…")
+        job = _FetchJob(self._fetcher, self._keys, self._enable_yahoo)
+        job.signals.done.connect(self.apply_quotes)
+        self._job = job  # mantém referência até terminar
+        self._pool.start(job)
+
+    def apply_quotes(self, quotes: list[Quote]) -> None:
+        for q in quotes:
+            if q.key in self.rows:
+                self.rows[q.key].show_quote(q)
+        ok = sum(q.ok for q in quotes)
+        self.status.setText(
+            f"{ok}/{len(quotes)} disponíveis · atualizado às {datetime.now():%H:%M:%S}"
+        )
+        self._busy = False
+        self.refresh_btn.setEnabled(True)
+
+    def _on_yahoo(self, checked: bool) -> None:
+        self._enable_yahoo = checked
+        self.yahoo_toggled.emit(checked)
+        self.refresh()

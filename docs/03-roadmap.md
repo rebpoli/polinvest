@@ -30,15 +30,16 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
 
 ---
 
-## F0 — Fundação (≈ 1–2 semanas)
-- [ ] Decidir D-01 (licença). D-02 (Python) e D-03 (desktop PySide6) já decididos.
-- [ ] Pacote `polinvest` com `pyproject.toml` gerido por `uv`; ruff, mypy, pytest, pytest-qt; CI no GitHub Actions (Ubuntu).
-- [ ] Esqueleto de camadas: `core/`, `data/`, `analytics/`, `simulation/`, `cli/`, `gui/`.
-- [ ] Janela PySide6 com navegação lateral, rodando no WSLg (`polinvest-gui`).
-- [ ] `CONTRIBUTING`, código de conduta, **política de conflito de interesses**.
-- [ ] ADRs iniciais em `docs/adr/`: licença, stack, convenções de cálculo, arquitetura da base de dados.
+## F0 — Fundação ✅ (concluída em 21/12/2026)
+- [x] D-01 licença AGPL-3.0 (ADR 0001); D-02 Python e D-03 desktop PySide6 (ADR 0002).
+- [x] Pacote `polinvest` (`pyproject.toml`, hatchling); ruff, mypy strict, pytest, pytest-qt; CI no GitHub Actions (Ubuntu).
+- [x] Janela PySide6 (`polinvest-gui`): navegação lateral, barra de moeda e nominal/real, páginas das próximas fases, rodapé de procedência.
+- [x] **Painel "Mercado hoje"** com dados reais (AwesomeAPI, Kraken, BCB; Yahoo opcional), mini-gráficos de 30 dias e atualização em segundo plano. Adiantado da F2 para que a F0 já tenha algo útil para testar.
+- [x] CLI `polinvest quotes | paths`.
+- [x] `CONTRIBUTING`, código de conduta, política de conflito de interesses, ADRs 0001–0003.
+- [ ] Cadastro do pacote `uv` (adiado: `venv` + `pip` atendem; `uv` não está instalado no ambiente).
 
-**Critério de pronto:** `uv run polinvest-gui` abre a janela; CI verde.
+**Como testar:** `.venv/bin/polinvest-gui` (marque "Ativar provedor opcional Yahoo" para ver IBOV e S&P 500) e `.venv/bin/polinvest quotes`.
 
 ## F1 — Base de dados local (≈ 5–7 semanas) — *fase mais importante*
 Especificação completa: `04-base-de-dados.md`.

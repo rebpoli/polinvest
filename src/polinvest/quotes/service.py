@@ -1,0 +1,103 @@
+"""Busca das cotações na rede. Cada indicador falha de forma isolada: um provedor fora do ar
+não derruba o painel."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date, timedelta
+
+import httpx
+
+from polinvest import __version__
+from polinvest.quotes import parsers
+from polinvest.quotes.catalog import INDICATORS, Indicator
+from polinvest.quotes.model import Quote, unavailable
+
+USER_AGENT = f"polinvest/{__version__} (+open source; local app)"
+TIMEOUT = httpx.Timeout(15.0)
+
+
+def _fetch_one(client: httpx.Client, ind: Indicator) -> Quote:
+    if ind.provider == "awesome":
+        last = client.get(f"https://economia.awesomeapi.com.br/json/last/{ind.symbol}")
+        last.raise_for_status()
+        quote = parsers.parse_awesome_last(ind, last.json())
+        try:
+            daily = client.get(f"https://economia.awesomeapi.com.br/json/daily/{ind.symbol}/30")
+            daily.raise_for_status()
+            history = parsers.parse_awesome_daily(daily.json())
+        except (httpx.HTTPError, ValueError, KeyError):
+            history = ()
+        return replace(quote, history=history)
+
+    if ind.provider == "kraken":
+        tick = client.get("https://api.kraken.com/0/public/Ticker", params={"pair": ind.symbol})
+        tick.raise_for_status()
+        quote = parsers.parse_kraken_ticker(ind, tick.json())
+        try:
+            since = int(time.time()) - 31 * 86400
+            ohlc = client.get(
+                "https://api.kraken.com/0/public/OHLC",
+                params={"pair": ind.symbol, "interval": 1440, "since": since},
+            )
+            ohlc.raise_for_status()
+            history = parsers.parse_kraken_ohlc(ohlc.json())
+        except (httpx.HTTPError, ValueError, KeyError):
+            history = ()
+        return replace(quote, history=history)
+
+    if ind.provider == "bcb":
+        # Intervalo explícito até hoje: algumas séries (ex.: 432, meta Selic) vêm preenchidas
+        # com datas futuras, e "últimos N" retornaria só o futuro.
+        today = date.today()
+        url = f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{ind.symbol}/dados"
+        params = {
+            "formato": "json",
+            "dataInicial": (today - timedelta(days=400)).strftime("%d/%m/%Y"),
+            "dataFinal": today.strftime("%d/%m/%Y"),
+        }
+        resp = client.get(url, params=params)
+        resp.raise_for_status()
+        return parsers.parse_bcb_sgs(ind, resp.json(), today)
+
+    if ind.provider == "yahoo":
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ind.symbol}"
+        # range=1d: fechamento anterior do contrato/ativo atual (correto mesmo após rolagem de
+        # futuros); range=1mo: só para o mini-gráfico.
+        day = client.get(url, params={"range": "1d", "interval": "1d"})
+        day.raise_for_status()
+        quote = parsers.parse_yahoo_day(ind, day.json())
+        try:
+            month = client.get(url, params={"range": "1mo", "interval": "1d"})
+            month.raise_for_status()
+            history = parsers.parse_yahoo_closes(month.json())
+        except (httpx.HTTPError, ValueError, KeyError, IndexError):
+            history = ()
+        return replace(quote, history=history)
+
+    raise ValueError(f"provedor desconhecido: {ind.provider}")
+
+
+def fetch_quotes(keys: Iterable[str], *, enable_yahoo: bool = False) -> list[Quote]:
+    """Busca os indicadores em paralelo, preservando a ordem de `keys`."""
+    inds = [INDICATORS[k] for k in keys if k in INDICATORS]
+
+    def task(client: httpx.Client, ind: Indicator) -> Quote:
+        if ind.provider == "yahoo" and not enable_yahoo:
+            return unavailable(
+                ind.key, ind.label, "Yahoo (opcional)", "provedor opcional desativado"
+            )
+        try:
+            return _fetch_one(client, ind)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            return unavailable(ind.key, ind.label, ind.provider, f"indisponível: {exc}"[:120])
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    with (
+        httpx.Client(headers=headers, timeout=TIMEOUT, follow_redirects=True) as client,
+        ThreadPoolExecutor(max_workers=6) as pool,
+    ):
+        return list(pool.map(lambda i: task(client, i), inds))

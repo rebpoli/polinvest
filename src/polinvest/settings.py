@@ -1,0 +1,44 @@
+"""Diretórios do app e preferências do usuário (arquivo JSON local)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+from platformdirs import user_config_path, user_data_path
+
+APP_NAME = "polinvest"
+
+
+def data_dir() -> Path:
+    """Onde fica a base histórica local (F1)."""
+    return user_data_path(APP_NAME, appauthor=False)
+
+
+def config_dir() -> Path:
+    return user_config_path(APP_NAME, appauthor=False)
+
+
+@dataclass
+class Settings:
+    currency: str = "BRL"  # moeda de exibição: BRL | USD
+    real_terms: bool = False  # False = nominal, True = descontada a inflação
+    enable_yahoo: bool = False  # provedor opcional (D-10), desligado por padrão
+    refresh_seconds: int = 60
+    panel_keys: list[str] = field(default_factory=list)  # vazio = lista padrão
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> Settings:
+        path = path or config_dir() / "settings.json"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in known})
+
+    def save(self, path: Path | None = None) -> None:
+        path = path or config_dir() / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
