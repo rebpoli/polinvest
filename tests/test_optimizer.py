@@ -135,7 +135,10 @@ def test_optimize_respects_bands_and_prefers_simple() -> None:
     c = res.candidates
     assert not c.empty and c["in_bands"].all()
     assert (c["vol"] <= 0.05 + 1e-9).all() and (c["max_dd"] <= 0.10 + 1e-9).all()
-    assert (c["potential"] <= 0.08 + 1e-9).all()
+    # o retorno não é limite: é maximizado — nenhuma avaliada nos limites vai muito além
+    fr = res.frontier
+    assert fr is not None
+    assert c["potential"].max() >= fr.loc[fr["in_band"], "potential"].max() - 0.01
     assert np.allclose(c[res.keys].sum(axis=1), 1.0)
     assert (c["n_assets"] <= 3).all()
     # mesmo resultado em nova execução (P3)
@@ -155,11 +158,23 @@ def test_optimize_min_dd_and_fallback_when_impossible() -> None:
     assert any("Nenhuma carteira" in n for n in res2.notes)
 
 
-def test_optimize_max_adherence() -> None:
-    bands = Bands(vol=(0.0, 0.06), max_dd=0.3, potential=(0.03, 0.10), k=2)
-    res = opt.optimize(_synthetic(), bands, objective="max_adherence", top=4, windows=(5,))
-    scores = res.candidates["robust_score"].to_numpy()
-    assert (np.diff(scores) <= 1e-3 + 1e-12).all()  # ordenado (arredondado a 0,1 p.p.)
+def test_expected_return_is_median_over_horizon_windows() -> None:
+    # 12 meses a +2% e depois 12 a 0%: janelas de 12 meses vão de +26,8% a 0%
+    r = np.r_[np.full(12, 0.02), np.zeros(12)]
+    wealth = np.r_[1.0, np.cumprod(1 + r)][:, None]
+    m = opt.path_metrics(wealth, 12, horizon_periods=12)
+    ann = wealth[12:, 0] / wealth[:-12, 0] - 1
+    assert m["potential"][0] == pytest.approx(np.median(ann))
+    assert m["worst_horizon"][0] == pytest.approx(0.0)
+    full = opt.path_metrics(wealth, 12)  # sem horizonte: período todo
+    assert full["potential"][0] == pytest.approx((1.02**12) ** 0.5 - 1)  # 2 anos
+    # o horizonte do perfil entra nas premissas; retorno não é objetivo antigo de faixa
+    res = opt.optimize(_synthetic(), Bands(vol=(0, 1), max_dd=1, potential=(0, 0), k=2,
+                                           horizon_years=3), top=2)  # fmt: skip
+    assert any("janelas de 3 anos" in p for p in res.premises)
+    with pytest.raises(ValueError):
+        opt.optimize(_synthetic(), Bands(vol=(0, 1), max_dd=1, potential=(0, 0)),
+                     objective="max_adherence")  # fmt: skip
 
 
 def test_cancel_stops_early() -> None:
@@ -235,7 +250,7 @@ def test_optimizer_page_runs_and_sends(qtbot: QtBot, monkeypatch: pytest.MonkeyP
     first = sum(1 for r in page.rows if r["_compare"])
     page.table.selectRow(first)
     page.approve_selected()
-    assert approved and "#1" in approved[0][1] and "potencial" in approved[0][2]
+    assert approved and "#1" in approved[0][1] and "retorno esperado" in approved[0][2]
     assert page.rows[first]["_decision"] == "approved"
     assert page._selected_row() is page.rows[first + 1]
     page.reject_selected()
@@ -318,3 +333,11 @@ def test_optimizer_universe_modes_and_subsets(
     assert got[1] == u.id and "universo “Meu”, subconjunto escolhido" in got[0]
     page.mode_best.setChecked(True)
     assert page.selected_keys() == keys
+
+
+def test_reference_index_never_enters_the_search() -> None:
+    p = _synthetic()
+    p.returns = p.returns.assign(IPCA_6=0.006)  # referência que "rende" sem oscilar
+    res = opt.optimize(p, Bands(vol=(0, 1), max_dd=1, potential=(0, 0), k=2), top=3)
+    assert "IPCA_6" not in res.keys
+    assert any("não negociável" in n for n in res.notes)

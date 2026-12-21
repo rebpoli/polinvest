@@ -8,9 +8,11 @@ Ideias principais (todas visíveis ao usuário na tela de Perfil):
 - Cada rótulo (Ultraconservador … Agressivo) tem faixas padrão de volatilidade e de pior queda
   (tabela do docs/05 §1.2) e uma **carteira-modelo** simples e transparente
   (``REFERENCE_PORTFOLIOS``), usada como âncora e para calibrar o potencial de ganho.
-- O **potencial** não é fixado à mão: vem do histórico das carteiras-modelo (faixa p25–p75 do
-  retorno anualizado nas janelas móveis de 5 anos). Sem calibração, valores conservadores
-  documentados em ``DEFAULT_POTENTIAL``.
+- O perfil é dado por **limites de risco** (volatilidade máxima, pior queda, nº de ativos,
+  horizonte e, opcionalmente, perda em 12 meses e tempo de recuperação). O **retorno esperado não
+  é entrada**: é o máximo que o histórico permitiu dentro desses limites (``estimate_best``, que
+  usa o otimizador). Enquanto não há estimativa, valores do histórico das carteiras-modelo ou os
+  conservadores de ``DEFAULT_POTENTIAL``.
 - O **cone** (faixa esperada) é um modelo log-normal de fórmula fechada (docs/05 §3.1); ele é
   barato o bastante para ser redesenhado a cada movimento de slider.
 """
@@ -29,9 +31,11 @@ LABELS = ["Ultraconservador", "Conservador", "Moderado", "Arrojado", "Agressivo"
 
 @dataclass(frozen=True)
 class Bands:
-    vol: tuple[float, float]  # volatilidade anual (0,05 = 5%)
+    vol: tuple[float, float]  # volatilidade anual (0,05 = 5%): mín. (em geral 0) e **máxima**
     max_dd: float  # limite da pior queda (0,15 = 15%)
-    potential: tuple[float, float]  # retorno anual esperado (real se `real`, senão nominal)
+    # retorno anual esperado (real se `real`, senão nominal): RESULTADO, não limite — o máximo
+    # alcançável com os limites acima (estimate_best); define o centro do cone
+    potential: tuple[float, float]
     k: int = 4  # simplicidade: nº máximo de ativos
     recovery_months: int | None = None
     worst_12m: float | None = None  # pior perda em 12 meses (0,10 = −10%)
@@ -68,11 +72,11 @@ ALTERNATES: dict[str, tuple[str, ...]] = {
 
 # docs/05 §1.2 — faixas ilustrativas de volatilidade (a.a.) e pior queda por rótulo
 DEFAULT_VOL: dict[str, tuple[float, float]] = {
-    "Ultraconservador": (0.00, 0.03),
-    "Conservador": (0.02, 0.06),
-    "Moderado": (0.05, 0.10),
-    "Arrojado": (0.09, 0.16),
-    "Agressivo": (0.14, 0.25),
+    "Ultraconservador": (0.0, 0.03),
+    "Conservador": (0.0, 0.06),
+    "Moderado": (0.0, 0.10),
+    "Arrojado": (0.0, 0.16),
+    "Agressivo": (0.0, 0.25),
 }
 DEFAULT_DD: dict[str, float] = {
     "Ultraconservador": 0.03,
@@ -158,12 +162,12 @@ def default_bands(
 
 def label_position(bands: Bands) -> float:
     """Posição contínua na escala de rótulos (0 = Ultraconservador … 4 = Agressivo), pela
-    média da posição da volatilidade (centro da faixa) e da pior queda. O potencial não entra:
-    ele depende da moeda e do período."""
+    média da posição da volatilidade máxima e da pior queda. O retorno não entra: é resultado
+    (e depende da moeda e do período)."""
     idx = np.arange(len(LABELS), dtype=float)
-    vol_mid = np.array([sum(DEFAULT_VOL[lb]) / 2 for lb in LABELS])
+    vol_max = np.array([DEFAULT_VOL[lb][1] for lb in LABELS])
     dds = np.array([DEFAULT_DD[lb] for lb in LABELS])
-    pv = float(np.interp(sum(bands.vol) / 2, vol_mid, idx))
+    pv = float(np.interp(bands.vol[1], vol_max, idx))
     pd_ = float(np.interp(bands.max_dd, dds, idx))
     return (pv + pd_) / 2
 
@@ -187,14 +191,14 @@ def cone(bands: Bands, *, years: int | None = None, v0: float = 100.0,
     """Faixa esperada: colunas t (anos), center, in_lo, in_hi (≈80%), out_lo, out_hi (≈95%)
     e, se ``dd_floor``, o piso de pior queda (pico acumulado do centro × (1 − DD máx.)).
 
-    Modelo log-normal (docs/05 §3.1): μ_log = ln(1 + centro da faixa de potencial) e
-    σ = centro da faixa de volatilidade; V(t) = V0·exp(μ_log·t ± z·σ·√t)."""
+    Modelo log-normal (docs/05 §3.1): μ_log = ln(1 + retorno esperado) e σ = volatilidade
+    máxima do perfil (a oscilação que ele aceita); V(t) = V0·exp(μ_log·t ± z·σ·√t)."""
     n_years = bands.horizon_years if years is None else years
     n = max(1, round(n_years * periods_per_year))
     t = np.arange(n + 1, dtype=float) / periods_per_year
     mu = sum(bands.potential) / 2
     mu_log = math.log1p(max(mu, -0.99))
-    sigma = max(0.0, sum(bands.vol) / 2)
+    sigma = max(0.0, bands.vol[1])
     drift = mu_log * t
     spread = sigma * np.sqrt(t)
     out = pd.DataFrame({
@@ -356,19 +360,12 @@ def calibrate(panel: object) -> dict[str, tuple[float, float]]:
 
 
 def coherence(bands: Bands, frontier: pd.DataFrame | None = None) -> str | None:
-    """Aviso se a combinação é historicamente impossível ("nenhuma carteira entregou isso; a mais
-    próxima entregou X"). frontier: colunas vol, potential, max_dd de carteiras avaliadas
+    """Aviso se os limites são historicamente impossíveis ("nenhuma carteira avaliada respeitou
+    isso; a mais próxima teve X"). frontier: colunas vol, potential, max_dd de carteiras avaliadas
     (opcional: coluna name)."""
     msgs: list[str] = []
-    vlo, vhi = bands.vol
-    plo, phi = bands.potential
-    if vlo > vhi or plo > phi:
-        msgs.append("O mínimo de uma faixa está acima do máximo.")
-    if bands.max_dd < 0.8 * vlo and vlo > 0.02:
-        msgs.append(
-            f"Pior queda de até {_pct(bands.max_dd)} com volatilidade de pelo menos {_pct(vlo)} é "
-            "improvável: historicamente a pior queda costuma ser de 1 a 3 vezes a volatilidade anual."
-        )
+    if bands.vol[0] > bands.vol[1]:
+        msgs.append("O mínimo da volatilidade está acima do máximo.")
     if bands.worst_12m is not None and bands.worst_12m > bands.max_dd + 1e-9:
         msgs.append(
             f"A perda em 12 meses ({_pct(bands.worst_12m)}) passa da pior queda permitida "
@@ -378,17 +375,6 @@ def coherence(bands: Bands, frontier: pd.DataFrame | None = None) -> str | None:
         msg = _frontier_check(bands, frontier)
         if msg:
             msgs.append(msg)
-    else:
-        cash = ASSUMED_REAL_CASH.get(bands.currency, 0.02)
-        if not bands.real:
-            cash = (1 + cash) * (1 + ASSUMED_INFLATION.get(bands.currency, 0.03)) - 1
-        ceiling = cash + 0.6 * vhi  # regra prática: prêmio de ~0,6 × vol já é otimista
-        if plo > ceiling:
-            msgs.append(
-                f"Potencial mínimo de {_pct(plo)} a.a. com volatilidade de até {_pct(vhi)} é "
-                f"historicamente raro (regra prática: caixa ≈ {_pct(cash)} + 0,6 × volatilidade "
-                f"≈ {_pct(ceiling)}). Aceite mais oscilação ou reduza o potencial."
-            )
     return " ".join(msgs) if msgs else None
 
 
@@ -397,26 +383,64 @@ def _frontier_check(bands: Bands, frontier: pd.DataFrame) -> str | None:
     if f.empty:
         return None
     vlo, vhi = bands.vol
-    plo = bands.potential[0]
     vol = f["vol"].to_numpy(dtype=float)
-    pot = f["potential"].to_numpy(dtype=float)
     dd = np.abs(f["max_dd"].to_numpy(dtype=float))
-    # entregar MAIS potencial que o pedido não é problema: só o mínimo conta
-    ok = (vol >= vlo) & (vol <= vhi) & (dd <= bands.max_dd) & (pot >= plo)
+    ok = (vol >= vlo) & (vol <= vhi) & (dd <= bands.max_dd)
     if ok.any():
         return None
-    # distância normalizada até a caixa-alvo
     gap_v = np.maximum(vlo - vol, 0) + np.maximum(vol - vhi, 0)
-    gap_p = np.maximum(plo - pot, 0)
     gap_d = np.maximum(dd - bands.max_dd, 0)
-    dist = gap_v / 0.05 + gap_p / 0.02 + gap_d / 0.10
+    dist = gap_v / 0.05 + gap_d / 0.10
     i = int(np.argmin(dist))
     row = f.iloc[i]
     name = str(row["name"]) if "name" in f.columns else "a mais próxima"
     return (
-        f"Nenhuma das {len(f)} carteiras avaliadas entregou essa combinação. A mais próxima "
-        f"({name}) teve potencial de {_pct(float(row['potential']))} a.a., volatilidade de "
-        f"{_pct(float(row['vol']))} e pior queda de {_pct(abs(float(row['max_dd'])))}."
+        f"Nenhuma das {len(f)} carteiras avaliadas respeitou esses limites. A mais próxima "
+        f"({name}) teve volatilidade de {_pct(float(row['vol']))} e pior queda de "
+        f"{_pct(abs(float(row['max_dd'])))}."
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# retorno esperado: o máximo dentro dos limites
+
+
+@dataclass
+class Estimate:
+    """Melhor carteira (maior retorno esperado no horizonte) que respeitou os limites."""
+
+    potential: float  # mediana do retorno anualizado nas janelas do horizonte
+    worst_horizon: float  # pior janela do horizonte (anualizado)
+    vol: float
+    max_dd: float
+    weights: dict[str, float]
+    feasible: bool  # False: nenhuma respeitou; é a mais próxima
+    tested: int
+    period: tuple[pd.Timestamp, pd.Timestamp] | None
+
+
+def estimate_best(panel: Any, bands: Bands, keys: list[str] | None = None) -> Estimate | None:
+    """Maior retorno esperado que o histórico permitiu dentro dos limites de ``bands`` (busca do
+    otimizador nos ativos do painel). None se não há dados."""
+    from polinvest.market import optimizer as opt
+
+    try:
+        res = opt.optimize(panel, bands, top=1, keys=keys, windows=())
+    except (LookupError, ValueError):
+        return None
+    if res.candidates.empty:
+        return None
+    row = res.candidates.iloc[0]
+    w = {k: float(row[k]) for k in res.keys if float(row[k]) > 0}
+    return Estimate(
+        potential=float(row["potential"]),
+        worst_horizon=float(row["worst_horizon"]),
+        vol=float(row["vol"]),
+        max_dd=float(row["max_dd"]),
+        weights=w,
+        feasible=bool(row.get("in_bands", True)),
+        tested=res.tested,
+        period=res.period,
     )
 
 

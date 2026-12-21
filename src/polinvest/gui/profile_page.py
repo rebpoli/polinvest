@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -288,6 +288,7 @@ class Calibration:
     frontier: pd.DataFrame
     labels: dict[str, LabelData]
     errors: list[str]
+    panel: Any = None  # painel com todos os ativos das carteiras-modelo (para estimate_best)
 
 
 def load_calibration(db_path: Path | None, currency: str, real: bool,
@@ -351,7 +352,14 @@ def load_calibration(db_path: Path | None, currency: str, real: bool,
                           "max_dd": abs(m.get("max_dd", math.nan))})  # fmt: skip
     det_all = pd.concat(details) if details else pd.DataFrame()
     potential = {str(lb): (float(r["p25"]), float(r["p75"])) for lb, r in det_all.iterrows()}
-    return Calibration(currency, real, potential, det_all, pd.DataFrame(front), labels, errors)
+    widest = None
+    if panels:  # a carteira-modelo com mais ativos dá o universo da estimativa do retorno
+        _w, raw = max(panels.values(), key=lambda wp: len(wp[0]))
+        keep = raw.returns.index >= common
+        widest = replace(raw, returns=raw.returns.loc[keep], cash=raw.cash.loc[keep],
+                         inflation=raw.inflation.loc[keep])  # fmt: skip
+    return Calibration(currency, real, potential, det_all, pd.DataFrame(front), labels, errors,
+                       widest)  # fmt: skip
 
 
 def load_paths(data: LabelData, years: int) -> pd.DataFrame:
@@ -406,8 +414,9 @@ class ProfilePage(QWidget):
         title = QLabel("Perfil")
         title.setObjectName("pageTitle")
         col.addWidget(title)
-        sub = QLabel("Diga o que você aceita de oscilação e de queda e quanto espera ganhar; "
-                     "o gráfico mostra o que isso significa.")  # fmt: skip
+        sub = QLabel("Diga quanto de oscilação e de queda você aceita, com quantos ativos e por "
+                     "quanto tempo; o app calcula o maior retorno que o histórico permitiu nesses "
+                     "limites.")  # fmt: skip
         sub.setObjectName("muted")
         sub.setWordWrap(True)
         col.addWidget(sub)
@@ -439,9 +448,10 @@ class ProfilePage(QWidget):
         col.addWidget(self.label_view)
 
         col.addWidget(section("Risco"))
-        self.vol = RangeField("Volatilidade", 0.0, 0.40, 0.005, "a.a.",
-                              "Oscilação típica em um ano (desvio-padrão anualizado dos retornos). "
-                              "Define a largura do cone.")  # fmt: skip
+        self.vol = ValueField("Volatilidade máxima (a.a.)", 0.005, 0.40, 0.005,
+                              "Oscilação típica em um ano (desvio-padrão anualizado dos retornos) "
+                              "que você aceita. Define a largura da faixa em volta da curva "
+                              "central.")  # fmt: skip
         self.dd = ValueField("Pior queda (drawdown máx.)", 0.01, 0.70, 0.01,
                              "Maior queda do pico ao vale que você aceita atravessar sem vender. "
                              "Desenhada como piso tracejado no gráfico.")  # fmt: skip
@@ -453,11 +463,17 @@ class ProfilePage(QWidget):
         for w in (self.vol, self.dd, self.worst12, self.recovery):
             col.addWidget(w)
 
-        col.addWidget(section("Potencial de ganho"))
-        self.potential = RangeField("Retorno esperado", -0.03, 0.20, 0.0025, "a.a.",
-                                    "Retorno anual mediano esperado, na moeda e base (nominal/real) "
-                                    "escolhidas. Define a inclinação do cone.", decimals=2)  # fmt: skip
-        col.addWidget(self.potential)
+        col.addWidget(section("Retorno esperado (resultado)"))
+        self.result_label = QLabel("calculando…")
+        self.result_label.setWordWrap(True)
+        self.result_label.setTextFormat(Qt.TextFormat.RichText)
+        self.result_label.setToolTip(icons.tip(
+            "Retorno esperado",
+            "Não é escolhido: é o maior retorno que o histórico permitiu respeitando os limites "
+            "acima (volatilidade, pior queda, nº de ativos e horizonte), procurando entre os "
+            "ativos das carteiras-modelo. Mediana das janelas do tamanho do horizonte.",
+        ))  # fmt: skip
+        col.addWidget(self.result_label)
         self.calib_note = QLabel()
         self.calib_note.setObjectName("muted")
         self.calib_note.setWordWrap(True)
@@ -539,10 +555,11 @@ class ProfilePage(QWidget):
         self.c_out_hi = pg.PlotDataItem(pen=pg.mkPen(None))
         self.c_in_lo = pg.PlotDataItem(pen=pg.mkPen(accent, width=1))
         self.c_in_hi = pg.PlotDataItem(pen=pg.mkPen(accent, width=1))
-        self.c_center = pg.PlotDataItem(pen=pg.mkPen(theme.ACCENT, width=2.4), name="centro")
+        self.c_center = pg.PlotDataItem(pen=pg.mkPen(theme.ACCENT, width=2.4),
+                                        name="retorno esperado (máximo nos limites)")  # fmt: skip
         self.c_floor = pg.PlotDataItem(
             pen=pg.mkPen(theme.DOWN, width=1.4, style=Qt.PenStyle.DashLine),
-            name="piso da pior queda",
+            name="piso da pior queda aceita",
         )
         out_fill = QColor(accent)
         out_fill.setAlpha(28)
@@ -552,6 +569,11 @@ class ProfilePage(QWidget):
         self.fill_in = pg.FillBetweenItem(self.c_in_lo, self.c_in_hi, brush=in_fill)
         self.fill_out.setZValue(-10)
         self.fill_in.setZValue(-9)
+        # possíveis perdas: do pico da curva central até o piso da pior queda aceita
+        self.fill_loss = pg.FillBetweenItem(self.c_floor, self.c_center,
+                                            brush=QColor(200, 60, 60, 38))  # fmt: skip
+        self.fill_loss.setZValue(-11)
+        self.plot.addItem(self.fill_loss)
         for item in (self.fill_out, self.fill_in, self.spaghetti, self.c_out_lo, self.c_out_hi,
                      self.c_in_lo, self.c_in_hi, self.c_center, self.c_floor):  # fmt: skip
             self.plot.addItem(item)
@@ -563,11 +585,14 @@ class ProfilePage(QWidget):
         self.loss_zone.setZValue(-20)
         self.loss_zone.setToolTip("Abaixo de 100: perda (patrimônio menor que o aplicado)")
         self.plot.addItem(self.loss_zone)
-        for alpha, name in ((95, "faixa de 80%"), (40, "faixa de 95%")):
+        for alpha, name in ((95, "volatilidade: 8 em 10 casos"), (40, "volatilidade: 19 em 20")):
             swatch = QColor(accent)
             swatch.setAlpha(alpha)
             sample = pg.BarGraphItem(x=[0], height=[1], width=1, brush=swatch, pen=pg.mkPen(None))
             self.legend.addItem(sample, name)
+        self.legend.addItem(pg.BarGraphItem(x=[0], height=[1], width=1, pen=pg.mkPen(None),
+                                            brush=QColor(200, 60, 60, 90)),
+                            "possíveis perdas (até a pior queda)")  # fmt: skip
         self.legend.addItem(
             pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)), "janelas históricas"
         )
@@ -604,7 +629,12 @@ class ProfilePage(QWidget):
         holder.setLayout(right)
         root.addWidget(holder, 1)
 
-        for w in (self.vol, self.dd, self.worst12, self.recovery, self.potential, self.k,
+        self._est: dict[tuple[Any, ...], pf.Estimate | None] = {}
+        self._est_timer = QTimer(self)
+        self._est_timer.setSingleShot(True)
+        self._est_timer.setInterval(250)
+        self._est_timer.timeout.connect(self._request_estimate)
+        for w in (self.vol, self.dd, self.worst12, self.recovery, self.k,
                   self.horizon):  # fmt: skip
             w.changed.connect(self._from_widgets)
         self.currency.currentTextChanged.connect(lambda _t: self._basis_changed())
@@ -663,11 +693,10 @@ class ProfilePage(QWidget):
         return self._bands.currency, self._bands.real
 
     def _apply_bands(self, b: Bands) -> None:
-        self.vol.set_values(*b.vol)
+        self.vol.set_value(b.vol[1])
         self.dd.set_value(b.max_dd)
         self.worst12.set_value(b.worst_12m)
         self.recovery.set_value(None if b.recovery_months is None else float(b.recovery_months))
-        self.potential.set_values(*b.potential)
         self.k.set_value(float(b.k))
         self.horizon.set_value(float(b.horizon_years))
         for w in (self.currency, self.real_btn):
@@ -681,11 +710,10 @@ class ProfilePage(QWidget):
         rec = self.recovery.value_or_none()
         self._bands = replace(
             self._bands,
-            vol=self.vol.values(),
+            vol=(0.0, self.vol.number()),
             max_dd=self.dd.number(),
             worst_12m=self.worst12.value_or_none(),
             recovery_months=None if rec is None else int(rec),
-            potential=self.potential.values(),
             k=int(self.k.number()),
             horizon_years=int(self.horizon.number()),
         )
@@ -715,7 +743,6 @@ class ProfilePage(QWidget):
             same = (
                 np.allclose(d.vol, b.vol, atol=1e-6)
                 and abs(d.max_dd - b.max_dd) < 1e-6
-                and np.allclose(d.potential, b.potential, atol=0.0013)  # passo do controle
                 and d.k == b.k
                 and b.worst_12m is None
                 and b.recovery_months is None
@@ -773,6 +800,7 @@ class ProfilePage(QWidget):
             self.loss_zone.setRegion((0.0, 100.0))
 
         self._update_texts(paths if show else None)
+        self._est_timer.start()
 
     def _set_log(self, on: bool) -> None:
         self.plot.setLogMode(x=False, y=on)
@@ -835,18 +863,24 @@ class ProfilePage(QWidget):
         else:
             self.stats.setText(f"Carteira-modelo {self._label}: {ref} — carregando o histórico…")
 
-        msg = pf.coherence(b, cal.frontier if cal is not None else None)
+        # a busca (estimate_best) é a palavra final; a fronteira das carteiras-modelo só avisa
+        # enquanto ela não respondeu ou quando nem ela achou carteira dentro dos limites
+        est = self._est.get(self._estimate_key()) if hasattr(self, "_est") else None
+        front = None if est is not None and est.feasible else (cal.frontier if cal else None)
+        msg = pf.coherence(b, front)
         self.warning.setVisible(bool(msg))
         self.warning.setText(f"⚠ {msg}" if msg else "")
 
         self._update_calib_note(cal)
         self.explain.setText(
-            "O cone é um <b>modelo</b> (log-normal com o centro das faixas): não é previsão nem "
-            "promessa. A faixa de 80% deveria conter o patrimônio 8 de cada 10 vezes se o "
-            "futuro se parecer com o modelo. O <b>potencial</b> depende da moeda e do período "
-            "medido — no Brasil desde 2003 o CDI rendeu tanto quanto a bolsa, então o potencial "
-            "calibrado pode não crescer com o risco. Valores antes do IR, sem custos nem taxas "
-            "de corretagem; índices sem taxa de administração."
+            "A curva central é o <b>maior retorno esperado</b> que o histórico permitiu dentro dos "
+            "seus limites; em volta dela, a <b>volatilidade</b> que você aceita (faixas onde o "
+            "patrimônio deveria ficar 8 em 10 e 19 em 20 vezes, num modelo log-normal) e, em "
+            "vermelho, as <b>possíveis perdas</b> até a pior queda aceita. É um modelo, não "
+            "previsão nem promessa. O retorno depende da moeda e do período medido — no Brasil "
+            "desde 2003 o CDI rendeu tanto quanto a bolsa, então ele pode não crescer com o "
+            "risco. Valores antes do IR, sem custos nem taxas de corretagem; índices sem taxa de "
+            "administração."
         )
 
     def _update_calib_note(self, cal: Calibration | None) -> None:
@@ -859,7 +893,7 @@ class ProfilePage(QWidget):
         if self._label in det.index:
             r = det.loc[self._label]
             self.calib_note.setText(
-                f"Padrão do {self._label}: p25–p75 do retorno anual em {int(r['windows'])} "
+                f"Referência — carteira-modelo {self._label}: p25–p75 do retorno anual em {int(r['windows'])} "
                 f"janelas de {int(r['years'])} anos da carteira-modelo "
                 f"({pd.Timestamp(r['start']):%m/%Y} → {pd.Timestamp(r['end']):%m/%Y}): "
                 f"{pct(r['p25'])} a {pct(r['p75'])} (mediana {pct(r['p50'])}; pior "
@@ -931,6 +965,64 @@ class ProfilePage(QWidget):
     def _failed(self, key: tuple[Any, ...], message: str) -> None:
         self._pending.discard(key)
         self.footer.setText(f"Não foi possível carregar o histórico: {message}")
+
+    def _estimate_key(self) -> tuple[Any, ...]:
+        b = self._bands
+        return (*self._basis(), self._yahoo, b.k, round(b.vol[1], 4), round(b.max_dd, 4),
+                b.worst_12m, b.recovery_months, b.horizon_years)  # fmt: skip
+
+    def _request_estimate(self) -> None:
+        """Retorno esperado = o máximo que o histórico permitiu dentro dos limites (em fundo)."""
+        cal = self._calib.get(self._basis())
+        if cal is None or cal.panel is None:
+            return
+        key = self._estimate_key()
+        if key in self._est:
+            self._apply_estimate(key)
+            return
+        if ("est", *key) in self._pending:
+            return
+        self._pending.add(("est", *key))
+        self.result_label.setText("calculando o maior retorno dentro dos limites…")
+        panel, bands = cal.panel, self._bands
+        job = workers.Job(lambda _p: pf.estimate_best(panel, bands),
+                          "perfil: retorno esperado máximo", owner=self)  # fmt: skip
+        job.signals.done.connect(lambda r, k=key: self._estimated(k, r))
+        job.signals.failed.connect(lambda m, k=key: self._failed(("est", *k), m))
+        workers.start(job)
+
+    def _estimated(self, key: tuple[Any, ...], result: object) -> None:
+        self._pending.discard(("est", *key))
+        self._est[key] = result if isinstance(result, pf.Estimate) else None
+        if key == self._estimate_key():
+            self._apply_estimate(key)
+
+    def _apply_estimate(self, key: tuple[Any, ...]) -> None:
+        est = self._est.get(key)
+        b = self._bands
+        base = "real" if b.real else "nominal"
+        if est is None:
+            self.result_label.setText("Sem histórico para estimar (veja o rodapé).")
+            return
+        cal = self._calib.get(self._basis())
+        names = dict(getattr(cal.panel, "labels", {}) or {}) if cal is not None else {}
+        n = b.horizon_years
+        head = (f"<b style='font-size:15px'>{pct(est.potential, 1)} a.a.</b> "
+                f"<span style='color:{theme.MUTED}'>({b.currency}, {base}; mediana das janelas "
+                f"de {n} {'ano' if n == 1 else 'anos'})</span>")  # fmt: skip
+        body = (f"Melhor carteira nos limites: {pf.describe_portfolio(est.weights, names)}. "
+                f"Pior janela de {n} {'ano' if n == 1 else 'anos'}: {pct(est.worst_horizon, 1)} "
+                f"a.a.; volatilidade {pct(est.vol, 1)}; pior queda {pct(abs(est.max_dd), 0)}.")  # fmt: skip
+        if not est.feasible:
+            body = (
+                f"<span style='color:{WARN}'>Nenhuma carteira respeitou todos os limites; "
+                "esta é a mais próxima.</span> "
+            ) + body
+        self.result_label.setText(f"{head}<br>{body}")
+        if abs(b.potential[0] - est.potential) > 1e-9 or abs(b.potential[1] - est.potential) > 1e-9:
+            self._bands = replace(b, potential=(est.potential, est.potential))
+            self._refresh()
+            self.bands_changed.emit(self._bands)
 
     def _request_paths(self) -> None:
         basis = self._basis()

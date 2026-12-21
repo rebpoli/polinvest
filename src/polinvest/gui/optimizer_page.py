@@ -1,5 +1,5 @@
 """Tela do Otimizador (F4): procura no histórico as carteiras simples (até k ativos, pesos em
-múltiplos de 5%) que cumprem as faixas do Perfil e mede com que frequência elas ficaram dentro
+múltiplos de 5%) que respeitam os limites do Perfil e mede com que frequência elas ficaram dentro
 da faixa esperada em janelas de 5, 10, 20 e 30 anos.
 
 Transparência: mostra quantas carteiras foram testadas e quantas sobreviveram, o período e as
@@ -20,17 +20,15 @@ from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QPersistentModelIndex,
-    QRectF,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPen, QShortcut, QShowEvent
+from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFrame,
-    QGraphicsRectItem,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -80,9 +78,10 @@ def describe(weights: dict[str, float]) -> str:
 def bands_summary(b: Bands) -> str:
     base = "real" if b.real else "nominal"
     parts = [
-        f"volatilidade {pct(b.vol[0], 0)}–{pct(b.vol[1], 0)} a.a.",
+        f"volatilidade ≤ {pct(b.vol[1], 0)} a.a.",
         f"pior queda ≤ {pct(b.max_dd, 0)}",
-        f"potencial {pct(b.potential[0])}–{pct(b.potential[1])} a.a. ({base}, {b.currency})",
+        f"até {b.k} ativos",
+        f"horizonte {b.horizon_years} anos ({base}, {b.currency})",
     ]
     if b.recovery_months is not None:
         parts.append(f"recuperação ≤ {b.recovery_months} meses")
@@ -161,16 +160,20 @@ COLUMNS = [  # chave, título, formato, dica
     ("name", "Carteira", "text", "Posição no ranking, ou a comparação obrigatória (1/N e modelo)"),
     ("weights", "Pesos", "text", "Pesos-alvo (múltiplos de 5%), rebalanceados conforme a premissa"),
     ("n_assets", "Nº", "int", "Número de ativos (simplicidade)"),
-    ("potential", "Potencial", "pct", "Retorno anualizado no período (geométrico)"),
+    ("potential", "Retorno esp.", "pct", "Retorno esperado: mediana do retorno anualizado nas "
+     "janelas do tamanho do horizonte do perfil (é o que o otimizador maximiza)"),
+    ("worst_horizon", "Pior janela", "pct", "Pior retorno anualizado entre as janelas do "
+     "horizonte"),
     ("vol", "Volat.", "pct", "Volatilidade anual dos retornos mensais"),
     ("max_dd", "Pior queda", "dd", "Maior queda do pico ao vale no período"),
     ("recovery", "Recup.", "months", "Maior tempo abaixo do pico (meses); conta o mergulho em curso"),
     ("worst_12m", "Pior 12m", "pct", "Pior retorno em uma janela de 12 meses"),
     ("sharpe", "Sharpe", "num2", "Retorno acima do CDI/T-bill por unidade de risco (não deflacionado)"),
     ("neighbors_ok", "Robustez", "pct0", "Parte das vizinhas (±5% em um par de ativos) que também "
-     "respeitam os limites de risco e o potencial mínimo: platô (alto) é melhor que pico (baixo)"),
-    *[(f"adh_{y}", f"Ader. {y}a", "pct0", f"% do tempo dentro da faixa de 80% do cone, em todas as "
-       f"janelas de {y} anos (≈80% seria o esperado pelo modelo)") for y in WINDOWS],
+     "respeitam os limites de risco: platô (alto) é melhor que pico (baixo)"),
+    *[(f"adh_{y}", f"Ader. {y}a", "pct0", f"% do tempo dentro da faixa de 80% do cone da própria "
+       f"carteira (retorno e volatilidade dela), nas janelas de {y} anos (≈80% seria o "
+       f"esperado pelo modelo)") for y in WINDOWS],
     ("rank_reason", "Por quê", "text", "Critério da posição"),
 ]  # fmt: skip
 
@@ -213,8 +216,6 @@ class CandidatesModel(QAbstractTableModel):
             return False
         if key == "vol":
             return not b.vol[0] - 1e-9 <= v <= b.vol[1] + 1e-9
-        if key == "potential":
-            return not b.potential[0] - 1e-9 <= v <= b.potential[1] + 1e-9
         if key == "max_dd":
             return v > b.max_dd + 1e-9
         if key == "recovery" and b.recovery_months is not None:
@@ -469,7 +470,7 @@ class OptimizerPage(QWidget):
         buttons = QHBoxLayout()
         self.run_button = icons.button("Otimizar", "grid", "Otimizar",
                                        "Testa todas as carteiras do grid (passos de 5%) e mostra "
-                                       "as que cumprem as faixas, com aderência por janelas.")  # fmt: skip
+                                       "as de maior retorno esperado que respeitam os limites do perfil.")  # fmt: skip
         self.run_button.clicked.connect(self.run)
         self.stop_button = icons.button("Parar", "minus", "Parar", "Interrompe a otimização.")
         self.stop_button.setEnabled(False)
@@ -572,13 +573,15 @@ class OptimizerPage(QWidget):
         lay.addLayout(heat_box)
         # dispersão vol × potencial
         sc_box = QVBoxLayout()
-        self.scatter_title = QLabel("<b>Volatilidade × potencial</b> (amostra das avaliadas)")
+        self.scatter_title = QLabel(
+            "<b>Volatilidade × retorno esperado</b> (amostra das avaliadas)"
+        )
         sc_box.addWidget(self.scatter_title)
         self.scatter = pg.PlotWidget(axisItems={"left": plotkit.PlainAxis("left"),
                                                 "bottom": plotkit.PlainAxis("bottom")})  # fmt: skip
         self.scatter.showGrid(x=True, y=True, alpha=0.15)
         self.scatter.setLabel("bottom", "volatilidade (% a.a.)")
-        self.scatter.setLabel("left", "potencial (% a.a.)")
+        self.scatter.setLabel("left", "retorno esperado (% a.a.)")
         self.scatter_legend = self.scatter.addLegend(
             offset=(-6, -6), brush=pg.mkBrush(22, 25, 29, 200)
         )
@@ -646,7 +649,11 @@ class OptimizerPage(QWidget):
 
     def _fill_universe(self, assets: object) -> None:
         checked = {a.key for a in self.assets if self._is_checked(a.key)} if self.assets else None
-        self.assets = list(assets) if isinstance(assets, list) else []
+        from polinvest.market.universe import NOT_INVESTABLE
+
+        self.assets = (
+            [a for a in assets if a.key not in NOT_INVESTABLE] if isinstance(assets, list) else []
+        )
         self.universe_list.blockSignals(True)
         self.universe_list.clear()
         for a in self.assets:
@@ -850,7 +857,7 @@ class OptimizerPage(QWidget):
         head = (
             f"<b>{opt.fmt_int(res.tested)}</b> carteiras testadas · "
             f"<b>{opt.fmt_int(res.stage1)}</b> passaram no filtro rápido · "
-            f"<b>{opt.fmt_int(res.survivors)}</b> cumpriram todas as faixas · "
+            f"<b>{opt.fmt_int(res.survivors)}</b> respeitaram os limites · "
             f"critério: {objective}"
         )
         warn = (
@@ -906,22 +913,15 @@ class OptimizerPage(QWidget):
                                          name="avaliadas (amostra)"))  # fmt: skip
             p.addItem(pg.ScatterPlotItem(inside["vol"].to_numpy(float) * 100, inside["potential"].to_numpy(float) * 100, size=4,
                                          pen=None, brush=pg.mkBrush(76, 141, 255, 120),
-                                         name="cumprem as faixas"))  # fmt: skip
+                                         name="respeitam os limites"))  # fmt: skip
             par = fr[fr["pareto"]].sort_values("vol")
             p.addItem(pg.PlotDataItem(par["vol"].to_numpy(float) * 100, par["potential"].to_numpy(float) * 100,
                                       pen=pg.mkPen("#e3b341", width=1.5), name="fronteira"))  # fmt: skip
-        box = QGraphicsRectItem(QRectF(bands.vol[0] * 100, bands.potential[0] * 100,
-                                       (bands.vol[1] - bands.vol[0]) * 100,
-                                       (bands.potential[1] - bands.potential[0]) * 100))  # fmt: skip
-        pen = QPen(QColor(theme.UP))
-        pen.setStyle(Qt.PenStyle.DashLine)
-        pen.setCosmetic(True)
-        pen.setWidthF(1.5)
-        box.setPen(pen)
-        box.setBrush(QBrush(QColor(63, 178, 127, 25)))
-        p.addItem(box)
+        limit = pg.InfiniteLine(pos=bands.vol[1] * 100, angle=90,
+                                pen=pg.mkPen(theme.UP, width=1.5, style=Qt.PenStyle.DashLine))  # fmt: skip
+        p.addItem(limit)
         self.scatter_legend.addItem(pg.PlotDataItem(pen=pg.mkPen(theme.UP, style=Qt.PenStyle.DashLine)),
-                                    "caixa-alvo do perfil")  # fmt: skip
+                                    "volatilidade máxima do perfil")  # fmt: skip
         cands = [r for r in rows if not r["_compare"]]
         if cands:
             p.addItem(pg.ScatterPlotItem([r["vol"] * 100 for r in cands],
@@ -1091,7 +1091,7 @@ class OptimizerPage(QWidget):
         return (
             f"Aprovada no Otimizador em {pd.Timestamp.now():%d/%m/%Y %H:%M}.\n"
             f"Perfil ({profile.nearest_label(bands)}): {bands_summary(bands)}.\n"
-            f"No histórico {period}: potencial {num('potential', 'pct')} a.a., volatilidade "
+            f"No histórico {period}: retorno esperado {num('potential', 'pct')} a.a., volatilidade "
             f"{num('vol', 'pct')}, pior queda {num('max_dd', 'dd')}, pior 12 meses "
             f"{num('worst_12m', 'pct')}, recuperação {num('recovery', 'months')}, robustez "
             f"{num('neighbors_ok', 'pct0')}.\n"

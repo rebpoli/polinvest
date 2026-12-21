@@ -120,19 +120,18 @@ def test_fit_paths_counts_inside() -> None:
 def test_coherence_flags_implausible() -> None:
     ok = pf.default_bands("Moderado")
     assert pf.coherence(ok) is None
-    greedy = replace(ok, vol=(0.01, 0.03), potential=(0.12, 0.15))
-    msg = pf.coherence(greedy)
-    assert msg is not None and "raro" in msg
-    tight = replace(pf.default_bands("Agressivo"), max_dd=0.05)
-    assert "improvável" in (pf.coherence(tight) or "")
+    # retorno é resultado: pedir muito retorno não é mais "incoerente"
+    assert pf.coherence(replace(ok, potential=(0.3, 0.3))) is None
+    loose12 = replace(ok, worst_12m=0.4)
+    assert "não restringe" in (pf.coherence(loose12) or "")
 
 
 def test_coherence_with_frontier() -> None:
     front = pd.DataFrame({"name": ["A", "B"], "vol": [0.03, 0.15], "potential": [0.05, 0.07],
                           "max_dd": [0.04, 0.35]})  # fmt: skip
-    ok = replace(pf.default_bands("Conservador"), vol=(0.02, 0.06), potential=(0.03, 0.06))
+    ok = replace(pf.default_bands("Conservador"), vol=(0.0, 0.06))
     assert pf.coherence(ok, front) is None
-    bad = replace(ok, potential=(0.09, 0.12))
+    bad = replace(ok, max_dd=0.02)
     msg = pf.coherence(bad, front)
     assert msg is not None and "Nenhuma das 2" in msg and "(A)" in msg
 
@@ -255,7 +254,11 @@ def _fake_calibration(currency: str, real: bool) -> object:
     front = pd.DataFrame({"name": LABELS, "vol": det["vol"], "potential": det["p50"],
                           "max_dd": [0.01, 0.05, 0.12, 0.25, 0.4]})  # fmt: skip
     pot = {lb: (float(r_["p25"]), float(r_["p75"])) for lb, r_ in det.iterrows()}
-    return pp.Calibration(currency, real, pot, det, front, labels, [])
+    from types import SimpleNamespace
+
+    panel = SimpleNamespace(returns=r, periods_per_year=12, currency=currency, real=real,
+                            labels={}, cash=pd.Series(dtype=float))  # fmt: skip
+    return pp.Calibration(currency, real, pot, det, front, labels, [], panel)
 
 
 def _fake_paths(data: object, years: int) -> pd.DataFrame:
@@ -282,26 +285,30 @@ def test_page_opens_and_emits(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> 
     assert page.label_view.text().startswith("Seu perfil: Moderado")
     qtbot.waitUntil(lambda: "janelas de 10 anos" in page.stats.text(), timeout=5000)
 
+    # retorno esperado = resultado da busca dentro dos limites (não um controle)
+    qtbot.waitUntil(lambda: "Melhor carteira" in page.result_label.text(), timeout=10000)
+    b0 = page.current_bands()
+    assert b0.potential[0] == b0.potential[1] and "a.a." in page.result_label.text()
+
     got: list[Bands] = []
     page.bands_changed.connect(got.append)
     page.choose_label("Arrojado")
-    assert got[-1].vol == pf.DEFAULT_VOL["Arrojado"] and got[-1].potential == pytest.approx(
-        (0.03, 0.07)
-    )
+    assert got[-1].vol == pf.DEFAULT_VOL["Arrojado"]
     assert page.label_buttons["Arrojado"].isChecked()
     assert not page.label_buttons["Moderado"].isChecked()
 
     # mexer no slider de pior queda: emite e o rótulo passa a "entre …"
-    page.vol.set_values(0.07, 0.13)
+    page.vol.slider.setValue(26)  # 13%
     page.dd.slider.setValue(22)
-    assert got[-1].max_dd == pytest.approx(0.22) and got[-1].vol == (0.07, 0.13)
+    assert got[-1].max_dd == pytest.approx(0.22) and got[-1].vol == (0.0, 0.13)
     assert "entre Moderado e Arrojado" in page.label_view.text()
     assert not any(b.isChecked() for b in page.label_buttons.values())
 
     # combinação implausível → aviso
-    page.potential.set_values(0.12, 0.15)
-    page.potential.changed.emit()
-    assert page.warning.isVisibleTo(page) and "Nenhuma" in page.warning.text()
+    # limites apertados: as carteiras-modelo não cabem (aviso), mas a busca acha 100% CDI
+    page.vol.slider.setValue(1)  # 0,5%
+    qtbot.waitUntil(lambda: "100% CDI" in page.result_label.text(), timeout=10000)
+    assert not page.warning.isVisibleTo(page)
 
     # cone redesenhado ao mudar horizonte
     page.horizon.slider.setValue(3)

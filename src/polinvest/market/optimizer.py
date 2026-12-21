@@ -31,7 +31,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -44,12 +44,12 @@ BLOCK = 200_000  # carteiras por bloco no estágio 1
 PATH_BLOCK = 20_000  # carteiras por bloco no estágio 2 (T × bloco floats)
 MAX_GRID = 60_000_000  # acima disso a busca exaustiva fica lenta demais para a interface
 FRONTIER_SAMPLE = 3_000  # amostra das avaliadas para o gráfico vol × potencial
+STAGE1_KEEP = 40_000  # melhores do filtro rápido (pela estimativa) que seguem para o estágio 2
 OBJECTIVES = {
-    "max_potential": "maior potencial dentro das faixas",
-    "min_dd": "menor queda dentro das faixas",
-    "max_adherence": "maior aderência histórica ao cone",
+    "max_potential": "maior retorno esperado dentro dos limites",
+    "min_dd": "menor queda dentro dos limites",
 }
-METRICS = ["potential", "vol", "max_dd", "recovery", "worst_12m", "sharpe"]
+METRICS = ["potential", "vol", "max_dd", "recovery", "worst_12m", "worst_horizon", "sharpe"]
 
 
 class Cancelled(Exception):
@@ -147,15 +147,29 @@ def _longest_run(mask: np.ndarray) -> np.ndarray:
 
 
 def path_metrics(
-    wealth: np.ndarray, periods_per_year: int, cash: np.ndarray | None = None
+    wealth: np.ndarray,
+    periods_per_year: int,
+    cash: np.ndarray | None = None,
+    horizon_periods: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Métricas vetorizadas de trajetórias (T+1 × P): ver convenções no topo do módulo."""
+    """Métricas vetorizadas de trajetórias (T+1 × P): ver convenções no topo do módulo.
+
+    Com ``horizon_periods`` (e histórico mais longo que ele), ``potential`` é a **mediana** do
+    retorno anualizado nas janelas desse tamanho (uma por mês de início) e ``worst_horizon`` a
+    pior delas; sem ele, ``potential`` é o retorno anualizado do período todo."""
     t_len = len(wealth) - 1
     ppy = periods_per_year
     r = wealth[1:] / wealth[:-1] - 1
     years = t_len / ppy
+    h = horizon_periods or 0
     with np.errstate(invalid="ignore", divide="ignore"):
-        potential = np.power(np.maximum(wealth[-1], 0.0), 1 / years) - 1
+        if 0 < h < t_len:
+            ann = np.power(np.maximum(wealth[h:] / wealth[:-h], 0.0), ppy / h) - 1
+            potential = np.median(ann, axis=0)
+            worst_h = ann.min(axis=0)
+        else:
+            potential = np.power(np.maximum(wealth[-1], 0.0), 1 / years) - 1
+            worst_h = potential.copy()
     vol = r.std(axis=0, ddof=1) * math.sqrt(ppy) if t_len > 1 else np.full(r.shape[1], np.nan)
     peak = np.maximum.accumulate(wealth, axis=0)
     dd = wealth / peak - 1
@@ -173,15 +187,13 @@ def path_metrics(
     else:
         sharpe = np.full(r.shape[1], np.nan)
     return {"potential": potential, "vol": vol, "max_dd": max_dd, "recovery": recovery,
-            "worst_12m": worst, "sharpe": sharpe}  # fmt: skip
+            "worst_12m": worst, "worst_horizon": worst_h, "sharpe": sharpe}  # fmt: skip
 
 
 def in_bands(m: dict[str, np.ndarray], bands: Bands, eps: float = 1e-9) -> np.ndarray:
-    """Quem cumpre todas as faixas (sem tolerância)."""
+    """Quem cumpre todos os limites de risco do perfil (sem tolerância). O retorno não é
+    limite: é o que se maximiza."""
     ok = (m["vol"] >= bands.vol[0] - eps) & (m["vol"] <= bands.vol[1] + eps)
-    ok &= (m["potential"] >= bands.potential[0] - eps) & (
-        m["potential"] <= bands.potential[1] + eps
-    )
     ok &= m["max_dd"] <= bands.max_dd + eps
     if bands.recovery_months is not None:
         ok &= m["recovery"] <= bands.recovery_months + eps
@@ -192,9 +204,8 @@ def in_bands(m: dict[str, np.ndarray], bands: Bands, eps: float = 1e-9) -> np.nd
 
 def robust_ok(m: dict[str, np.ndarray], bands: Bands, eps: float = 1e-9) -> np.ndarray:
     """Para a robustez: a vizinha continua aceitável se respeita os limites de **risco**
-    (volatilidade máx., pior queda, recuperação, pior 12 meses) e o potencial **mínimo**. Ficar
-    abaixo da volatilidade mínima ou acima do potencial máximo não conta como falha."""
-    ok = (m["vol"] <= bands.vol[1] + eps) & (m["potential"] >= bands.potential[0] - eps)
+    (volatilidade máx., pior queda, recuperação, pior 12 meses)."""
+    ok = m["vol"] <= bands.vol[1] + eps
     ok &= m["max_dd"] <= bands.max_dd + eps
     if bands.recovery_months is not None:
         ok &= m["recovery"] <= bands.recovery_months + eps
@@ -203,10 +214,8 @@ def robust_ok(m: dict[str, np.ndarray], bands: Bands, eps: float = 1e-9) -> np.n
     return np.asarray(ok, dtype=bool)
 
 
-def _box_distance(vol: np.ndarray, pot: np.ndarray, bands: Bands) -> np.ndarray:
-    dv = np.maximum(0, np.maximum(bands.vol[0] - vol, vol - bands.vol[1]))
-    dp = np.maximum(0, np.maximum(bands.potential[0] - pot, pot - bands.potential[1]))
-    return np.asarray(dv + dp)
+def _box_distance(vol: np.ndarray, bands: Bands) -> np.ndarray:
+    return np.asarray(np.maximum(0, np.maximum(bands.vol[0] - vol, vol - bands.vol[1])))
 
 
 # ------------------------------------------------------------------ resultado
@@ -256,9 +265,9 @@ def _panel_parts(panel: object, keys: list[str] | None) -> tuple[pd.DataFrame, i
 
 
 def _metrics_row(
-    w: np.ndarray, r: np.ndarray, every: int, ppy: int, cash: np.ndarray
+    w: np.ndarray, r: np.ndarray, every: int, ppy: int, cash: np.ndarray, hz: int = 0
 ) -> dict[str, float]:
-    m = path_metrics(wealth_paths(r, w[None, :], every), ppy, cash)
+    m = path_metrics(wealth_paths(r, w[None, :], every), ppy, cash, hz)
     return {k: float(v[0]) for k, v in m.items()}
 
 
@@ -281,7 +290,7 @@ def optimize(
     panel: object,  # ReturnsPanel
     bands: Bands,
     *,
-    objective: str = "max_potential",  # "max_potential" | "min_dd" | "max_adherence"
+    objective: str = "max_potential",  # "max_potential" | "min_dd"
     top: int = 20,
     progress: Callable[[str], None] | None = None,
     stop: Callable[[], bool] | None = None,
@@ -294,12 +303,21 @@ def optimize(
     reference_name: str | None = None,
     seed: int = 0,
 ) -> OptimizeResult:
-    """Busca exaustiva no grid de 5% (até k ativos) das carteiras que cumprem as faixas."""
+    """Busca exaustiva no grid de 5% (até k ativos): entre as carteiras que respeitam os limites
+    de risco do perfil (volatilidade, pior queda, k, opcionais), as de maior retorno esperado no
+    horizonte (ou as de menor queda, com ``objective="min_dd"``)."""
     if objective not in OBJECTIVES:
         raise ValueError(f"objetivo desconhecido: {objective}")
     say = progress or (lambda _t: None)
     halt = stop or (lambda: False)
+    from polinvest.market.universe import NOT_INVESTABLE
+
     rets, ppy, cash = _panel_parts(panel, keys)
+    dropped = [c for c in rets.columns if c in NOT_INVESTABLE]
+    if dropped:  # referência de comparação (ex.: IPCA + 6%) não se compra
+        rets = rets.drop(columns=dropped)
+        if rets.empty or not len(rets.columns):
+            raise ValueError("nenhum ativo negociável para otimizar")
     names = list(rets.columns)
     r = rets.to_numpy(dtype=float)
     n = len(names)
@@ -312,6 +330,8 @@ def optimize(
             "reduza k ou o universo"
         )
     notes: list[str] = []
+    if dropped:
+        notes.append(f"Fora da busca (referência, não negociável): {', '.join(dropped)}.")
     period = (rets.index[0], rets.index[-1])
     premises = [
         f"período {period[0]:%m/%Y}–{period[1]:%m/%Y} ({len(r)} meses comuns a todos os ativos)"
@@ -325,6 +345,14 @@ def optimize(
         else "sem rebalanceamento",
         "pesos em múltiplos de 5%, aporte único no início",
     ]  # fmt: skip
+    hz = max(1, int(bands.horizon_years)) * ppy
+    if hz < len(r):
+        premises.append(f"retorno esperado = mediana do retorno anualizado nas janelas de "
+                        f"{bands.horizon_years} anos do histórico")  # fmt: skip
+    else:
+        hz = 0
+        premises.append(f"histórico mais curto que o horizonte de {bands.horizon_years} anos: "
+                        "retorno esperado = retorno anualizado do período todo")  # fmt: skip
     if getattr(panel, "currency", bands.currency) != bands.currency or bool(
         getattr(panel, "real", bands.real)
     ) != bool(bands.real):
@@ -343,12 +371,10 @@ def optimize(
     sigma = np.cov(r, rowvar=False).reshape(n, n)
     vlo = bands.vol[0] * (1 - tolerance) - 0.01
     vhi = bands.vol[1] * (1 + tolerance) + 0.01
-    span = max(bands.potential[1] - bands.potential[0], 0.01)
-    plo = bands.potential[0] - tolerance * span - 0.015
-    phi = bands.potential[1] + tolerance * span + 0.015
+    best_u = np.zeros((0, n), np.uint8)
+    best_s = np.zeros(0)
     rng = np.random.default_rng(seed)
     frac = min(1.0, FRONTIER_SAMPLE / max(total, 1))
-    survivors_u: list[np.ndarray] = []
     sample_u: list[np.ndarray] = []
     near_u = np.zeros((0, n), np.uint8)
     near_d = np.zeros(0)
@@ -361,10 +387,16 @@ def optimize(
         var_p = np.einsum("ij,ij->i", w @ sigma, w)
         vol_e = np.sqrt(np.maximum(var_p, 0) * ppy)
         pot_e = np.expm1(ppy * (np.log1p(mean_p) - var_p / 2))
-        keep = (vol_e >= vlo) & (vol_e <= vhi) & (pot_e >= plo) & (pot_e <= phi)
-        survivors_u.append(units[keep])
+        keep = (vol_e >= vlo) & (vol_e <= vhi)
+        # só as melhores pela estimativa seguem (o retorno não tem mais faixa que corte)
+        score = (pot_e if objective == "max_potential" else -vol_e)[keep]
+        best_u = np.vstack([best_u, units[keep]])
+        best_s = np.concatenate([best_s, score])
+        if len(best_s) > STAGE1_KEEP:
+            top_i = np.argpartition(-best_s, STAGE1_KEEP)[:STAGE1_KEEP]
+            best_u, best_s = best_u[top_i], best_s[top_i]
         sample_u.append(units[rng.random(len(units)) < frac])
-        dist = _box_distance(vol_e, pot_e, bands)
+        dist = _box_distance(vol_e, bands)
         idx = np.argpartition(dist, 2000)[:2000] if len(dist) > 2000 else np.arange(len(dist))
         near_u = np.vstack([near_u, units[idx]])
         near_d = np.concatenate([near_d, dist[idx]])
@@ -373,7 +405,7 @@ def optimize(
             near_u, near_d = near_u[keep_n], near_d[keep_n]
         tested += len(units)
         say(f"Estágio 1 (filtro rápido): {fmt_int(tested)} de {fmt_int(total)} carteiras")
-    stage1_u = np.vstack(survivors_u) if survivors_u else np.zeros((0, n), np.uint8)
+    stage1_u = best_u
     stage1 = len(stage1_u)
 
     # ---------- estágio 2: trajetórias dos sobreviventes
@@ -383,7 +415,7 @@ def optimize(
             if halt():
                 raise Cancelled
             w = units[s : s + PATH_BLOCK].astype(np.float64) / m_units
-            parts.append(path_metrics(wealth_paths(r, w, rebalance_every), ppy, cash))
+            parts.append(path_metrics(wealth_paths(r, w, rebalance_every), ppy, cash, hz))
             if label:
                 say(f"Estágio 2 ({label}): {fmt_int(min(s + PATH_BLOCK, len(units)))} de "
                     f"{fmt_int(len(units))}")  # fmt: skip
@@ -400,9 +432,8 @@ def optimize(
         fallback = survivors == 0
         if fallback:
             notes.append(
-                "Nenhuma carteira do universo cumpriu todas as faixas no período; abaixo, as mais "
-                "próximas das faixas (volatilidade, potencial e pior queda). Ajuste as faixas ou o "
-                "universo."
+                "Nenhuma carteira do universo respeitou todos os limites no período; abaixo, as mais "
+                "próximas deles (volatilidade e pior queda). Afrouxe os limites ou mude o universo."
             )
             pool_u = np.unique(np.vstack([near_u, stage1_u[:5000]]), axis=0)
             pool_m = evaluate(pool_u, "")
@@ -418,17 +449,14 @@ def optimize(
         # ---------- pré-finalistas e robustez de vizinhança
         say("Robustez de vizinhança (±5% em um par de ativos)…")
         if fallback:
-            raw = -_box_distance(pool_m["vol"], pool_m["potential"], bands) - np.maximum(
+            raw = -_box_distance(pool_m["vol"], bands) - np.maximum(
                 0.0, pool_m["max_dd"] - bands.max_dd
             )
         elif objective == "min_dd":
             raw = -pool_m["max_dd"]
-        elif objective == "max_adherence":
-            raw = -np.abs(pool_m["potential"] - sum(bands.potential) / 2) - np.abs(
-                pool_m["vol"] - sum(bands.vol) / 2)  # fmt: skip
         else:
             raw = pool_m["potential"]
-        n_pre = min(len(pool_u), max(10 * top, 150) if objective != "max_adherence" else 3 * top)
+        n_pre = min(len(pool_u), max(10 * top, 150))
         pre = np.argsort(-raw, kind="stable")[:n_pre]
         pre_u = pool_u[pre]
         nbs = [_neighbors(u, kk) for u in pre_u]
@@ -465,19 +493,11 @@ def optimize(
         # ---------- estágio 3: aderência por janelas
         adh_cols = [f"adh_{y}" for y in windows]
         if not cand.empty:
-            if objective == "max_adherence" and not fallback:
-                cand = _with_adherence(
-                    cand, names, panel, bands, windows, rebalance_every, rets, say
-                )
-                cand["robust_score"] = cand[adh_cols].mean(axis=1, skipna=True).fillna(-1)
             cand["_score"] = cand["robust_score"].round(3)
             cand = cand.sort_values(["_score", "n_assets", "robust_score"],
                                     ascending=[False, True, False], kind="stable")  # fmt: skip
             cand = cand.drop(columns="_score").head(top).reset_index(drop=True)
-            if objective != "max_adherence" or fallback:
-                cand = _with_adherence(
-                    cand, names, panel, bands, windows, rebalance_every, rets, say
-                )
+            cand = _with_adherence(cand, names, panel, bands, windows, rebalance_every, rets, say)
             cand["rank_reason"] = [_reason(row, objective, fallback) for _, row in cand.iterrows()]
         else:
             cand = pd.DataFrame(columns=[*names, "n_assets", *METRICS, "robust_score", "rank_reason",
@@ -489,7 +509,7 @@ def optimize(
     say("Comparando com 1/N e com a carteira-modelo…")
     comp_rows = []
     ew = np.full(n, 1.0 / n)
-    eq = _metrics_row(ew, r, rebalance_every, ppy, cash)
+    eq = _metrics_row(ew, r, rebalance_every, ppy, cash, hz)
     eq_row: dict[str, object] = {nm: 1.0 / n for nm in names}
     eq_row.update(eq, n_assets=n, rank_reason=f"1/N: pesos iguais nos {n} ativos", kind="1/N",
                   name="1/N (pesos iguais)")  # fmt: skip
@@ -514,7 +534,9 @@ def optimize(
             comp_rets = all_ret[comp_cols]
             wv = np.array([resolved.get(nm, 0.0) for nm in comp_cols])
             wv = wv / wv.sum()
-            ref_metrics = _metrics_row(wv, comp_rets.to_numpy(float), rebalance_every, ppy, cash)
+            ref_metrics = _metrics_row(
+                wv, comp_rets.to_numpy(float), rebalance_every, ppy, cash, hz
+            )
             ref_row: dict[str, object] = {nm: float(wv[j]) for j, nm in enumerate(comp_cols)}
             ref_row.update(ref_metrics, n_assets=int(np.count_nonzero(wv)), kind="modelo",
                            rank_reason=f"carteira-modelo do perfil {ref_name}",
@@ -545,7 +567,7 @@ def optimize(
     frontier["pareto"] = _pareto(frontier["vol"].to_numpy(), frontier["potential"].to_numpy())
     notes.append(
         f"Foram testadas {fmt_int(tested)} carteiras; {fmt_int(stage1)} passaram no filtro rápido "
-        f"e {fmt_int(survivors)} cumpriram todas as faixas. Escolher a melhor entre muitas no mesmo "
+        f"e {fmt_int(survivors)} respeitaram todos os limites. Escolher a melhor entre muitas no mesmo "
         "histórico favorece quem teve sorte no passado (sobreajuste): compare com 1/N e com a "
         "carteira-modelo, e prefira as de boa robustez e aderência."
     )
@@ -619,16 +641,19 @@ def _pareto(vol: np.ndarray, pot: np.ndarray) -> np.ndarray:
 
 def _reason(row: pd.Series, objective: str, fallback: bool) -> str:
     if fallback:
-        return "fora das faixas: entre as mais próximas delas"
+        return "fora dos limites: entre as mais próximas deles"
     nb = row.get("neighbors_ok", np.nan)
     tail = (
-        f"; {fmt.num(nb * 100, 0)}% das vizinhas também cumprem as faixas" if pd.notna(nb) else ""
+        f"; {fmt.num(nb * 100, 0)}% das vizinhas também respeitam os limites"
+        if pd.notna(nb)
+        else ""
     )
     if objective == "min_dd":
         return f"queda média da vizinhança {fmt.num(row['avg_max_dd'] * 100, 1)}%" + tail
-    if objective == "max_adherence":
-        return f"aderência média: {fmt.num(row['robust_score'] * 100, 0)}% do tempo na faixa" + tail
-    return f"potencial médio da vizinhança {fmt.num(row['avg_potential'] * 100, 1)}% a.a." + tail
+    return (
+        f"retorno esperado médio da vizinhança {fmt.num(row['avg_potential'] * 100, 1)}% a.a."
+        + tail
+    )
 
 
 def _with_adherence(
@@ -647,8 +672,14 @@ def _with_adherence(
     sub = _SubPanel(rets, panel)
     for i in range(len(cand)):
         say(f"Estágio 3 (aderência por janelas): carteira {i + 1} de {len(cand)}")
-        w = {nm: float(cand.iloc[i][nm]) for nm in names if float(cand.iloc[i][nm]) > 0}
-        tab = adherence(sub, w, bands, windows=windows, rebalance_every=every)
+        row = cand.iloc[i]
+        w = {nm: float(row[nm]) for nm in names if float(row[nm]) > 0}
+        own = bands
+        if pd.notna(row.get("potential")) and pd.notna(row.get("vol")):
+            # cone da própria carteira (retorno esperado e volatilidade dela), não do perfil
+            p, v = float(row["potential"]), float(row["vol"])
+            own = replace(bands, potential=(p, p), vol=(v, v))
+        tab = adherence(sub, w, own, windows=windows, rebalance_every=every)
         for y in windows:
             cand.loc[cand.index[i], f"adh_{y}"] = tab.loc[y, "pct_time_in_band"]
     return cand

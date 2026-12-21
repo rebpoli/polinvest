@@ -57,7 +57,7 @@ from polinvest.gui.asset_picker import AssetPicker
 from polinvest.gui.overview import heat_color, squarify
 from polinvest.market.catalog import KIND_TIPS, KINDS, CatalogItem, build_catalog
 from polinvest.market.portfolios import Holding, PortfolioLibrary, SavedPortfolio, Universe
-from polinvest.market.universe import DEFAULT_UNIVERSE, Asset
+from polinvest.market.universe import DEFAULT_UNIVERSE, NOT_INVESTABLE, Asset
 
 COLOR_SCALE = 0.30  # retorno em 12 meses que satura a cor
 SAVE_DELAY_MS = 600
@@ -370,7 +370,7 @@ class PortfoliosPage(QWidget):
             [
                 Holding(a.key, 0.0, a.label, a.group)
                 for a in DEFAULT_UNIVERSE
-                if a.currency == "BRL"
+                if a.currency == "BRL" and a.key not in NOT_INVESTABLE
             ],
             notes="Um ativo por classe (caixa, renda fixa, ações, imobiliário, exterior em R$, "
             "alternativos). Edite à vontade ou crie outros universos.",

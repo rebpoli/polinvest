@@ -96,6 +96,9 @@ DEFAULT_UNIVERSE: list[Asset] = [
           note="referência de juro real (inflação + 6% a.a.), não é um ativo negociável"),
 ]  # fmt: skip
 
+# referências de comparação (não negociáveis): ficam fora das carteiras e do otimizador
+NOT_INVESTABLE: frozenset[str] = frozenset({"IPCA_6"})
+
 # Exterior em USD (provedor opcional Yahoo): só com enable_yahoo
 US_UNIVERSE: list[Asset] = [
     Asset("VTI", "Ações EUA (VTI)", "Ações exterior", "USD", note="Vanguard Total Stock Market"),
