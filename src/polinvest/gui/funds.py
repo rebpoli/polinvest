@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QTableView,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -47,6 +48,7 @@ from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, theme, workers
 from polinvest.gui.flow import FlowLayout
+from polinvest.gui.managers import ManagersView
 from polinvest.market.fund_portfolio import CREDIT_SHORT
 from polinvest.market.fund_rating import (
     BY_CODE,
@@ -775,6 +777,16 @@ class QuickFilters(QFrame):
             if self.brands.item(i).checkState() == Qt.CheckState.Checked
         }
 
+    def only_brand(self, brand: str) -> None:
+        """Marca só esta marca na lista de gestores (sem disparar um filtro por item)."""
+        self.brands.blockSignals(True)
+        for i in range(self.brands.count()):
+            item = self.brands.item(i)
+            on = item.data(Qt.ItemDataRole.UserRole) == brand
+            item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.brands.blockSignals(False)
+        self._filter_brands(self.brand_search.text())
+
     def set_brand_checked(self, brand: str, on: bool = True) -> None:
         for i in range(self.brands.count()):
             item = self.brands.item(i)
@@ -896,6 +908,19 @@ class FundsPage(QWidget):
         for w in (self.search, self.classe, self.publico, self.min_pl, self.lamina_only):
             bar.addWidget(w)
         lay.addLayout(bar)
+        # sub-abas: lista de fundos e comparação de gestores (mesmos filtros)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        fund_box = QWidget()
+        flay = QVBoxLayout(fund_box)
+        flay.setContentsMargins(0, 6, 0, 0)
+        self.managers = ManagersView()
+        self.managers.open_manager.connect(self.open_manager)
+        self.tabs.addTab(fund_box, "Fundos")
+        self.tabs.addTab(self.managers, "Gestores")
+        self.tabs.setTabToolTip(1, "Compara gestores pela nota consolidada dos fundos de cada um")
+        self.tabs.currentChanged.connect(lambda _i: self._refresh_managers())
+        lay.addWidget(self.tabs, 1)
 
         self.model = FundsModel()
         self.table = QTableView()
@@ -934,7 +959,7 @@ class FundsPage(QWidget):
         back.clicked.connect(self.exit_peers)
         pb.addWidget(back)
         self.peer_bar.hide()
-        lay.addWidget(self.peer_bar)
+        flay.addWidget(self.peer_bar)
         self.sort_bar = QFrame()
         sb = QHBoxLayout(self.sort_bar)
         sb.setContentsMargins(0, 0, 0, 0)
@@ -956,11 +981,11 @@ class FundsPage(QWidget):
         )
         self.sort_clear.clicked.connect(lambda: self.set_sort([]))
         sb.addWidget(self.sort_clear)
-        lay.addWidget(self.sort_bar)
+        flay.addWidget(self.sort_bar)
         self._refresh_sort_bar()
         self.peer_of: str | None = None
         self._pending_view: dict[str, object] | None = None
-        lay.addWidget(self.table, 1)
+        flay.addWidget(self.table, 1)
         note = QLabel(
             "Fonte: CVM (informe diário, cadastro e lâminas). Retornos pela cota, já líquidos de taxas e sem "
             "impostos; fundos exclusivos ficam de fora (exceto previdência). Duplo clique copia a célula. Rentabilidade passada não garante resultados futuros."
@@ -1031,6 +1056,28 @@ class FundsPage(QWidget):
             self._apply_pending_view()  # reabrindo o app: volta aos filtros e ao fundo de antes
         else:
             self.apply_filters()
+
+    # gestores ------------------------------------------------------------------------------------
+    def _refresh_managers(self) -> None:
+        """Consolida os gestores com os filtros atuais (menos o próprio filtro de gestor)."""
+        if self.tabs.currentWidget() is not self.managers or self.all.empty:
+            return
+        quick = {g: v for g, v in self.quick.selected().items() if g != BRAND_GROUP}
+        classe = self.classe.currentText() if self.classe.currentIndex() > 0 else ""
+        df = filter_funds(
+            self.all, self.search.text(), classe, self.publico.currentText(),
+            PL_OPTIONS[self.min_pl.currentIndex()][1], self.lamina_only.isChecked(), quick,
+        )  # fmt: skip
+        self.managers.set_funds(df)
+
+    def open_manager(self, brand: str) -> None:
+        """Duplo clique num gestor: lista só os fundos dele (com os demais filtros)."""
+        if self.peer_of is not None:
+            self.exit_peers()
+        self.quick.only_brand(brand)
+        self.tabs.setCurrentIndex(0)
+        self.apply_filters()
+        self.message.emit(f"Fundos do gestor {brand} (desmarque em Gestor / banco, à esquerda)")
 
     # ordenação em vários níveis ---------------------------------------------------------------
     def _header_clicked(self, section: int) -> None:
@@ -1173,6 +1220,7 @@ class FundsPage(QWidget):
         self.status.setText(
             f"{len(df):,} fundos{more} · cotas até {last:%d/%m/%Y}".replace(",", ".")
         )
+        self._refresh_managers()
 
     # pares usados na nota ---------------------------------------------------------------------
     def peers_of(self, fund_id: str) -> pd.DataFrame:

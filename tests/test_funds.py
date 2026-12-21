@@ -432,3 +432,80 @@ def test_multi_level_sort(qtbot) -> None:  # type: ignore[no-untyped-def]
     assert model.headerData(nota, Qt.Orientation.Horizontal).endswith("¹▼")
     assert model.headerData(taxa, Qt.Orientation.Horizontal).endswith("²▲")
     _ = FundsPage  # a tela usa o mesmo modelo (cabeçalho clicável + barra "Ordem")
+
+
+def test_managers_tab_consolidates_and_opens_list(qtbot: QtBot) -> None:
+    from polinvest.gui.funds import FundsPage
+    from polinvest.gui.managers import manager_table
+
+    rows = []
+    # "Grande": 10 fundos nota 8; "Unico": 1 fundo nota 10 (não deve liderar só por isso)
+    for i in range(10):
+        rows.append(
+            {
+                "fund_id": f"g{i}",
+                "name": f"FUNDO GRANDE {i}",
+                "gestor": "GRANDE ASSET LTDA",
+                "score": 0.8,
+                "stars": 4,
+                "pl": 1e8,
+                "taxa_adm": 0.5,
+                "tipo": "RF-DI",
+                "excess_12m": 0.001,
+            }
+        )
+    rows.append(
+        {
+            "fund_id": "u0",
+            "name": "FUNDO UNICO",
+            "gestor": "UNICO GESTAO LTDA",
+            "score": 1.0,
+            "stars": 5,
+            "pl": 5e7,
+            "taxa_adm": 1.0,
+            "tipo": "MM",
+            "excess_12m": 0.02,
+        }
+    )
+    rows.append({"fund_id": "s0", "name": "FUNDO SEM NOTA", "gestor": "UNICO GESTAO LTDA", "score": None,
+                 "stars": None, "pl": 1e7, "taxa_adm": None, "tipo": "MM", "excess_12m": None})  # fmt: skip
+    for i in range(20):  # gestor mediano: leva a média geral para ~6
+        rows.append(
+            {
+                "fund_id": f"m{i}",
+                "name": f"FUNDO MEDIO {i}",
+                "gestor": "MEDIO INVEST LTDA",
+                "score": 0.5,
+                "stars": 3,
+                "pl": 2e7,
+                "taxa_adm": 1.0,
+                "tipo": "RF-CP",
+                "excess_12m": 0.0,
+            }
+        )
+    df = pd.DataFrame(rows)
+    from polinvest.gui.funds import brand_of
+
+    t = manager_table(df.assign(_brand=df["gestor"].map(brand_of))).set_index("brand")
+    big, one = t.index[0], t.index[1]
+    assert t.loc[big, "fundos"] == 10 and t.loc[one, "fundos"] == 2 and t.loc[one, "com_nota"] == 1
+    assert t.loc[big, "nota"] > t.loc[one, "nota"]  # 10 fundos 8,0 > 1 fundo 10,0 (encolhido)
+    assert abs(t.loc[one, "nota_media"] - 10.0) < 1e-9 and t.loc[big, "top"] == 1.0
+
+    full = df.assign(
+        classe="Renda Fixa", benchmark="DI de um dia", publico="Público Geral", vol_12m=0.01, has_lamina=True,
+        first_date=date(2015, 1, 2), last_date=date(2026, 12, 18), risco=1, liquidez="Diária (até D+1)",
+        liq_dias=0.0, ret_12m=0.1, ret_36m_aa=None, ret_60m_aa=None, max_dd_36m=-0.01, holders=10,
+        stars=pd.array(df["stars"], dtype="Int64"),
+    )  # fmt: skip
+    page = FundsPage(loader=lambda: full)
+    qtbot.addWidget(page)
+    page.ensure_loaded()
+    qtbot.waitUntil(lambda: page.model.rowCount() == 32, timeout=3000)
+    page.tabs.setCurrentIndex(1)
+    assert page.managers.model.rowCount() == 3
+    first = page.managers.model.index(0, 0)
+    brand = page.managers.model.df.iloc[0]["brand"]
+    page.managers._double(first)  # duplo clique no gestor
+    assert page.tabs.currentIndex() == 0
+    assert page.model.rowCount() == 10 and page.quick.checked_brands() == {brand}
