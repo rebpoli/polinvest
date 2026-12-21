@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDockWidget, QTextBrowser, QWidget
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QDockWidget, QTextBrowser, QWidget
 
 from polinvest import describe, fmt
 from polinvest.data.catalog import SERIES, Kind
@@ -338,6 +339,25 @@ class InfoDock(QDockWidget):
         if floating:
             w, h = self.DETACHED_SIZE
             self.resize(w, h)
+            # botão "soltar" ou duplo clique: posiciona; arrastando com o mouse, deixa onde o usuário levar
+            if QApplication.mouseButtons() == Qt.MouseButton.NoButton:
+                QTimer.singleShot(0, self.place_detached)
+
+    def place_detached(self) -> None:
+        """À esquerda da janela principal se couber na tela; senão, no meio da tela."""
+        main = self.parentWidget()
+        screen = (main.screen() if main is not None else None) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        w, h = self.width(), self.height()
+        if main is not None:
+            frame = main.frameGeometry()
+            if frame.left() - w - 8 >= area.left():
+                y = min(max(frame.top(), area.top()), area.bottom() - h)
+                self.move(frame.left() - w - 8, y)
+                return
+        self.move(area.center().x() - w // 2, area.center().y() - h // 2)
 
     def show_key(self, key: str, force: bool = False) -> None:
         if not key or (key == self.key and not force):

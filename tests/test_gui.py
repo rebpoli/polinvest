@@ -157,3 +157,15 @@ def test_status_indicator_states(qtbot: QtBot) -> None:
     ind.update_finished("Concluído", failed=False)
     assert ind.state == "idle" and "Base atualizada às" in ind.text.text()
     assert "FUNDOS" in ind.toolTip()
+
+
+def test_detached_info_panel_is_placed_on_screen(qtbot: QtBot) -> None:
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False)
+    qtbot.addWidget(w)
+    w.show()
+    w.info.setFloating(True)
+    w.info.place_detached()
+    screen = w.info.screen().availableGeometry()
+    g = w.info.frameGeometry()
+    assert (w.info.width(), w.info.height()) == w.info.DETACHED_SIZE
+    assert screen.contains(g.center())  # à esquerda da janela ou no meio da tela, sempre visível
