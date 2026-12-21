@@ -21,6 +21,8 @@ DISABLED = "#545d68"
 # Só o conteúdo interno do <svg>; traço em "C" (substituído pela cor).
 PATHS: dict[str, str] = {
     "plus": '<path d="M12 5v14M5 12h14"/>',
+    "copy": '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
+    "folder": '<path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
     "doc": '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
     "gear": '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1'
     'M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',

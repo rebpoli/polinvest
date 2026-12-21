@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from polinvest import __version__
 from polinvest.data.catalog import SERIES
-from polinvest.data.store import DataStore
+from polinvest.data.store import DataStore, default_db_path
 from polinvest.gui import icons, workers
 from polinvest.gui.chart import ChartWindow
 from polinvest.gui.curve import CurveWindow
@@ -37,12 +37,15 @@ from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.optimizer_page import OptimizerPage
 from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.gui.portfolios_page import PortfoliosPage
 from polinvest.gui.profile_page import ProfilePage
 from polinvest.gui.simulator import SimulatorPage
 from polinvest.gui.status import StatusIndicator
 from polinvest.gui.status_page import StatusPage
 from polinvest.gui.workspace import ChartWorkspace, Preset
 from polinvest.market.history import HISTORY
+from polinvest.market.portfolios import FILE_NAME as PORTFOLIOS_FILE
+from polinvest.market.portfolios import PortfolioLibrary
 from polinvest.market.profile import from_dict as profile_from_dict
 from polinvest.market.profile import to_dict as profile_to_dict
 from polinvest.quotes import DEFAULT_PANEL
@@ -104,12 +107,21 @@ class MainWindow(QMainWindow):
         )
         self.status_page = StatusPage(self.data_page, db_path, self.yahoo_action)
         # MVP: Simulador (F2), Perfil (F3) e Otimizador (F4). Perfil → Otimizador → Simulador.
+        lib_dir = (db_path or default_db_path()).parent  # carteiras ao lado da base
+        self.portfolios = PortfoliosPage(
+            db_path, library=PortfolioLibrary(lib_dir / PORTFOLIOS_FILE)
+        )
         self.simulator = SimulatorPage(db_path)
+        self.simulator.set_library(lambda: list(self.portfolios.library.items))
+        self.portfolios.simulate.connect(self._to_simulator)
+        self.simulator.manage_portfolios.connect(lambda: self.set_session("portfolios"))
+        self.simulator.save_portfolio.connect(self._save_portfolio)
         self.profile = ProfilePage(db_path)
         self.optimizer = OptimizerPage(db_path)
         self.profile.bands_changed.connect(self.optimizer.set_bands)
         self.optimizer.send_to_simulator.connect(self._to_simulator)
-        for page in (self.simulator, self.profile, self.optimizer):
+        self.optimizer.save_portfolio.connect(self._save_portfolio)
+        for page in (self.portfolios, self.simulator, self.profile, self.optimizer):
             page.set_enable_yahoo(self.settings.enable_yahoo)
         self.optimizer.set_bands(self.profile.current_bands())
         self.funds.reg_running.connect(self.status_page.set_reg_running)
@@ -121,6 +133,7 @@ class MainWindow(QMainWindow):
             ("chart", "Gráfico", self.workspace),
             ("funds", "Fundos", self.funds),
             ("status", "Status", self.status_page),
+            ("portfolios", "Carteiras", self.portfolios),
             ("simulator", pages["simulator"].nav, self.simulator),
             ("synthetic", pages["synthetic"].nav, InfoPage(pages["synthetic"])),
             ("profile", pages["profile"].nav, self.profile),
@@ -128,7 +141,7 @@ class MainWindow(QMainWindow):
             ("portfolio", pages["portfolio"].nav, InfoPage(pages["portfolio"])),
         ]
         self.stack = QStackedWidget()
-        wide = (self.simulator, self.profile, self.optimizer)
+        wide = (self.portfolios, self.simulator, self.profile, self.optimizer)
         for _key, _label, widget in self.sessions:
             # telas largas rolam na horizontal em vez de alargar a janela (painéis laterais abertos)
             self.stack.addWidget(_scrolling(widget) if widget in wide else widget)
@@ -156,7 +169,6 @@ class MainWindow(QMainWindow):
 
         self.info = InfoDock(db_path, self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
-        from polinvest.data.store import default_db_path
 
         workers.activity().log_file = (db_path or default_db_path()).parent / "atividades.log"
         self.data_page.focused.connect(self.info.show_key)
@@ -608,7 +620,7 @@ class MainWindow(QMainWindow):
 
     def _on_yahoo(self, checked: bool) -> None:
         self.settings.enable_yahoo = checked
-        for page in (self.simulator, self.profile, self.optimizer):
+        for page in (self.portfolios, self.simulator, self.profile, self.optimizer):
             page.set_enable_yahoo(checked)
         self._save()
 
@@ -619,6 +631,11 @@ class MainWindow(QMainWindow):
     def _on_only_favorites(self, on: bool) -> None:
         self.settings.market_only_favorites = on
         self._save()
+
+    def _save_portfolio(self, weights: dict[str, float], name: str) -> None:
+        """Otimizador/Simulador → Carteiras: guarda e abre a carteira para editar."""
+        self.portfolios.save_from(weights, name)
+        self.set_session("portfolios")
 
     def _to_simulator(self, weights: dict[str, float], name: str) -> None:
         """Otimizador → Simulador: a carteira escolhida vai para a simulação com aportes."""

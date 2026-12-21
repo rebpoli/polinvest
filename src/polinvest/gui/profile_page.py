@@ -517,7 +517,9 @@ class ProfilePage(QWidget):
                                       "do histórico (janelas do tamanho do horizonte), base 100.",
                                       checked=True)  # fmt: skip
         self.log_btn = icons.toggle("Escala log", "log", "Escala logarítmica",
-                                    "Distâncias iguais = variações percentuais iguais.")  # fmt: skip
+                                    "Distâncias iguais = variações percentuais iguais "
+                                    "(padrão: o patrimônio cresce em juros compostos).",
+                                    checked=True)  # fmt: skip
         bar.addWidget(self.paths_btn)
         bar.addWidget(self.log_btn)
         right.addLayout(bar)
@@ -553,6 +555,14 @@ class ProfilePage(QWidget):
         for item in (self.fill_out, self.fill_in, self.spaghetti, self.c_out_lo, self.c_out_hi,
                      self.c_in_lo, self.c_in_hi, self.c_center, self.c_floor):  # fmt: skip
             self.plot.addItem(item)
+        # abaixo de 100 = perda (patrimônio menor que o aplicado): faixa vermelho-escura ao fundo
+        self.loss_zone = pg.LinearRegionItem(
+            orientation="horizontal", movable=False, brush=QColor(110, 20, 24, 70),
+            pen=pg.mkPen(QColor(150, 40, 45, 160), width=1),
+        )  # fmt: skip
+        self.loss_zone.setZValue(-20)
+        self.loss_zone.setToolTip("Abaixo de 100: perda (patrimônio menor que o aplicado)")
+        self.plot.addItem(self.loss_zone)
         for alpha, name in ((95, "faixa de 80%"), (40, "faixa de 95%")):
             swatch = QColor(accent)
             swatch.setAlpha(alpha)
@@ -601,6 +611,7 @@ class ProfilePage(QWidget):
         self.real_btn.toggled.connect(lambda _on: self._basis_changed())
         self.paths_btn.toggled.connect(lambda _on: self._refresh())
         self.log_btn.toggled.connect(self._set_log)
+        self.plot.setLogMode(x=False, y=True)  # patrimônio em escala log desde a abertura
         self._mouse = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=30,
                                      slot=self._moved)  # fmt: skip
         self._cone = pd.DataFrame()
@@ -756,8 +767,10 @@ class ProfilePage(QWidget):
         self.plot.setXRange(0, float(t[-1]), padding=0.01)
         if self.log_btn.isChecked():
             self.plot.setYRange(math.log10(max(ymin, 1.0)), math.log10(ymax), padding=0.03)
+            self.loss_zone.setRegion((math.log10(max(min(ymin, 99.0), 1.0)) - 1.0, 2.0))
         else:
             self.plot.setYRange(max(0.0, ymin), ymax, padding=0.03)
+            self.loss_zone.setRegion((0.0, 100.0))
 
         self._update_texts(paths if show else None)
 

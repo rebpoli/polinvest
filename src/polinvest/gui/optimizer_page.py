@@ -285,6 +285,7 @@ class OptimizerPage(QWidget):
     """Otimizador em grade: universo, simplicidade (k), objetivo → candidatas e diagnósticos."""
 
     send_to_simulator = Signal(dict, str)  # pesos, nome
+    save_portfolio = Signal(dict, str)  # pesos, nome → sessão Carteiras
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -457,6 +458,12 @@ class OptimizerPage(QWidget):
                                         "aportes, retiradas e crises.")  # fmt: skip
         self.send_button.setEnabled(False)
         self.send_button.clicked.connect(self._send)
+        self.save_button = icons.button("Salvar em Carteiras", "save", "Salvar em Carteiras",
+                                        "Guarda a carteira selecionada na sessão Carteiras, para "
+                                        "editar, comparar e simular depois.")  # fmt: skip
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self._save)
+        bottom.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignTop)
         bottom.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(bottom)
         return w
@@ -865,6 +872,7 @@ class OptimizerPage(QWidget):
     def _selection_changed(self) -> None:
         row = self._selected_row()
         self.send_button.setEnabled(row is not None)
+        self.save_button.setEnabled(row is not None)
         if row is not None and hasattr(self, "_sel_marker"):
             self._sel_marker.setData([row["vol"] * 100], [row["potential"] * 100])
         self._draw_spaghetti()
@@ -928,16 +936,26 @@ class OptimizerPage(QWidget):
         p.enableAutoRange()
 
     def _send(self) -> None:
+        picked = self._picked()
+        if picked is not None:
+            self.send_to_simulator.emit(*picked)
+
+    def _save(self) -> None:
+        picked = self._picked()
+        if picked is not None:
+            self.save_portfolio.emit(*picked)
+
+    def _picked(self) -> tuple[dict[str, float], str] | None:
         row = self._selected_row()
         if row is None:
-            return
+            return None
         w = {k: float(v) for k, v in row["_w"].items()}
         total = sum(w.values())
         w = {k: v / total for k, v in w.items()}
         name = str(row["name"])
         if not row["_compare"]:
             name = f"Otimizada {name}: {row['weights']}"
-        self.send_to_simulator.emit(w, name)
+        return w, name
 
 
 _NON_WEIGHT = {"potential", "vol", "max_dd", "recovery", "worst_12m", "sharpe", "n_assets",

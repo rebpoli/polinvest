@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -52,6 +53,7 @@ from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.asset_picker import AssetPicker
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, ContributionKind, Rebalance, Result
+from polinvest.market.portfolios import SavedPortfolio
 from polinvest.market.universe import Asset, ReturnsPanel
 
 MAX_PORTFOLIOS = 4
@@ -689,9 +691,13 @@ class SimulatorPage(QWidget):
     """Sessão Simulador. Contrato com a janela principal: ``load_portfolio`` (recebe carteira do
     otimizador) e ``set_enable_yahoo``."""
 
+    manage_portfolios = Signal()  # ir para a sessão Carteiras
+    save_portfolio = Signal(dict, str)  # pesos, nome → guardar em Carteiras
+
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._db_path = db_path
+        self._library: Callable[[], list[SavedPortfolio]] | None = None
         self._yahoo = False
         self._assets: list[Asset] = []
         self._started = False
@@ -781,7 +787,17 @@ class SimulatorPage(QWidget):
             "Nova carteira",
             f"Acrescenta uma carteira para comparar (até {MAX_PORTFOLIOS} lado a lado).",
         )
-        self.add_btn.clicked.connect(lambda: self.add_portfolio("", {}))
+        # o botão abre um menu: carteiras salvas (sessão Carteiras), em branco, ou ir criar uma
+        self.add_menu = QMenu(self.add_btn)
+        self.add_menu.aboutToShow.connect(self._fill_add_menu)
+        self.add_btn.setMenu(self.add_menu)
+        self.add_btn.setToolTip(
+            icons.tip(
+                "Acrescentar carteira",
+                "Escolha uma das suas carteiras salvas (sessão Carteiras), comece uma em branco "
+                f"ou vá criar uma no mosaico. Até {MAX_PORTFOLIOS} lado a lado.",
+            )
+        )
         top.addWidget(self.add_btn)
         lay.addLayout(top)
         self.ptabs = QTabWidget()
@@ -1119,6 +1135,38 @@ class SimulatorPage(QWidget):
         return w
 
     # --- contrato com a janela principal ------------------------------------------------------
+    def set_library(self, provider: Callable[[], list[SavedPortfolio]]) -> None:
+        """De onde vêm as carteiras salvas do menu "+ carteira" (sessão Carteiras)."""
+        self._library = provider
+
+    def _fill_add_menu(self) -> None:
+        menu = self.add_menu
+        menu.clear()
+        saved = self._library() if self._library is not None else []
+        if saved:
+            title = menu.addAction("Minhas carteiras")
+            title.setEnabled(False)
+            for sp in saved:
+                act = menu.addAction(f"{sp.name}  ·  {len(sp.holdings)} ativos")
+                act.triggered.connect(
+                    lambda _c=False, p=sp: self.load_portfolio(p.weights(), p.name)
+                )
+            menu.addSeparator()
+        blank = menu.addAction(icons.icon("plus"), "Carteira em branco")
+        blank.triggered.connect(lambda: self.add_portfolio("", {}))
+        manage = menu.addAction(icons.icon("grid"), "Criar ou editar em Carteiras (mosaico)…")
+        manage.triggered.connect(self.manage_portfolios.emit)
+        current = self.ptabs.currentWidget()
+        if isinstance(current, PortfolioEditor):
+            save = menu.addAction(
+                icons.icon("save"), f"Salvar “{current.display_name()}” em Carteiras"
+            )
+            save.triggered.connect(
+                lambda: self.save_portfolio.emit(current.weights(), current.display_name())
+            )
+        full = len(self.editors) >= MAX_PORTFOLIOS
+        blank.setEnabled(not full)
+
     def load_portfolio(self, weights: dict[str, float], name: str) -> None:
         """Recebe uma carteira (ex.: do otimizador): substitui a de mesmo nome ou cria uma nova
         (se já houver 4, substitui a última) e simula."""
@@ -1210,7 +1258,6 @@ class SimulatorPage(QWidget):
         i = self.editors.index(ed)
         self.ptabs.insertTab(i, ed, f"{letter}: {ed.display_name()}")
         self.ptabs.setCurrentWidget(ed)
-        self.add_btn.setEnabled(len(self.editors) < MAX_PORTFOLIOS)
         if run:
             self._param_changed()
         return ed
@@ -1222,7 +1269,6 @@ class SimulatorPage(QWidget):
         self.ptabs.removeTab(index)
         self.editors.remove(ed)
         ed.deleteLater()
-        self.add_btn.setEnabled(True)
         self._param_changed()
 
     def _portfolio_changed(self) -> None:
