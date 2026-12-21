@@ -774,6 +774,7 @@ class FundsPage(QWidget):
         self.peer_bar.hide()
         lay.addWidget(self.peer_bar)
         self.peer_of: str | None = None
+        self._pending_view: dict[str, object] | None = None
         lay.addWidget(self.table, 1)
         note = QLabel(
             "Fonte: CVM (informe diário, cadastro e lâminas). Retornos pela cota, já líquidos de taxas e sem "
@@ -841,7 +842,68 @@ class FundsPage(QWidget):
             self.status.setText(
                 'Nenhum fundo na base. Clique em "Atualizar fundos" (a 1ª carga baixa ~1 GB da CVM).'
             )
-        self.apply_filters()
+        if self._pending_view and not df.empty:
+            self._apply_pending_view()  # reabrindo o app: volta aos filtros e ao fundo de antes
+        else:
+            self.apply_filters()
+
+    # estado da tela (para reabrir igual) ---------------------------------------------------------
+    def view_state(self) -> dict[str, object]:
+        return {
+            "search": self.search.text(),
+            "classe": self.classe.currentText() if self.classe.currentIndex() > 0 else "",
+            "publico": self.publico.currentIndex(),
+            "min_pl": self.min_pl.currentIndex(),
+            "lamina_only": self.lamina_only.isChecked(),
+            "quick": [lb for lb, (_g, b) in self.quick.buttons.items() if b.isChecked()],
+            "brands": sorted(self.quick.checked_brands()),
+            "selected": self._fund_at(self.table.currentIndex()),
+            "peers_of": self.peer_of,
+        }
+
+    def restore_view(self, state: dict[str, object]) -> None:
+        """Aplica já os filtros simples; gestores, classe, seleção e pares quando os fundos carregarem."""
+        self._pending_view = dict(state)
+        for w in (self.search, self.publico, self.min_pl, self.lamina_only):
+            w.blockSignals(True)
+        self.search.setText(str(state.get("search") or ""))
+        for combo, key in ((self.publico, "publico"), (self.min_pl, "min_pl")):
+            v = state.get(key)
+            if isinstance(v, int) and 0 <= v < combo.count():
+                combo.setCurrentIndex(v)
+        self.lamina_only.setChecked(bool(state.get("lamina_only")))
+        for w in (self.search, self.publico, self.min_pl, self.lamina_only):
+            w.blockSignals(False)
+        quick = state.get("quick")
+        for label, (_g, b) in self.quick.buttons.items():
+            b.blockSignals(True)
+            b.setChecked(isinstance(quick, list) and label in quick)
+            b.blockSignals(False)
+        if not self.all.empty:
+            self._apply_pending_view()
+
+    def _apply_pending_view(self) -> None:
+        state, self._pending_view = self._pending_view, None
+        if not state:
+            return
+        self.quick.brands.blockSignals(True)
+        brands = state.get("brands")
+        for b in brands if isinstance(brands, list) else []:
+            self.quick.set_brand_checked(str(b))
+        self.quick.brands.blockSignals(False)
+        idx = self.classe.findText(str(state.get("classe") or ""))
+        if idx > 0:
+            self.classe.blockSignals(True)
+            self.classe.setCurrentIndex(idx)
+            self.classe.blockSignals(False)
+        peers = state.get("peers_of")
+        if isinstance(peers, str) and (self.all["fund_id"] == peers).any():
+            self.show_peers(peers)
+        else:
+            self.apply_filters()
+        selected = state.get("selected")
+        if isinstance(selected, str):
+            self._reselect(selected)
 
     def apply_filters(self) -> None:
         if self.all.empty:

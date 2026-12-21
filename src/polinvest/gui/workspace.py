@@ -745,8 +745,10 @@ class ChartWorkspace(QWidget):
 
     def load_preset(self, name: str) -> None:
         preset = next((p for p in self.presets if p.name == name), None)
-        if preset is None:
-            return
+        if preset is not None:
+            self.apply_preset(preset)
+
+    def apply_preset(self, preset: Preset) -> None:
         for box, value in (
             (self.log_box, preset.log),
             (self.candle_box, preset.candles),

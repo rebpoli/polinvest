@@ -37,6 +37,9 @@ class Settings:
     advanced: bool = False  # modo avançado: mostra séries técnicas (ex.: prazo constante _CM)
     session: str = "chart"  # sessão aberta por último
     chart_presets: list[dict[str, object]] = field(default_factory=list)
+    view_state: dict[str, object] = field(
+        default_factory=dict
+    )  # tela como foi deixada (reabre igual)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:

@@ -3,8 +3,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtCore import QByteArray, QEvent, QObject, QStringListModel, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -34,7 +34,7 @@ from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
 from polinvest.gui.status import StatusIndicator
-from polinvest.gui.workspace import ChartWorkspace
+from polinvest.gui.workspace import ChartWorkspace, Preset
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
@@ -161,6 +161,7 @@ class MainWindow(QMainWindow):
         self._on_data_changed()
         self.set_advanced(self.settings.advanced)
         known = {k for k, _l, _w in self.sessions}
+        self.restore_view_state(self.settings.view_state)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
         if auto_refresh and self.settings.auto_update and self._needs_daily_update():
             # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela
@@ -169,6 +170,7 @@ class MainWindow(QMainWindow):
     # barra superior ---------------------------------------------------------------------------
     def _build_toolbar(self) -> None:
         bar = QToolBar("Principal")
+        bar.setObjectName("mainBar")
         bar.setMovable(False)
         self.addToolBar(bar)
 
@@ -480,6 +482,42 @@ class MainWindow(QMainWindow):
     # preferências -----------------------------------------------------------------------------
     restart_requested = False
 
+    # estado da tela (reabre como foi deixado) -------------------------------------------------
+    def capture_view_state(self) -> dict[str, object]:
+        chart = self.workspace.current_preset("_atual").__dict__.copy()
+        return {
+            "geometry": bytes(self.saveGeometry().toBase64().data()).decode(),
+            "docks": bytes(self.saveState().toBase64().data()).decode(),
+            "chart": chart,
+            "funds": self.funds.view_state(),
+            "info_key": self.info.key or "",
+        }
+
+    def restore_view_state(self, state: dict[str, object]) -> None:
+        if not state:
+            return
+        for key, apply in (("geometry", self.restoreGeometry), ("docks", self.restoreState)):
+            raw = state.get(key)
+            if isinstance(raw, str) and raw:
+                apply(QByteArray.fromBase64(raw.encode()))
+        chart = state.get("chart")
+        if isinstance(chart, dict) and chart.get("keys"):
+            self.workspace.apply_preset(Preset.from_dict(chart))
+        funds = state.get("funds")
+        if isinstance(funds, dict):
+            self.funds.restore_view(funds)
+        info_key = state.get("info_key")
+        if isinstance(info_key, str) and info_key:
+            self.info.show_key(info_key)
+
+    def save_view_state(self) -> None:
+        self.settings.view_state = self.capture_view_state()
+        self._save()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.save_view_state()
+        super().closeEvent(event)
+
     def reload_app(self) -> None:
         """Pede ao app para reiniciar (app.main reabre o processo depois que o Qt fecha)."""
         if self.data_page.updating:
@@ -491,7 +529,7 @@ class MainWindow(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        self._save()
+        self.save_view_state()
         self.restart_requested = True
         self.statusBar().showMessage("Recarregando o Polinvest…")
         app = QApplication.instance()

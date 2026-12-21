@@ -182,3 +182,26 @@ def test_brand_click_requests_restart(qtbot: QtBot, monkeypatch: pytest.MonkeyPa
     assert not w.restart_requested
     w.brand.click()
     assert w.restart_requested and quits == [1]
+
+
+def test_reload_reopens_same_view(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setattr(QApplication, "quit", lambda *a: None)
+    settings = Settings()
+    w = MainWindow(settings, fetcher=fake_fetcher, auto_refresh=False, persist=False)
+    qtbot.addWidget(w)
+    w.set_session("funds")
+    w.funds.search.setText("trend xp")
+    w.funds.min_pl.setCurrentIndex(0)
+    label = next(iter(w.funds.quick.buttons))
+    w.funds.quick.buttons[label][1].setChecked(True)
+    w.reload_app()
+    state = settings.view_state
+    assert isinstance(state, dict) and state["funds"]["search"] == "trend xp"  # type: ignore[index]
+
+    w2 = MainWindow(settings, fetcher=fake_fetcher, auto_refresh=False, persist=False)
+    qtbot.addWidget(w2)
+    assert w2.session == "funds"
+    assert w2.funds.search.text() == "trend xp" and w2.funds.min_pl.currentIndex() == 0
+    assert w2.funds.quick.buttons[label][1].isChecked()
