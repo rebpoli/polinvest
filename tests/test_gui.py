@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from pytestqt.qtbot import QtBot
 
 from polinvest.data.catalog import SERIES
@@ -169,3 +170,15 @@ def test_detached_info_panel_is_placed_on_screen(qtbot: QtBot) -> None:
     g = w.info.frameGeometry()
     assert (w.info.width(), w.info.height()) == w.info.DETACHED_SIZE
     assert screen.contains(g.center())  # à esquerda da janela ou no meio da tela, sempre visível
+
+
+def test_brand_click_requests_restart(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    quits: list[int] = []
+    monkeypatch.setattr(QApplication, "quit", lambda *a: quits.append(1))
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False)
+    qtbot.addWidget(w)
+    assert not w.restart_requested
+    w.brand.click()
+    assert w.restart_requested and quits == [1]

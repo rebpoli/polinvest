@@ -12,10 +12,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
     QToolBar,
+    QToolButton,
     QWidget,
 )
 
@@ -170,9 +172,20 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
 
-        brand = QLabel("  Polinvest  ")
-        brand.setStyleSheet("font-weight: 700; font-size: 12pt;")
-        bar.addWidget(brand)
+        self.brand = QToolButton()
+        self.brand.setText("Polinvest")
+        self.brand.setAutoRaise(True)
+        self.brand.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.brand.setStyleSheet("font-weight: 700; font-size: 12pt; padding: 2px 10px;")
+        self.brand.setToolTip(
+            icons.tip(
+                "Recarregar o Polinvest",
+                "Fecha e abre o app de novo, já com o código e os dados mais recentes. "
+                "Sessão, painéis e presets ficam como estão.",
+            )
+        )
+        self.brand.clicked.connect(self.reload_app)
+        bar.addWidget(self.brand)
         bar.addSeparator()
 
         self.session_actions: dict[str, QAction] = {}
@@ -465,6 +478,26 @@ class MainWindow(QMainWindow):
             self.funds.refresh()
 
     # preferências -----------------------------------------------------------------------------
+    restart_requested = False
+
+    def reload_app(self) -> None:
+        """Pede ao app para reiniciar (app.main reabre o processo depois que o Qt fecha)."""
+        if self.data_page.updating:
+            answer = QMessageBox.question(
+                self,
+                "Recarregar o Polinvest",
+                "Há uma atualização da base em andamento. Recarregar agora interrompe o download "
+                "(o que já foi gravado fica). Recarregar mesmo assim?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._save()
+        self.restart_requested = True
+        self.statusBar().showMessage("Recarregando o Polinvest…")
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def _save(self) -> None:
         if self._persist:
             self.settings.save()
