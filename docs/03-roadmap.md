@@ -63,7 +63,15 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   - **Atualização automática** em segundo plano ao abrir o app (a cada 12 h).
   - Candles oficiais da B3 no visualizador (ETFs e ações) sem Yahoo.
   - Tela Dados: séries agrupadas por tipo, em ordem de prazo, com cor fixa por tipo (degradê: prazo curto mais forte), a mesma cor usada no gráfico.
-- [ ] **F1.3c Ajuste de proventos da B3**: dividendos, JCP, desdobramentos e grupamentos (B3 / CVM) para preços ajustados e retorno total dos ativos do COTAHIST.
+- [x] **F1.3c Proventos e eventos da B3** (21/12/2026):
+  - Página pública de cada empresa e FII na B3: desdobramentos, grupamentos e bonificações (histórico completo) e dividendos, JCP e rendimentos (a B3 mostra só ~12 meses).
+  - Base **acumulativa**, atualizada semanalmente: nenhum provento visto se perde.
+  - Preços sempre ajustados por eventos de ações; botão **Proventos** no gráfico dá o retorno total.
+  - **Abrir ativo**: gráfico de qualquer ação, FII, ETF ou BDR da B3, com descrição (nome, tipo, ISIN, liquidez, proventos recentes).
+  - Eventos que a B3 não lista são **deduzidos do COTAHIST**: mudança do nº de distribuição do papel + salto de preço + proporção redonda (ex.: SBSP3 1:3 em 2013, PETR4 1:4 em 2005). Queda de mercado não muda o nº de distribuição e não vira evento.
+  - Eventos grandes listados só valem se o preço confirmar (ITUB 2011: "grupamento 100:1" que não mudou a cotação).
+  - `polinvest data check-b3`: saltos suspeitos que restam após o ajuste (top-150 líquidos: 16 desde 2010, casos reais).
+  - Pendente: proventos anteriores à 1ª coleta (fonte com histórico longo; hoje só via Yahoo opcional).
 - [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).
 - [ ] **F1.6** Séries derivadas por classe de ativo + snapshots.

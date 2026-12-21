@@ -100,3 +100,109 @@ def test_incremental_annual_then_daily(tmp_path: Path, monkeypatch: pytest.Monke
         dl.calls.clear()
         update_cotahist(store, dl, date(2026, 12, 21), first_year=2025)  # type: ignore[arg-type]
         assert dl.calls == ["COTAHIST_D21122026.ZIP"]
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_events_parse_split_factors() -> None:
+    from polinvest.data.sources import b3_events
+
+    ev = b3_events.parse((FIXTURES / "b3_eventos_mglu.json").read_bytes())
+    splits = ev[ev["kind"] == "split"].set_index("label")["value"]
+    assert splits["DESDOBRAMENTO"] == pytest.approx(4.0)  # 300% → 1 vira 4
+    assert splits["GRUPAMENTO"] == pytest.approx(0.1)  # 10 viram 1
+    assert splits["BONIFICACAO"] == pytest.approx(1.05)
+    assert b3_events.url("PETR").endswith(
+        "eyJpc3N1aW5nQ29tcGFueSI6IlBFVFIiLCJsYW5ndWFnZSI6InB0LWJyIn0="
+    )
+
+
+def test_adjust_removes_split_jump_and_reinvests_cash() -> None:
+    import pandas as pd
+
+    from polinvest.data.sources import b3_events
+
+    idx = pd.to_datetime(["2020-10-09", "2020-10-13", "2020-10-14", "2020-10-15"])
+    px = pd.DataFrame({"open": [98.0, 104.0, 26.0, 25.5], "high": [99, 105, 26.5, 26], "low": [97, 103, 25, 25],
+                       "close": [98.15, 104.0, 25.59, 25.51]}, index=idx)  # fmt: skip
+    ev = pd.DataFrame({
+        "date_prior": [date(2020, 10, 13), date(2020, 10, 14), date(2030, 1, 1)],
+        "kind": ["split", "cash", "split"], "label": ["DESDOBRAMENTO", "DIVIDENDO", "DESDOBRAMENTO"],
+        "value": [4.0, 0.2559, 2.0],
+    })  # fmt: skip
+    adj = b3_events.adjust(px, ev, total_return=False)
+    assert adj["close"].iloc[1] == pytest.approx(26.0)  # 104 / 4: sem salto falso
+    assert adj["close"].iloc[-1] == pytest.approx(
+        25.51
+    )  # preço atual intacto; evento futuro ignorado
+    tr = b3_events.adjust(px, ev, total_return=True)
+    assert tr["close"].iloc[2] == pytest.approx(25.59 * 0.99)  # 1% de provento reinvestido
+    assert tr["close"].iloc[0] == pytest.approx(98.15 / 4 * 0.99)
+
+
+def test_store_events_accumulate_and_any_ticker_history(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from polinvest.market.history import load_history
+
+    with DataStore(tmp_path / "e.duckdb") as store:
+        rows = pd.DataFrame({
+            "ticker": "MGLU3", "date": [date(2020, 10, 13), date(2020, 10, 14)], "open": [104.0, 26.0],
+            "high": [105.0, 26.5], "low": [103.0, 25.0], "close": [104.0, 25.59], "avg": None, "trades": 1,
+            "quantity": 1, "volume": 1.0, "bdi": "02", "especi": "ON", "name": "MAGAZ LUIZA", "isin": "BRMGLUACNOR2",
+        })  # fmt: skip
+        store.ingest_b3("D14102020", rows)
+        ev = pd.DataFrame({"isin": ["BRMGLUACNOR2"], "date_prior": [date(2020, 10, 13)], "kind": ["split"],
+                           "label": ["DESDOBRAMENTO"], "value": [4.0], "approved_on": [None],
+                           "payment_date": [None]})  # fmt: skip
+        assert store.add_b3_events(ev) == 1
+        assert store.add_b3_events(ev) == 0  # acumulativa, sem duplicar
+        assert store.b3_companies(date(2020, 1, 1)) == ["MGLU"]
+        hist = load_history("MGLU3", store)  # fora do catálogo do painel
+        assert hist.frame["close"].iloc[0] == pytest.approx(26.0)
+        assert "desdobramento" in hist.note
+
+
+def test_jump_check_flags_only_unexplained_jumps(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from polinvest.data.b3_quality import suspicious_jumps
+
+    def rows(ticker: str, isin: str, closes: list[float]) -> pd.DataFrame:
+        days = pd.bdate_range("2024-01-01", periods=len(closes)).date
+        return pd.DataFrame({
+            "ticker": ticker, "date": days, "open": closes, "high": closes, "low": closes, "close": closes,
+            "avg": None, "trades": 1, "quantity": 1, "volume": 1.0, "bdi": "02", "especi": "ON", "name": ticker,
+            "isin": isin,
+        })  # fmt: skip
+
+    with DataStore(tmp_path / "q.duckdb") as store:
+        store.ingest_b3(
+            "A", rows("OKAY3", "BROKAYACNOR1", [40.0, 41.0, 10.3, 10.4])
+        )  # desdobramento 1:4
+        store.ingest_b3("B", rows("BADD3", "BRBADDACNOR1", [40.0, 41.0, 10.3, 10.4]))  # sem evento
+        ev = pd.DataFrame({"isin": ["BROKAYACNOR1"], "date_prior": [date(2024, 1, 2)], "kind": ["split"],
+                           "label": ["DESDOBRAMENTO"], "value": [4.0], "approved_on": [None],
+                           "payment_date": [None]})  # fmt: skip
+        store.add_b3_events(ev)
+        jumps = suspicious_jumps(store, since=date(2024, 1, 1))
+    assert list(jumps["ticker"]) == ["BADD3"]
+
+
+def test_nice_ratio_and_unconfirmed_listed_event() -> None:
+    import pandas as pd
+
+    from polinvest.data.b3_quality import nice_ratio
+    from polinvest.data.sources import b3_events
+
+    assert (
+        nice_ratio(9.86) == 10 and nice_ratio(2.93) == 3 and nice_ratio(0.101) == pytest.approx(0.1)
+    )
+    assert nice_ratio(1.9) == 2 and nice_ratio(1.15) is None
+    # B3 lista "grupamento 100:1" que não mudou a cotação (ITUB 2011): não pode ser aplicado
+    idx = pd.to_datetime(["2011-10-28", "2011-10-31", "2011-11-01", "2011-11-03"])
+    px = pd.DataFrame({"close": [33.10, 32.73, 32.13, 32.50]}, index=idx)
+    ev = pd.DataFrame({"date_prior": [date(2011, 10, 31)], "kind": ["split"], "label": ["GRUPAMENTO"],
+                       "value": [0.01]})  # fmt: skip
+    assert (b3_events.adjust(px, ev, total_return=False)["close"] == px["close"]).all()

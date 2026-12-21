@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -77,6 +78,11 @@ class QuoteRow(QFrame):
         self.info = QLabel("")
         self.info.setObjectName("muted")
         self.spark = Sparkline()
+        # textos longos (ex.: mensagem de erro) são cortados, nunca alargam o painel inteiro:
+        # o texto completo fica na dica
+        for label in (self.name, self.info):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            label.setMinimumWidth(0)
 
         grid.addWidget(self.name, 0, 0)
         grid.addWidget(self.value, 0, 1)

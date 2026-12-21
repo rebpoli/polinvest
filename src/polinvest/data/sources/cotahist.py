@@ -61,7 +61,8 @@ SELECT
     substr(line, 11, 2)                                           AS bdi,
     trim(substr(line, 40, 10))                                    AS especi,
     trim(substr(line, 28, 12))                                    AS name,
-    trim(substr(line, 231, 12))                                   AS isin
+    trim(substr(line, 231, 12))                                   AS isin,
+    TRY_CAST(substr(line, 243, 3) AS SMALLINT)                    AS dist  -- nº de distribuição: muda a cada evento
 FROM (
     SELECT line, greatest(CAST(substr(line, 211, 7) AS DOUBLE), 1) AS fat
     FROM read_csv(?, columns = {'line': 'VARCHAR'}, delim = '\x01', header = false,

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QCompleter,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QSizePolicy,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
+from polinvest.data.store import DataStore
 from polinvest.gui import icons
 from polinvest.gui.chart import ChartWindow
 from polinvest.gui.curve import CurveWindow
@@ -90,6 +93,7 @@ class MainWindow(QMainWindow):
         self.market.open_curve.connect(self.open_curve)
         self.data_page.open_chart.connect(self.open_chart)
         self.charts: list[QWidget] = []
+        self._b3_tickers: set[str] = set()
 
         self.info = InfoDock(db_path, self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
@@ -198,6 +202,27 @@ class MainWindow(QMainWindow):
         self._on_show_info(self.settings.show_info)
         self._on_show_tips(self.settings.show_tips)
 
+        bar.addSeparator()
+        bar.addWidget(QLabel("  Abrir ativo: "))
+        self.ticker_edit = QLineEdit()
+        self.ticker_edit.setPlaceholderText("PETR4, HGLG11, IBOV…")
+        self.ticker_edit.setFixedWidth(170)
+        self.ticker_edit.setToolTip(
+            icons.tip(
+                "Abrir gráfico de qualquer ativo",
+                "Ações, FIIs, ETFs e BDRs da B3 (base COTAHIST) e os indicadores do painel. "
+                "Digite o código e tecle Enter.",
+            )
+        )
+        self._completer_model = QStringListModel(sorted(HISTORY))
+        completer = QCompleter(self._completer_model, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+        self.ticker_edit.setCompleter(completer)
+        self.ticker_edit.returnPressed.connect(self._open_typed_ticker)
+        bar.addWidget(self.ticker_edit)
+        self._load_tickers()
+
     def _on_show_market(self, shown: bool) -> None:
         self.market.setVisible(shown)
         self.settings.show_market = shown
@@ -227,9 +252,33 @@ class MainWindow(QMainWindow):
         if self.yahoo_action.isChecked() != checked:
             self.yahoo_action.setChecked(checked)
 
+    def _load_tickers(self) -> None:
+        try:
+            with DataStore(self._db_path, wait_seconds=0) as store:
+                tickers = store.b3_tickers(date.today() - timedelta(days=730))
+        except Exception:
+            return
+        self._b3_tickers = set(tickers)
+        self._completer_model.setStringList(sorted(set(HISTORY) | self._b3_tickers))
+
+    def _open_typed_ticker(self) -> None:
+        key = self.ticker_edit.text().strip().upper()
+        if not key:
+            return
+        if key not in HISTORY and key not in self._b3_tickers:
+            self._load_tickers()  # pode ter chegado dado novo
+        if key in HISTORY or key in self._b3_tickers:
+            self.ticker_edit.clear()
+            self.open_chart(key)
+        else:
+            self.statusBar().showMessage(
+                f"{key}: ativo não encontrado na base (COTAHIST dos últimos 2 anos) nem no catálogo.",
+                6000,
+            )
+
     def open_chart(self, key: str) -> ChartWindow | None:
         self.info.show_key(key)
-        if key not in HISTORY:
+        if key not in HISTORY and key not in self._b3_tickers:
             self.statusBar().showMessage(f"Sem histórico disponível para {key}.", 5000)
             return None
         win = ChartWindow(key, enable_yahoo=self.settings.enable_yahoo, db_path=self._db_path)

@@ -32,7 +32,14 @@ from polinvest.data.transforms import epoch_seconds
 from polinvest.data.update import update_all
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.market import indicators as ind
-from polinvest.market.history import HISTORY, History, MissingSeries, ProviderDisabled, load_history
+from polinvest.market.history import (
+    HISTORY,
+    History,
+    MissingSeries,
+    ProviderDisabled,
+    load_history,
+    spec_for,
+)
 
 MA_COLORS = ["#f0b429", "#c678dd", "#56b6c2", "#e5c07b"]
 CMP_COLORS = ["#98c379", "#e06c75", "#d19a66", "#61afef", "#be5046"]
@@ -109,7 +116,7 @@ class ChartWindow(QWidget):
     ) -> None:
         super().__init__(parent, Qt.WindowType.Window)
         self.key = key
-        self.spec = HISTORY[key]
+        self.spec = spec_for(key)
         self._enable_yahoo = enable_yahoo
         self._db_path = db_path
         self._loader = loader or default_loader(db_path)
@@ -249,6 +256,15 @@ class ChartWindow(QWidget):
             "Só a partir de 07/1994 (Plano Real).",
         )
         self.brl_box.setVisible(self.spec.currency == "USD")
+        self.tr_box = icons.toggle(
+            "Proventos",
+            "accum",
+            "Retorno total (proventos reinvestidos)",
+            "Ajusta o histórico pelos dividendos, JCP e rendimentos pagos, como se cada provento "
+            "fosse reinvestido no próprio ativo. Desdobramentos e grupamentos já são sempre ajustados.",
+            "A B3 publica só ~12 meses de proventos: a base acumula a partir da 1ª atualização.",
+        )
+        self.tr_box.setVisible(False)
 
         for w in (
             QLabel("Gráfico:"),
@@ -264,6 +280,7 @@ class ChartWindow(QWidget):
             self.spread,
             self.base,
             self.brl_box,
+            self.tr_box,
         ):
             bar.addWidget(w)
         bar.addStretch(1)
@@ -329,7 +346,7 @@ class ChartWindow(QWidget):
             self.ma_type.currentIndexChanged,
         ):
             sig.connect(self.redraw)
-        for box in (self.log_box, self.trend_box, self.dd_box, self.brl_box):
+        for box in (self.log_box, self.trend_box, self.dd_box, self.brl_box, self.tr_box):
             box.toggled.connect(self.redraw)
         self.ma_edit.editingFinished.connect(self.redraw)
         self.spread.valueChanged.connect(self._on_spread)
@@ -428,6 +445,7 @@ class ChartWindow(QWidget):
         self._hide_message()
         assert isinstance(hist, History)
         self.history = hist
+        self.tr_box.setVisible(hist.total_return is not None)
         self.mode.setCurrentIndex(1 if hist.has_ohlc else 0)
         self.mode.setEnabled(hist.has_ohlc)
         self.redraw()
@@ -498,10 +516,16 @@ class ChartWindow(QWidget):
         days = self._period_days or 99999
         return "D" if days <= 2 * 365 else ("W" if days <= 10 * 365 else "M")
 
+    def base_frame(self) -> pd.DataFrame:
+        """OHLC do ativo; com Proventos marcado, a versão de retorno total."""
+        assert self.history is not None
+        if self.tr_box.isChecked() and self.history.total_return is not None:
+            return self.history.total_return
+        return self.history.frame
+
     def converted_frame(self) -> pd.DataFrame:
         """Série completa, já convertida para BRL se pedido."""
-        assert self.history is not None
-        df = self.history.frame
+        df = self.base_frame()
         if self.brl_box.isChecked() and "PTAX" in self.refs:
             fx = self.refs["PTAX"].series
             fx = fx[fx.index >= "1994-07-01"].reindex(df.index, method="ffill")
@@ -591,7 +615,7 @@ class ChartWindow(QWidget):
 
         ma_fn = ind.sma if self.ma_type.currentText() == "MMS" else ind.ema
         full_close = ind.resample_ohlc(
-            self.history.frame if not self.brl_box.isChecked() else df_full, interval
+            self.base_frame() if not self.brl_box.isChecked() else df_full, interval
         )["close"]
         for color, n in zip(MA_COLORS, self._ma_periods(), strict=False):
             ma = ma_fn(full_close, n).reindex(df.index) * scale

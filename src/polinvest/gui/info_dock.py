@@ -12,7 +12,7 @@ import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDockWidget, QTextBrowser, QWidget
 
-from polinvest import describe
+from polinvest import describe, fmt
 from polinvest.data.catalog import SERIES, Kind
 from polinvest.data.store import DataStore
 from polinvest.data.transforms import accumulate
@@ -70,7 +70,13 @@ def describe_key(key: str, db_path: Path | None = None) -> str:
         ]
     stats = None
     extra = ""
-    if series_id:
+    b3 = _b3_info(key, db_path) if series_id is None and key not in SERIES else None
+    if b3 is not None:
+        b3_title, b3_meta, stats, extra = b3
+        if key not in INDICATORS:
+            title = b3_title
+        meta += b3_meta
+    elif series_id:
         try:
             with DataStore(db_path) as store:
                 s, is_rate = _local_series(store, series_id)
@@ -84,6 +90,59 @@ def describe_key(key: str, db_path: Path | None = None) -> str:
     elif key in INDICATORS and not describe._text_for(key):
         extra = INDICATORS[key].tip
     return describe.render(key, title, meta=meta, stats=stats, extra=extra)
+
+
+BDI_NAMES = {"02": "ação (lote padrão)", "12": "fundo imobiliário (FII)", "14": "ETF / fundo de índice",
+             "34": "BDR", "35": "BDR", "36": "BDR", "08": "ação em recuperação judicial",
+             "10": "direito/recibo de subscrição", "22": "bônus de subscrição"}  # fmt: skip
+
+
+def _b3_info(
+    key: str, db_path: Path | None
+) -> tuple[str, list[tuple[str, str]], describe.Stats | None, str] | None:
+    """Dados do ativo no COTAHIST: nome, tipo, liquidez, eventos e estatísticas ajustadas."""
+    try:
+        with DataStore(db_path, wait_seconds=1.0) as store:
+            row = store.con.execute(
+                "SELECT name, especi, bdi, isin, min(date) OVER (), avg(volume) OVER (ORDER BY date "
+                "ROWS BETWEEN 62 PRECEDING AND CURRENT ROW) FROM b3_daily WHERE ticker = ? "
+                "ORDER BY date DESC LIMIT 1",
+                [key],
+            ).fetchall()
+            if not row:
+                return None
+            name, especi, bdi, isin, first, vol = row[0]
+            events = store.get_b3_events(key)
+            cash = events[events["kind"] == "cash"] if not events.empty else events
+            adj = store.get_b3_adjusted(key, total_return=not cash.empty)
+    except Exception:
+        return None
+    meta = [
+        ("Nome na B3", f"{name} {especi}".strip()),
+        ("Tipo", BDI_NAMES.get(str(bdi), f"BDI {bdi}")),
+        ("ISIN", str(isin)),
+        ("Negociado desde", f"{first:%d/%m/%Y}"),
+        ("Volume médio (3 meses)", f"R$ {fmt.num(float(vol or 0) / 1e6, 1)} mi/dia"),
+    ]
+    splits = 0 if events.empty else int((events["kind"] == "split").sum())
+    if splits:
+        meta.append(("Desdobramentos/grupamentos", f"{splits} (preços já ajustados)"))
+    extra = ""
+    if not cash.empty:
+        last = cash.sort_values("date_prior").tail(4)
+        items = "".join(
+            f"<li>{r.date_prior:%d/%m/%Y}: {r.label.title()} R$ {fmt.num(r.value, 4)}</li>"
+            for r in last.itertuples()
+        )
+        extra = (
+            f"<b>Proventos recentes</b> (data com):<ul style='margin:2px 0'>{items}</ul>"
+            f"Estatísticas em <b>retorno total</b> (proventos reinvestidos), com proventos conhecidos "
+            f"desde {min(cash['date_prior']):%m/%Y}."
+        )
+    else:
+        extra = "Estatísticas sobre o preço (sem proventos conhecidos na base)."
+    stats = describe.compute_stats(adj["close"], is_rate=False) if len(adj) > 20 else None
+    return f"{key} · {name}", meta, stats, extra
 
 
 class InfoDock(QDockWidget):

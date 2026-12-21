@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
 
 from polinvest.data.catalog import SERIES, SeriesSpec
 from polinvest.data.derived import DERIVED
 from polinvest.data.download import Downloader, NotFound
-from polinvest.data.sources import anbima, b3, bcb, cotahist, tesouro
+from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, tesouro
 from polinvest.data.store import DataStore
 from polinvest.data.validate import validate
 
@@ -34,8 +37,79 @@ DATASETS = {
     "TESOURO": "Tesouro Direto (taxas e preços)",
     "COTAHIST": "B3 COTAHIST (OHLC diário de todos os ativos à vista)",
     "OHLC": "OHLC diário dos indicadores do painel (Bitstamp, Yahoo)",
+    "PROVENTOS": "B3 proventos e eventos (desdobramentos, grupamentos, dividendos)",
 }
+EVENTS_REFRESH_DAYS = 7  # a B3 mostra ~12 meses de proventos: semanal não perde nada
+
+
+def update_events(
+    store: DataStore,
+    today: date,
+    *,
+    raw_dir: Path,
+    progress: Progress | None = None,
+    force: bool = False,
+) -> UpdateResult:
+    """Consulta a página de cada empresa/FII (em paralelo, com limite) e acumula os eventos."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    say = progress or (lambda _m: None)
+    companies = [
+        c for c in store.b3_companies(today - timedelta(days=400))
+        if force or not store.b3_file_recent(f"EV_{c}", today - timedelta(days=EVENTS_REFRESH_DAYS))
+    ]  # fmt: skip
+    new, failed = 0, []
+    with Downloader(raw_dir, retries=1, min_interval=0.2, timeout=45.0) as dl:
+
+        def fetch(c: str) -> tuple[str, pd.DataFrame]:
+            raw = dl.get(
+                "b3_eventos",
+                b3_events.url(c),
+                name=f"eventos_{c}.json",
+                check=b3_events.expect_json,
+            )
+            return c, b3_events.parse(raw.content)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {pool.submit(fetch, c): c for c in companies}
+            for n, fut in enumerate(as_completed(futures), 1):
+                c = futures[fut]
+                try:
+                    _c, frame = fut.result()
+                except Exception:
+                    failed.append(c)
+                    continue
+                new += store.add_b3_events(frame)
+                store.mark_b3_file(f"EV_{c}", len(frame))
+                if n % 50 == 0:
+                    say(f"Proventos: {n}/{len(companies)} empresas consultadas")
+    # empresas sem página (canceladas) ou servidor lento: não invalidam o conjunto
+    fail = "B3 não respondeu" if companies and len(failed) == len(companies) > 20 else ""
+    if failed:
+        say(f"Proventos: {len(failed)} empresas sem resposta; ficam para a próxima atualização")
+    from polinvest.data.b3_quality import infer_splits
+
+    inferred = infer_splits(store)
+    store.replace_inferred_events(inferred)
+    say(
+        f"Proventos: {len(inferred)} desdobramentos/grupamentos deduzidos do COTAHIST (não listados pela B3)"
+    )
+    return UpdateResult("PROVENTOS", new, store.b3_events_count(), None, 0, 0, fail)
+
+
 DAILY_LOOKBACK_DAYS = 31  # lacuna maior que isso no ano corrente → baixa o arquivo anual
+
+
+def backfill_dist(store: DataStore, raw_dir: Path, say: Progress) -> None:
+    """Migração: relê os COTAHIST já arquivados para preencher o nº de distribuição."""
+    files = sorted((raw_dir / "b3_cotahist").glob("*/COTAHIST_*.zip_*"))
+    for n, path in enumerate(files, 1):
+        say(f"COTAHIST: relendo arquivo guardado {n}/{len(files)} ({path.name.split('.')[0]})…")
+        try:
+            frame = cotahist.parse(path.read_bytes())
+        except Exception:
+            continue
+        store.backfill_b3_dist(frame)
 
 
 def update_cotahist(
@@ -49,6 +123,8 @@ def update_cotahist(
     """Anuais completos uma vez; no ano corrente, arquivos diários só dos dias que faltam."""
     say = progress or (lambda _m: None)
     new = 0
+    if store.b3_missing_dist():
+        backfill_dist(store, dl.raw_dir, say)
     for year in range(first_year, today.year):
         name = f"A{year}"
         if store.b3_file_done(name):
@@ -210,6 +286,8 @@ def update_all(
                     res = update_cotahist(
                         store, dl, today, first_year=cotahist_from, progress=progress
                     )
+                elif sid == "PROVENTOS":
+                    res = update_events(store, today, raw_dir=dl.raw_dir, progress=progress)
                 elif sid == "OHLC":
                     res = update_ohlc(store, dl, enable_yahoo=enable_yahoo, progress=progress)
                 else:

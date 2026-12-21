@@ -53,6 +53,23 @@ def _cmd_data_update(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _cmd_data_check_b3(args: argparse.Namespace) -> int:
+    from polinvest.data.b3_quality import JUMP, suspicious_jumps
+    from polinvest.data.store import DataStore
+
+    with DataStore() as store:
+        jumps = suspicious_jumps(store, since=date(args.desde, 1, 1))
+    n_tickers = jumps["ticker"].nunique()
+    print(
+        f"Saltos diários acima de {JUMP:.0%} após ajuste por eventos: {len(jumps)} em {n_tickers} ativos"
+    )
+    for t, grp in jumps.groupby("ticker"):
+        days = ", ".join(f"{r.date:%d/%m/%Y} ({r.change:+.0%})" for r in grp.head(4).itertuples())
+        more = f" (+{len(grp) - 4})" if len(grp) > 4 else ""
+        print(f"  {t:<8} {days}{more}")
+    return 0
+
+
 def _cmd_data_status(_: argparse.Namespace) -> int:
     from polinvest.data.store import DataStore
 
@@ -156,6 +173,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="primeiro ano do COTAHIST da B3 (padrão 1994; mínimo 1986; anos recentes têm ~100 MB)",
     )
     up.set_defaults(func=_cmd_data_update)
+    ck = dsub.add_parser(
+        "check-b3", help="saltos suspeitos nos preços da B3 após ajuste de eventos"
+    )
+    ck.add_argument(
+        "--desde",
+        type=int,
+        default=2010,
+        metavar="ANO",
+        help="primeiro ano verificado (padrão 2010)",
+    )
+    ck.set_defaults(func=_cmd_data_check_b3)
     st = dsub.add_parser("status", help="cobertura e qualidade de cada série")
     st.set_defaults(func=_cmd_data_status)
     sh = dsub.add_parser("show", help="últimas observações de uma série")

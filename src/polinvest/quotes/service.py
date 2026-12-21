@@ -60,7 +60,12 @@ def _fetch_one(client: httpx.Client, ind: Indicator) -> Quote:
             "dataInicial": (today - timedelta(days=400)).strftime("%d/%m/%Y"),
             "dataFinal": today.strftime("%d/%m/%Y"),
         }
-        resp = client.get(url, params=params)
+        # o CDN do BC às vezes responde "304 Not Modified" sem ter recebido cabeçalho de cache:
+        # repete pedindo resposta nova
+        for _attempt in range(3):
+            resp = client.get(url, params=params, headers={"Cache-Control": "no-cache"})
+            if resp.status_code != 304:
+                break
         resp.raise_for_status()
         return parsers.parse_bcb_sgs(ind, resp.json(), today)
 

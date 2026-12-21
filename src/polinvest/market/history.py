@@ -147,6 +147,7 @@ class History:
     frame: pd.DataFrame  # índice DatetimeIndex; colunas open, high, low, close
     source: str
     note: str = ""
+    total_return: pd.DataFrame | None = None  # mesmo OHLC com proventos reinvestidos (B3)
 
     @property
     def has_ohlc(self) -> bool:
@@ -254,6 +255,36 @@ def _from_local(store: DataStore, spec: HistorySpec) -> pd.DataFrame:
     )
 
 
+def spec_for(key: str) -> HistorySpec:
+    """Spec do indicador; qualquer ticker da B3 fora do catálogo vira um spec do COTAHIST."""
+    if key in HISTORY:
+        return HISTORY[key]
+    return HistorySpec(key, key, "b3", f"{key}.SA", "BRL", True)
+
+
+def b3_history(key: str, spec: HistorySpec, store: DataStore) -> History | None:
+    split_adj = store.get_b3_adjusted(key)
+    if split_adj.empty:
+        return None
+    events = store.get_b3_events(key)
+    cash = events[events["kind"] == "cash"] if not events.empty else events
+    splits = 0 if events.empty else int((events["kind"] == "split").sum())
+    tr = None
+    note = "preços oficiais da B3"
+    note += f", ajustados por {splits} desdobramento(s)/grupamento(s)" if splits else ""
+    if not cash.empty:
+        tr = store.get_b3_adjusted(key, total_return=True)[["open", "high", "low", "close"]]
+        note += (
+            f"; proventos conhecidos desde {min(cash['date_prior']):%m/%Y} "
+            "(botão Proventos = retorno total)"
+        )
+    elif key.endswith("11"):
+        note += "; ETFs como DIVO11 e BOVA11 já reinvestem os proventos na cota"
+    b3spec = replace(spec, provider="b3", ohlc=True)
+    cols = ["open", "high", "low", "close"]
+    return History(b3spec, split_adj[cols], "B3 COTAHIST (base local)", note, tr)
+
+
 def load_history(
     key: str,
     store: DataStore,
@@ -263,7 +294,7 @@ def load_history(
     downloader: Downloader | None = None,
 ) -> History:
     """Histórico completo de um indicador. Usa o cache local e baixa só o que falta."""
-    spec = HISTORY[key]
+    spec = spec_for(key)
     if spec.provider == "local" and spec.yahoo and enable_yahoo:
         # com Yahoo ativo, prefere a série com candles; cai para a oficial se falhar
         try:
@@ -275,7 +306,7 @@ def load_history(
         frame = _from_local(store, spec)
         etf = INDEX_PROXY_ETF.get(key)
         if etf:
-            with_ohlc = candles_from_etf(frame, store.get_b3_ohlc(etf))
+            with_ohlc = candles_from_etf(frame, store.get_b3_adjusted(etf))
             if with_ohlc is not None:
                 note = (
                     f"fechamento oficial do índice; abertura, máxima e mínima estimadas pelo "
@@ -285,15 +316,9 @@ def load_history(
         return History(spec, frame, "base local (fonte oficial)", spec.note)
     if spec.symbol.endswith(".SA"):
         # ativo da B3: OHLC oficial do COTAHIST, já pré-carregado (sem ir à web)
-        b3 = store.get_b3_ohlc(key)
-        if not b3.empty:
-            b3spec = replace(spec, provider="b3", ohlc=True)
-            note = (
-                "preços oficiais da B3 sem ajuste de proventos (DIVO11 e afins reinvestem na cota)"
-            )
-            return History(
-                b3spec, b3[["open", "high", "low", "close"]], "B3 COTAHIST (base local)", note
-            )
+        hist = b3_history(key, spec, store)
+        if hist is not None:
+            return hist
     if spec.provider == "yahoo" and not enable_yahoo:
         if spec.fallback_local:
             local = replace(spec, provider="local", symbol=spec.fallback_local, ohlc=False)

@@ -86,6 +86,18 @@ CREATE TABLE IF NOT EXISTS b3_daily (
     isin      VARCHAR,
     PRIMARY KEY (ticker, date)
 );
+ALTER TABLE b3_daily ADD COLUMN IF NOT EXISTS dist SMALLINT;  -- nº de distribuição (eventos)
+CREATE TABLE IF NOT EXISTS b3_events (   -- acumulativa: a B3 só mostra ~12 meses de proventos
+    isin         VARCHAR NOT NULL,
+    date_prior   DATE NOT NULL,      -- "data com": último pregão com direito
+    kind         VARCHAR NOT NULL,   -- split | cash
+    label        VARCHAR NOT NULL,   -- DESDOBRAMENTO, GRUPAMENTO, BONIFICACAO, DIVIDENDO, JRS CAP PROPRIO…
+    value        DOUBLE NOT NULL,    -- multiplicador de ações (split) ou R$ por ação (cash)
+    approved_on  DATE,
+    payment_date DATE,
+    first_seen   TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (isin, date_prior, kind, label, value)
+);
 CREATE TABLE IF NOT EXISTS b3_files (
     name         VARCHAR PRIMARY KEY,   -- ex.: A2024, D18122026
     rows         BIGINT NOT NULL,
@@ -291,6 +303,17 @@ class DataStore:
     def b3_file_done(self, name: str) -> bool:
         return bool(self._run("SELECT count(*) FROM b3_files WHERE name = ?", [name])[0][0])
 
+    def b3_file_recent(self, name: str, since: date) -> bool:
+        rows = self._run("SELECT ingested_at FROM b3_files WHERE name = ?", [name])
+        if not rows or not isinstance(rows[0][0], datetime):
+            return False
+        return rows[0][0].date() >= since
+
+    def mark_b3_file(self, name: str, rows: int) -> None:
+        self._run(
+            "INSERT OR REPLACE INTO b3_files VALUES (?, ?, ?)", [name, rows, datetime.now(UTC)]
+        )
+
     def ingest_b3(self, name: str, frame: pd.DataFrame) -> int:
         """Grava um arquivo COTAHIST (anual ou diário) numa transação. Retorna linhas novas."""
         before = self.b3_count()
@@ -298,8 +321,11 @@ class DataStore:
         try:
             self._run("BEGIN TRANSACTION")
             self._run(
-                "INSERT OR REPLACE INTO b3_daily SELECT ticker, date, open, high, low, close, avg, "
-                "trades, quantity, volume, bdi, especi, name, isin FROM incoming_b3"
+                "INSERT OR REPLACE INTO b3_daily (ticker, date, open, high, low, close, avg, trades, "
+                "quantity, volume, bdi, especi, name, isin, dist) SELECT ticker, date, open, high, low, "
+                "close, avg, trades, quantity, volume, bdi, especi, name, isin, "
+                + ("dist" if "dist" in frame else "NULL")
+                + " FROM incoming_b3"
             )
             self._run(
                 "INSERT OR REPLACE INTO b3_files VALUES (?, ?, ?)",
@@ -312,6 +338,20 @@ class DataStore:
         finally:
             self.con.unregister("incoming_b3")
         return self.b3_count() - before
+
+    def b3_missing_dist(self) -> bool:
+        return bool(self._run("SELECT count(*) FROM b3_daily WHERE dist IS NULL")[0][0])
+
+    def backfill_b3_dist(self, frame: pd.DataFrame) -> None:
+        """Preenche o nº de distribuição de linhas antigas (migração, a partir do RAW guardado)."""
+        self.con.register("incoming_dist", frame[["ticker", "date", "dist"]])
+        try:
+            self._run(
+                "UPDATE b3_daily SET dist = i.dist FROM incoming_dist i "
+                "WHERE b3_daily.ticker = i.ticker AND b3_daily.date = i.date AND b3_daily.dist IS NULL"
+            )
+        finally:
+            self.con.unregister("incoming_dist")
 
     def b3_count(self) -> int:
         return int(str(self._run("SELECT count(*) FROM b3_daily")[0][0]))
@@ -327,6 +367,59 @@ class DataStore:
         ).df()
         df.index = pd.DatetimeIndex(df.pop("date"))
         return df
+
+    # --- proventos e eventos ---
+    def add_b3_events(self, frame: pd.DataFrame) -> int:
+        """Acrescenta eventos sem apagar os antigos. Retorna quantos são novos."""
+        if frame.empty:
+            return 0
+        before = self.b3_events_count()
+        data = frame.assign(first_seen=datetime.now(UTC))
+        self.con.register("incoming_ev", data)
+        try:
+            self._run(
+                "INSERT OR IGNORE INTO b3_events SELECT isin, date_prior, kind, label, value, "
+                "approved_on, payment_date, first_seen FROM incoming_ev WHERE isin IS NOT NULL"
+            )
+        finally:
+            self.con.unregister("incoming_ev")
+        return self.b3_events_count() - before
+
+    def b3_events_count(self) -> int:
+        return int(str(self._run("SELECT count(*) FROM b3_events")[0][0]))
+
+    def b3_tickers(self, since: date) -> list[str]:
+        rows = self._run("SELECT DISTINCT ticker FROM b3_daily WHERE date >= ? ORDER BY 1", [since])
+        return [str(r[0]) for r in rows]
+
+    def b3_companies(self, since: date) -> list[str]:
+        """Códigos de emissor (4 letras) de ações e FIIs negociados desde ``since``."""
+        rows = self._run(
+            "SELECT DISTINCT substr(ticker, 1, 4) FROM b3_daily WHERE date >= ? AND bdi IN ('02', '12') "
+            "ORDER BY 1",
+            [since],
+        )
+        return [str(r[0]) for r in rows]
+
+    def replace_inferred_events(self, frame: pd.DataFrame) -> int:
+        """Troca os eventos deduzidos (label INFERIDO) pelos recalculados."""
+        self._run("DELETE FROM b3_events WHERE label = 'INFERIDO'")
+        return self.add_b3_events(frame)
+
+    def get_b3_events(self, ticker: str) -> pd.DataFrame:
+        """Eventos dos ISINs que o ticker já teve (ticker pode trocar de ISIN ao longo do tempo)."""
+        return self.con.execute(
+            "SELECT DISTINCT e.date_prior, e.kind, e.label, e.value FROM b3_events e "
+            "WHERE e.isin IN (SELECT DISTINCT isin FROM b3_daily WHERE ticker = ?) ORDER BY 1",
+            [ticker],
+        ).df()
+
+    def get_b3_adjusted(self, ticker: str, *, total_return: bool = False) -> pd.DataFrame:
+        from polinvest.data.sources import b3_events
+
+        return b3_events.adjust(
+            self.get_b3_ohlc(ticker), self.get_b3_events(ticker), total_return=total_return
+        )
 
     def dataset_status(self) -> list[SeriesStatus]:
         """Conjuntos que não são séries únicas (Tesouro, COTAHIST, OHLC) para a tela Dados."""
@@ -352,6 +445,13 @@ class DataStore:
                 "vários",
                 "OHLC",
                 "SELECT min(date), max(date), count(*) FROM ohlc",
+            ),
+            (
+                "PROVENTOS",
+                "B3: proventos, desdobramentos e grupamentos",
+                "b3",
+                "eventos",
+                "SELECT min(date_prior), max(date_prior), count(*) FROM b3_events",
             ),
         ]:
             lo, hi, n = self._run(sql)[0]
