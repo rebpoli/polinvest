@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from PySide6.QtCore import Qt
 from pytestqt.qtbot import QtBot
 
 from polinvest.data.sources import cvm
@@ -354,7 +355,11 @@ def test_view_peers_lists_the_comparison_group(qtbot: QtBot) -> None:
     qtbot.waitUntil(lambda: page.model.rowCount() == 14, timeout=3000)
     page.show_peers("00000000000005")
     assert page.model.rowCount() == n  # só RF-DI com 12 meses: sem o de ações nem o novo
-    assert page.model.df.iloc[0]["fund_id"] == f"{n - 1:014d}"  # do melhor para o pior
+    assert page.model.df.iloc[0]["fund_id"] == "00000000000005"  # o fundo de origem fixo no topo
+    assert page.model.df.iloc[1]["fund_id"] == f"{n - 1:014d}"  # depois, do melhor para o pior
+    assert page.model.data(page.model.index(0, 1), Qt.ItemDataRole.BackgroundRole) is not None
+    page.model.sort(9, Qt.SortOrder.AscendingOrder)  # reordenar não tira o destaque do topo
+    assert page.model.df.iloc[0]["fund_id"] == "00000000000005"
     assert page.peer_bar.isVisibleTo(page) and "7º de 12" in page.peer_label.text()
     page.search.setText("acoes")  # filtros não mexem na lista de pares
     assert page.model.rowCount() == n

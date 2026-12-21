@@ -23,7 +23,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtGui import QColor, QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -188,11 +188,18 @@ class FundsModel(QAbstractTableModel):
         super().__init__()
         self.df = pd.DataFrame(columns=[c for c, *_ in COLUMNS] + ["fund_id"])
         self.active: set[str] = set()
+        self.pinned: str | None = None  # fundo de origem na lista de pares: 1ª linha, em destaque
 
     def set_frame(self, df: pd.DataFrame) -> None:
         self.beginResetModel()
-        self.df = df.reset_index(drop=True)
+        self.df = self._pin_first(df).reset_index(drop=True)
         self.endResetModel()
+
+    def _pin_first(self, df: pd.DataFrame) -> pd.DataFrame:
+        if self.pinned is None or "fund_id" not in df:
+            return df
+        top = df["fund_id"] == self.pinned
+        return pd.concat([df[top], df[~top]])
 
     def rowCount(self, parent: Index = QModelIndex()) -> int:  # noqa: B008
         return 0 if parent.isValid() else len(self.df)
@@ -216,6 +223,13 @@ class FundsModel(QAbstractTableModel):
             return None
         col, _title, kind, _tip = COLUMNS[index.column()]
         row = self.df.iloc[index.row()]
+        if self.pinned is not None and row["fund_id"] == self.pinned:
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return QColor("#3a2f12")  # âmbar escuro: o fundo comparado
+            if role == Qt.ItemDataRole.FontRole:
+                font = QFont()
+                font.setBold(True)
+                return font
         if kind == "add":
             if role == Qt.ItemDataRole.DisplayRole:
                 return "−" if row["fund_id"] in self.active else "+"
@@ -294,8 +308,13 @@ class FundsModel(QAbstractTableModel):
         key = SORT_KEY.get(col, col)
         if key not in self.df:
             key = col
-        self.df = self.df.sort_values(
-            key, ascending=order == Qt.SortOrder.AscendingOrder, na_position="last", kind="stable"
+        self.df = self._pin_first(
+            self.df.sort_values(
+                key,
+                ascending=order == Qt.SortOrder.AscendingOrder,
+                na_position="last",
+                kind="stable",
+            )
         ).reset_index(drop=True)
         self.endResetModel()
 
@@ -852,8 +871,10 @@ class FundsPage(QWidget):
         if peers.empty:
             self.exit_peers()
             return
+        self.model.pinned = fid
         self.model.set_frame(peers)
         self._reselect(fid)
+        self.table.scrollToTop()
         row = peers[peers["fund_id"] == fid]
         name = short_name(str(row.iloc[0]["name"])) if not row.empty else fid
         tipo = str(peers.iloc[0]["tipo"])
@@ -864,8 +885,9 @@ class FundsPage(QWidget):
         else:
             where = f"não recebeu nota ({n} pares; mínimo {MIN_PEERS} e 12 meses de cota)"
         self.peer_label.setText(
-            f"Pares de <b>{html.escape(name)}</b>: {n} fundos <b>{tipo}</b> com 12 meses de cota, "
-            f"do melhor para o pior. Ele {where}. Os filtros ficam desligados nesta lista."
+            f"Pares de <b>{html.escape(name)}</b> (1ª linha, em destaque): {n} fundos <b>{tipo}</b> "
+            f"com 12 meses de cota, do melhor para o pior. Ele {where}. "
+            "Os filtros ficam desligados nesta lista."
         )
         self.peer_bar.show()
         self.status.setText(f"{n:,} pares".replace(",", "."))
@@ -873,6 +895,7 @@ class FundsPage(QWidget):
     def exit_peers(self) -> None:
         keep = self.peer_of
         self.peer_of = None
+        self.model.pinned = None
         self.peer_bar.hide()
         self.apply_filters()
         self._reselect(keep)
