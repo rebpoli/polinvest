@@ -126,6 +126,46 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ("max_dd_36m", "Queda 3a", "vol", "Pior queda: maior queda desde um pico nos últimos 3 anos"),
 ]
 SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
+MAX_SORT = 4  # critérios de ordenação encadeados
+# colunas em que o 1º clique ordena do menor para o maior (texto, custo, risco, prazo)
+ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_adm", "bench", "vol_12m"}
+SortKeys = list[tuple[str, bool]]  # (coluna, crescente?) na ordem de prioridade
+_SUP = "¹²³⁴"
+
+
+def update_sort(keys: SortKeys, col: str, *, add: bool = False, remove: bool = False) -> SortKeys:
+    """Clique: só essa coluna (de novo: inverte). Shift: acrescenta como próximo critério (já na
+    lista: inverte o sentido). Ctrl: tira da lista."""
+    keys = list(keys)
+    pos = next((i for i, (c, _a) in enumerate(keys) if c == col), None)
+    if remove:
+        return [k for k in keys if k[0] != col]
+    if add:
+        if pos is not None:
+            keys[pos] = (col, not keys[pos][1])
+        elif len(keys) < MAX_SORT:
+            keys.append((col, col in ASC_FIRST))
+        else:
+            keys[-1] = (col, col in ASC_FIRST)
+        return keys
+    if keys == [(col, True)] or keys == [(col, False)]:
+        return [(col, not keys[0][1])]
+    return [(col, col in ASC_FIRST)]
+
+
+def sort_frame(df: pd.DataFrame, keys: SortKeys) -> pd.DataFrame:
+    cols, asc = [], []
+    for col, a in keys:
+        key = SORT_KEY.get(col, col)
+        key = key if key in df else col
+        if key in df and key not in cols:
+            cols.append(key)
+            asc.append(a)
+    if not cols:
+        return df
+    return df.sort_values(cols, ascending=asc, na_position="last", kind="stable")
+
+
 PCT_COLS = {"pct", "vol"}
 
 
@@ -284,11 +324,17 @@ class FundsModel(QAbstractTableModel):
         self.df = pd.DataFrame(columns=[c for c, *_ in COLUMNS] + ["fund_id"])
         self.active: set[str] = set()
         self.pinned: str | None = None  # fundo de origem na lista de pares: 1ª linha, em destaque
+        self.sort_keys: SortKeys = []
 
     def set_frame(self, df: pd.DataFrame) -> None:
         self.beginResetModel()
-        self.df = self._pin_first(df).reset_index(drop=True)
+        self.df = self._pin_first(sort_frame(df, self.sort_keys)).reset_index(drop=True)
         self.endResetModel()
+
+    def set_sort(self, keys: SortKeys) -> None:
+        self.sort_keys = keys[:MAX_SORT]
+        self.set_frame(self.df)
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(COLUMNS) - 1)
 
     def _pin_first(self, df: pd.DataFrame) -> pd.DataFrame:
         if self.pinned is None or "fund_id" not in df:
@@ -307,10 +353,19 @@ class FundsModel(QAbstractTableModel):
     ) -> Any:
         if orientation != Qt.Orientation.Horizontal:
             return None
+        col = COLUMNS[section][0]
+        pos = next((i for i, (c, _a) in enumerate(self.sort_keys) if c == col), None)
         if role == Qt.ItemDataRole.DisplayRole:
-            return COLUMNS[section][1]
+            if pos is None:
+                return COLUMNS[section][1]
+            arrow = "▲" if self.sort_keys[pos][1] else "▼"
+            num = _SUP[pos] if len(self.sort_keys) > 1 else ""
+            return f"{COLUMNS[section][1]} {num}{arrow}"
         if role == Qt.ItemDataRole.ToolTipRole:
-            return COLUMNS[section][3] or None
+            tip = COLUMNS[section][3] or ""
+            how = ("<br><i>Clique: ordena por esta coluna · Shift+clique: acrescenta como próximo "
+                   "critério (até 4) · Ctrl+clique: tira</i>")  # fmt: skip
+            return (tip + how) if COLUMNS[section][2] != "add" else None
         return None
 
     def data(self, index: Index, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
@@ -422,22 +477,10 @@ class FundsModel(QAbstractTableModel):
         return "" if kind == "add" else str(self.data(index))
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
+        """Ordena só por uma coluna (API do Qt); a tela usa set_sort com vários critérios."""
         col, _t, kind, _tip = COLUMNS[column]
-        if kind == "add":
-            return
-        self.beginResetModel()
-        key = SORT_KEY.get(col, col)
-        if key not in self.df:
-            key = col
-        self.df = self._pin_first(
-            self.df.sort_values(
-                key,
-                ascending=order == Qt.SortOrder.AscendingOrder,
-                na_position="last",
-                kind="stable",
-            )
-        ).reset_index(drop=True)
-        self.endResetModel()
+        if kind != "add":
+            self.set_sort([(col, order == Qt.SortOrder.AscendingOrder)])
 
 
 PL_OPTIONS = [
@@ -856,7 +899,9 @@ class FundsPage(QWidget):
         self.model = FundsModel()
         self.table = QTableView()
         self.table.setModel(self.model)
-        self.table.setSortingEnabled(True)
+        hh0 = self.table.horizontalHeader()
+        hh0.setSectionsClickable(True)
+        hh0.sectionClicked.connect(self._header_clicked)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self.table.verticalHeader().setVisible(False)
@@ -891,6 +936,29 @@ class FundsPage(QWidget):
         pb.addWidget(back)
         self.peer_bar.hide()
         lay.addWidget(self.peer_bar)
+        self.sort_bar = QFrame()
+        sb = QHBoxLayout(self.sort_bar)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(4)
+        self.sort_title = QLabel("Ordem:")
+        self.sort_title.setObjectName("muted")
+        sb.addWidget(self.sort_title)
+        self.sort_chips = QHBoxLayout()
+        self.sort_chips.setSpacing(4)
+        sb.addLayout(self.sort_chips)
+        self.sort_hint = QLabel(
+            "clique no cabeçalho ordena · Shift+clique acrescenta critério (até 4) · Ctrl+clique tira"
+        )
+        self.sort_hint.setObjectName("muted")
+        sb.addWidget(self.sort_hint, 1)
+        self.sort_clear = QPushButton("Limpar ordem")
+        self.sort_clear.setToolTip(
+            "Tira todos os critérios e volta à ordem padrão (maior PL primeiro)"
+        )
+        self.sort_clear.clicked.connect(lambda: self.set_sort([]))
+        sb.addWidget(self.sort_clear)
+        lay.addWidget(self.sort_bar)
+        self._refresh_sort_bar()
         self.peer_of: str | None = None
         self._pending_view: dict[str, object] | None = None
         lay.addWidget(self.table, 1)
@@ -965,6 +1033,60 @@ class FundsPage(QWidget):
         else:
             self.apply_filters()
 
+    # ordenação em vários níveis ---------------------------------------------------------------
+    def _header_clicked(self, section: int) -> None:
+        col, _t, kind, _tip = COLUMNS[section]
+        if kind == "add":
+            return
+        mods = QGuiApplication.keyboardModifiers()
+        self.set_sort(
+            update_sort(
+                self.model.sort_keys, col,
+                add=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                remove=bool(mods & Qt.KeyboardModifier.ControlModifier),
+            )
+        )  # fmt: skip
+
+    def set_sort(self, keys: SortKeys) -> None:
+        previous = self._fund_at(self.table.currentIndex())
+        self.model.sort_keys = keys[:MAX_SORT]
+        self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(COLUMNS) - 1)
+        self._refresh_sort_bar()
+        if self.peer_of is not None or self.all.empty:
+            self.model.set_sort(self.model.sort_keys)
+        else:
+            self.apply_filters()  # ordena a lista filtrada inteira, não só as linhas visíveis
+        self._reselect(previous)
+
+    def _refresh_sort_bar(self) -> None:
+        while self.sort_chips.count():
+            item = self.sort_chips.takeAt(0)
+            if item is not None and (w := item.widget()) is not None:
+                w.deleteLater()
+        titles = {c: t for c, t, *_ in COLUMNS}
+        keys = self.model.sort_keys
+        for i, (col, asc) in enumerate(keys):
+            chip = QPushButton(f"{i + 1}. {titles.get(col, col)} {'▲' if asc else '▼'}")
+            chip.setToolTip("Clique inverte o sentido (▲ crescente, ▼ decrescente)")
+            chip.clicked.connect(
+                lambda _c=False, c=col: self.set_sort(
+                    update_sort(self.model.sort_keys, c, add=True)
+                )
+            )
+            close = QPushButton("✕")
+            close.setFixedWidth(24)
+            close.setStyleSheet("padding: 0px;")
+            close.setToolTip(f"Tira {titles.get(col, col)} da ordenação")
+            close.clicked.connect(
+                lambda _c=False, c=col: self.set_sort(
+                    update_sort(self.model.sort_keys, c, remove=True)
+                )
+            )
+            self.sort_chips.addWidget(chip)
+            self.sort_chips.addWidget(close)
+        self.sort_title.setText("Ordem:" if keys else "Ordem: padrão (maior PL) —")
+        self.sort_clear.setVisible(bool(keys))
+
     # estado da tela (para reabrir igual) ---------------------------------------------------------
     def view_state(self) -> dict[str, object]:
         return {
@@ -977,11 +1099,18 @@ class FundsPage(QWidget):
             "brands": sorted(self.quick.checked_brands()),
             "selected": self._fund_at(self.table.currentIndex()),
             "peers_of": self.peer_of,
+            "sort": [[c, a] for c, a in self.model.sort_keys],
         }
 
     def restore_view(self, state: dict[str, object]) -> None:
         """Aplica já os filtros simples; gestores, classe, seleção e pares quando os fundos carregarem."""
         self._pending_view = dict(state)
+        sort = state.get("sort")
+        if isinstance(sort, list):
+            self.model.sort_keys = [
+                (str(k[0]), bool(k[1])) for k in sort if isinstance(k, list) and len(k) == 2
+            ][:MAX_SORT]
+            self._refresh_sort_bar()
         for w in (self.search, self.publico, self.min_pl, self.lamina_only):
             w.blockSignals(True)
         self.search.setText(str(state.get("search") or ""))
@@ -1037,10 +1166,11 @@ class FundsPage(QWidget):
             self.quick.selected(),
         )  # fmt: skip
         previous = self._fund_at(self.table.currentIndex())
-        self.model.set_frame(df.head(MAX_ROWS))
+        self.model.set_frame(sort_frame(df, self.model.sort_keys).head(MAX_ROWS))
         self._reselect(previous)
         last = self.all["last_date"].max()
-        more = f" (mostrando os {MAX_ROWS} maiores)" if len(df) > MAX_ROWS else ""
+        first = "primeiros na ordem escolhida" if self.model.sort_keys else "maiores"
+        more = f" (mostrando os {MAX_ROWS} {first})" if len(df) > MAX_ROWS else ""
         self.status.setText(
             f"{len(df):,} fundos{more} · cotas até {last:%d/%m/%Y}".replace(",", ".")
         )

@@ -393,3 +393,42 @@ def test_suspicious_quota_gets_no_stars() -> None:
     assert "dias sem cota" in suspicion({**base, "max_gap_days": 120}, "RF-DI")
     assert "CDI" in suspicion({**base, "ret_12m": 0.25}, "RF-DI")
     assert suspicion({**base, "max_jump": 0.3, "frac_flat": 0.8}, "MM-EXT") == ""  # cota esparsa
+
+
+def test_multi_level_sort(qtbot) -> None:  # type: ignore[no-untyped-def]
+    from polinvest.gui.funds import FundsPage, sort_frame, update_sort
+
+    keys = update_sort([], "stars")  # clique: só a nota, maior primeiro
+    assert keys == [("stars", False)]
+    keys = update_sort(keys, "taxa_adm", add=True)  # Shift: desempata pela taxa, menor primeiro
+    assert keys == [("stars", False), ("taxa_adm", True)]
+    assert update_sort(keys, "taxa_adm", add=True)[1] == (
+        "taxa_adm",
+        False,
+    )  # Shift de novo: inverte
+    assert update_sort(keys, "stars", remove=True) == [("taxa_adm", True)]  # Ctrl: tira
+    assert update_sort(keys, "pl") == [("pl", False)]  # clique simples recomeça
+    full = keys
+    for c in ("pl", "ret_12m", "vol_12m"):
+        full = update_sort(full, c, add=True)
+    assert len(full) == 4 and full[-1][0] == "vol_12m"  # no máximo 4: troca o último
+
+    df = pd.DataFrame(
+        {"fund_id": list("abcd"), "score": [0.9, 0.9, 0.5, None], "taxa_adm": [1.0, 0.5, 0.1, 0.2]}
+    )
+    assert list(sort_frame(df, keys)["fund_id"]) == [
+        "b",
+        "a",
+        "c",
+        "d",
+    ]  # nota ↓, taxa ↑, sem nota no fim
+
+    from polinvest.gui.funds import COLUMNS, FundsModel
+
+    model = FundsModel()
+    model.set_sort(keys)
+    nota = next(i for i, c in enumerate(COLUMNS) if c[0] == "stars")
+    taxa = next(i for i, c in enumerate(COLUMNS) if c[0] == "taxa_adm")
+    assert model.headerData(nota, Qt.Orientation.Horizontal).endswith("¹▼")
+    assert model.headerData(taxa, Qt.Orientation.Horizontal).endswith("²▲")
+    _ = FundsPage  # a tela usa o mesmo modelo (cabeçalho clicável + barra "Ordem")
