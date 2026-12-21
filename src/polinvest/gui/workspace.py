@@ -1,0 +1,886 @@
+"""Sessão Gráfico: navegador de ativos (abas com +), gráfico de comparação amplo e presets.
+
+À esquerda: abas Índices, Brasil, Mundo e Séries (base local), cada linha com um botão +/−,
+busca de qualquer ativo da B3 e o quadro de presets. No centro: os itens do gráfico, as
+ferramentas (período, base 100, log, candles, proventos) e o gráfico. "Sobre o ativo" fica no
+painel da direita da janela principal (sinal ``focused``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyqtgraph as pg
+import shiboken6
+from PySide6.QtCore import QStringListModel, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QColorDialog,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTabWidget,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from polinvest.data.catalog import SERIES
+from polinvest.data.groups import is_advanced, ordered
+from polinvest.data.store import DataStore
+from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui.chart import CandlestickItem
+from polinvest.market.history import HISTORY
+from polinvest.market.items import Item, load_item
+from polinvest.quotes.catalog import INDICATORS
+
+DAY = 86_400.0
+PALETTE = ["#58a6ff", "#f0883e", "#3fb950", "#d2a8ff", "#ff7b72", "#e3b341", "#39c5cf",
+           "#f778ba", "#a5d6ff", "#7ee787", "#ffa657", "#bc8cff"]  # fmt: skip
+
+
+def label_of(key: str) -> str:
+    if key in INDICATORS:
+        return INDICATORS[key].label
+    if key in SERIES:
+        return SERIES[key].name
+    if key in HISTORY:
+        return HISTORY[key].label
+    return key
+
+
+def _group_keys(group: str) -> list[str]:
+    return [k for k, i in INDICATORS.items() if i.group == group and k in HISTORY]
+
+
+def browser_tabs() -> list[tuple[str, list[tuple[str, list[str]]]]]:
+    """Abas do navegador: (aba, [(grupo, [chaves])])."""
+    br_index: list[str] = [k for k in ("IBOV", "IFIX", "SMLL", "IDIV") if k in HISTORY]
+    anbima: list[str] = [
+        k
+        for k in ("IMAB", "IMAB5", "IMAB5MAIS", "IRFM", "IRFM1", "IMAGERAL", "IMAS", "IHFA")
+        if k in SERIES
+    ]
+    br_etfs = [k for k in INDICATORS if INDICATORS[k].group in ("Brasil", "ETFs B3")
+               and k.endswith("11") and k in HISTORY]  # fmt: skip
+    juros = [
+        "CDI",
+        "SELIC_META",
+        "IPCA",
+        "IPCA_6",
+        "BR1Y",
+        "BR2Y",
+        "BR5Y",
+        "BR10Y",
+        "BR10Y_REAL",
+        "BEI10Y",
+    ]
+    series_tab = [(g.name, ids) for g, ids in ordered(list(SERIES))]
+    return [
+        ("Índices", [("Bolsa Brasil", br_index), ("Renda fixa (ANBIMA)", anbima), ("EUA", _group_keys("EUA"))]),
+        ("Brasil", [("ETFs B3", br_etfs), ("Juros e inflação", [k for k in juros if k in SERIES]),
+                    ("Câmbio", [k for k in ("USDBRL", "EURBRL") if k in HISTORY])]),
+        ("Mundo", [(g, _group_keys(g)) for g in ("ETFs EUA", "Juros EUA", "Commodities", "Moedas e cripto")]),
+        ("Séries", series_tab),
+    ]  # fmt: skip
+
+
+def _swatch(color: str) -> QIcon:
+    pm = QPixmap(10, 10)
+    pm.fill(QColor(color))
+    return QIcon(pm)
+
+
+class AssetBrowser(QWidget):
+    """Abas com os ativos; botão + adiciona ao gráfico, − remove."""
+
+    add = Signal(str)
+    remove = Signal(str)
+    focused = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Adicionar ativo da B3 (PETR4, HGLG11…) + Enter")
+        self._model = QStringListModel(sorted(set(HISTORY) | set(SERIES)))
+        completer = QCompleter(self._model, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.search.setCompleter(completer)
+        self.search.returnPressed.connect(self._typed)
+        lay.addWidget(self.search)
+        self.tabs = QTabWidget()
+        self.buttons: dict[str, list[QToolButton]] = {}
+        self._rows: list[tuple[QTreeWidgetItem, QTreeWidgetItem, str]] = []
+        for tab, groups in browser_tabs():
+            tree = QTreeWidget()
+            tree.setHeaderHidden(True)
+            tree.setColumnCount(2)
+            tree.setRootIsDecorated(False)
+            tree.setIndentation(8)
+            for group, keys in groups:
+                if not keys:
+                    continue
+                head = QTreeWidgetItem(tree, [group])
+                head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                f = head.font(0)
+                f.setBold(True)
+                head.setFont(0, f)
+                head.setForeground(0, QColor(theme.MUTED))
+                head.setFirstColumnSpanned(True)
+                for key in keys:
+                    row = QTreeWidgetItem(tree, [label_of(key)])
+                    row.setData(0, Qt.ItemDataRole.UserRole, key)
+                    row.setToolTip(0, key)
+                    if key in SERIES:
+                        row.setIcon(0, _swatch(plotkit.series_color(key)))
+                    btn = QToolButton()
+                    btn.setIcon(icons.icon("plus"))
+                    btn.setAutoRaise(True)
+                    btn.setToolTip(icons.tip("Adicionar ao gráfico", f"{label_of(key)} ({key})"))
+                    btn.clicked.connect(lambda _c=False, k=key: self._clicked(k))
+                    tree.setItemWidget(row, 1, btn)
+                    self.buttons.setdefault(key, []).append(btn)
+                    self._rows.append((head, row, key))
+            tree.header().setStretchLastSection(False)
+            tree.header().setSectionResizeMode(0, tree.header().ResizeMode.Stretch)
+            tree.setColumnWidth(1, 30)
+            tree.itemClicked.connect(self._item_clicked)
+            tree.itemDoubleClicked.connect(self._item_double)
+            self.tabs.addTab(tree, tab)
+        lay.addWidget(self.tabs, 1)
+        self.active: set[str] = set()
+        self.set_advanced(False)
+
+    def set_advanced(self, on: bool) -> None:
+        """Modo avançado mostra as séries técnicas (ex.: _CM); grupos vazios somem."""
+        shown: dict[int, bool] = {}
+        for head, row, key in self._rows:
+            hide = is_advanced(key) and not on
+            row.setHidden(hide)
+            shown[id(head)] = shown.get(id(head), False) or not hide
+        for head, _row, _key in self._rows:
+            head.setHidden(not shown[id(head)])
+
+    def set_tickers(self, tickers: list[str]) -> None:
+        self._model.setStringList(sorted(set(HISTORY) | set(SERIES) | set(tickers)))
+
+    def _typed(self) -> None:
+        key = self.search.text().strip().upper()
+        if key:
+            self.search.clear()
+            self.add.emit(key)
+
+    def _clicked(self, key: str) -> None:
+        (self.remove if key in self.active else self.add).emit(key)
+
+    def _item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        if key:
+            self.focused.emit(str(key))
+
+    def _item_double(self, item: QTreeWidgetItem, _col: int) -> None:
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        if key and key not in self.active:
+            self.add.emit(str(key))
+
+    def set_active(self, keys: set[str]) -> None:
+        self.active = set(keys)
+        for key, btns in self.buttons.items():
+            on = key in keys
+            for b in btns:
+                b.setIcon(icons.icon("minus" if on else "plus"))
+                b.setToolTip(
+                    icons.tip("Remover do gráfico" if on else "Adicionar ao gráfico", label_of(key))
+                )
+
+
+class PresetBox(QFrame):
+    """Presets: + salva o gráfico atual (pede um nome); − apaga; clique carrega."""
+
+    save_requested = Signal()
+    load = Signal(str)
+    delete = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("presetBox")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 6, 0, 0)
+        head = QHBoxLayout()
+        title = QLabel("Presets")
+        title.setStyleSheet("font-weight: 600;")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.add_btn = QToolButton()
+        self.add_btn.setIcon(icons.icon("plus"))
+        self.add_btn.setToolTip(
+            icons.tip(
+                "Salvar preset",
+                "Guarda tudo o que está no gráfico (itens, período, base, log, candles) com um nome.",
+            )
+        )
+        self.add_btn.clicked.connect(self.save_requested.emit)
+        head.addWidget(self.add_btn)
+        lay.addLayout(head)
+        self.list = QListWidget()
+        self.list.setMaximumHeight(170)
+        lay.addWidget(self.list)
+
+    def set_presets(self, names: list[str]) -> None:
+        self.list.clear()
+        for name in names:
+            item = QListWidgetItem(self.list)
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(4, 0, 0, 0)
+            btn = QPushButton(name)
+            btn.setFlat(True)
+            btn.setStyleSheet("text-align: left; padding: 2px;")
+            btn.setToolTip(icons.tip(name, "Clique para carregar este preset no gráfico."))
+            btn.clicked.connect(lambda _c=False, n=name: self.load.emit(n))
+            rm = QToolButton()
+            rm.setIcon(icons.icon("minus"))
+            rm.setAutoRaise(True)
+            rm.setToolTip(icons.tip("Apagar preset", name))
+            rm.clicked.connect(lambda _c=False, n=name: self.delete.emit(n))
+            h.addWidget(btn, 1)
+            h.addWidget(rm)
+            item.setSizeHint(row.sizeHint())
+            self.list.setItemWidget(item, row)
+
+
+class Chip(QFrame):
+    """Item do gráfico: cor, nome (clique = seleciona, duplo clique = configurar curva) e ×."""
+
+    removed = Signal(str)
+    clicked = Signal(str)
+    detail = Signal(str)  # duplo clique: configurar a curva
+
+    def __init__(
+        self,
+        key: str,
+        label: str,
+        color: str,
+        selected: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.key = key
+        self.setObjectName("chip")
+        bg = "#263244" if selected else "transparent"
+        width = 2 if selected else 1
+        self.setStyleSheet(
+            f"QFrame#chip {{ border: {width}px solid {color}; border-radius: 10px; background: {bg}; }}"
+        )
+        h = QHBoxLayout(self)
+        h.setContentsMargins(8, 1, 2, 1)
+        h.setSpacing(4)
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color: {color};")
+        self.name = QLabel(label)
+        self.name.setToolTip(
+            icons.tip(
+                label,
+                f"{key} · clique: seleciona (e mostra 'Sobre o ativo') · duplo clique: configurar a curva",
+                "Com o item selecionado: tecla c troca a cor, Shift+C volta.",
+            )
+        )
+        x = QToolButton()
+        x.setText("×")
+        x.setAutoRaise(True)
+        x.setToolTip("Remover do gráfico")
+        x.clicked.connect(lambda: self.removed.emit(self.key))
+        for w in (dot, self.name, x):
+            h.addWidget(w)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self.clicked.emit(self.key)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        self.detail.emit(self.key)
+        super().mouseDoubleClickEvent(event)
+
+
+LINE_STYLES = {"solid": Qt.PenStyle.SolidLine, "dash": Qt.PenStyle.DashLine, "dot": Qt.PenStyle.DotLine,
+               "dashdot": Qt.PenStyle.DashDotLine}  # fmt: skip
+
+
+class CurveDialog(QDialog):
+    """Configuração da curva de um item: cor (paleta ou livre), espessura e tipo de linha."""
+
+    def __init__(
+        self, label: str, color: str, style: dict[str, Any], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Curva: {label}")
+        self.color = color
+        form = QFormLayout(self)
+        swatches = QHBoxLayout()
+        self.color_btn = QPushButton("Outra cor…")
+        self.color_btn.clicked.connect(self._pick)
+        for c in PALETTE:
+            b = QToolButton()
+            b.setFixedSize(20, 20)
+            b.setStyleSheet(f"background: {c}; border: 1px solid #2b3036; border-radius: 3px;")
+            b.clicked.connect(lambda _c=False, cc=c: self._set(cc))
+            swatches.addWidget(b)
+        swatches.addWidget(self.color_btn)
+        self.preview = QLabel("━━━━━━")
+        form.addRow("Cor", swatches)
+        self.width_spin = QDoubleSpinBox()
+        self.width_spin.setRange(0.5, 6.0)
+        self.width_spin.setSingleStep(0.5)
+        self.width_spin.setValue(float(style.get("width", 1.5)))
+        form.addRow("Espessura", self.width_spin)
+        self.style_combo = QComboBox()
+        for key, name in (
+            ("solid", "contínua"),
+            ("dash", "tracejada"),
+            ("dot", "pontilhada"),
+            ("dashdot", "traço-ponto"),
+        ):
+            self.style_combo.addItem(name, key)
+        idx = self.style_combo.findData(style.get("style", "solid"))
+        self.style_combo.setCurrentIndex(max(idx, 0))
+        form.addRow("Linha", self.style_combo)
+        form.addRow("Prévia", self.preview)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self._set(color)
+
+    def _set(self, color: str) -> None:
+        self.color = color
+        self.preview.setStyleSheet(f"color: {color}; font-size: 14pt;")
+
+    def _pick(self) -> None:
+        c = QColorDialog.getColor(QColor(self.color), self, "Cor da curva")
+        if c.isValid():
+            self._set(c.name())
+
+
+@dataclass
+class Preset:
+    name: str
+    keys: list[str]
+    period: str = "5A"
+    base: str = plotkit.BASE_PERIOD
+    log: bool = False
+    candles: bool = True
+    total_return: bool = False
+    colors: dict[str, str] = field(default_factory=dict)
+    styles: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> Preset:
+        known = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+ItemLoader = Callable[[str], Item]
+
+
+def default_item_loader(db_path: Path | None, enable_yahoo: Callable[[], bool]) -> ItemLoader:
+    def load(key: str) -> Item:
+        with DataStore(db_path) as store:
+            return load_item(key, store, enable_yahoo=enable_yahoo())
+
+    return load
+
+
+class ChartWorkspace(QWidget):
+    focused = Signal(str)  # painel "Sobre o ativo"
+    open_detail = Signal(str)  # janela de gráfico detalhado (candles, médias, drawdown…)
+    presets_changed = Signal(list)  # lista de dicts para gravar nas preferências
+
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        presets: list[dict[str, Any]] | None = None,
+        loader: ItemLoader | None = None,
+        enable_yahoo: Callable[[], bool] = lambda: False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._db_path = db_path
+        self._loader = loader or default_item_loader(db_path, enable_yahoo)
+        self.keys: list[str] = []
+        self.items: dict[str, Item] = {}
+        self.colors: dict[str, str] = {}
+        self.styles: dict[str, dict[str, Any]] = {}  # espessura e tipo de linha por item
+        self.errors: dict[str, str] = {}
+        self.presets = [Preset.from_dict(p) for p in presets or []]
+        self._pending: set[str] = set()
+        self._jobs: list[workers.Job] = []
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(split)
+
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(6, 6, 6, 6)
+        self.browser = AssetBrowser()
+        self.browser.add.connect(self.add_key)
+        self.browser.remove.connect(self.remove_key)
+        self.browser.focused.connect(self._browser_focus)
+        # c / Shift+C: cicla a cor do item selecionado (campos de texto continuam recebendo a letra)
+        for seq, step in (("C", 1), ("Shift+C", -1)):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(lambda st=step: self.cycle_color(st))
+        lv.addWidget(self.browser, 1)
+        self.preset_box = PresetBox()
+        self.preset_box.save_requested.connect(self._save_preset_dialog)
+        self.preset_box.load.connect(self.load_preset)
+        self.preset_box.delete.connect(self.delete_preset)
+        self.preset_box.set_presets([p.name for p in self.presets])
+        lv.addWidget(self.preset_box)
+        split.addWidget(left)
+
+        center = QWidget()
+        cv = QVBoxLayout(center)
+        cv.setContentsMargins(8, 6, 8, 6)
+        # itens no gráfico + limpar
+        chips_row = QHBoxLayout()
+        self.chips_area = QScrollArea()
+        self.chips_area.setWidgetResizable(True)
+        self.chips_area.setFixedHeight(38)
+        self.chips_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.chips_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        self.chips_lay = QHBoxLayout(holder)
+        self.chips_lay.setContentsMargins(0, 2, 0, 2)
+        self.chips_lay.addStretch(1)
+        self.chips_area.setWidget(holder)
+        self.empty_hint = QLabel(
+            "Use o + nas abas à esquerda (ou no painel Mercado hoje) para adicionar ativos."
+        )
+        self.empty_hint.setObjectName("muted")
+        chips_row.addWidget(self.empty_hint)
+        chips_row.addWidget(self.chips_area, 1)
+        self.clear_btn = icons.button(
+            "Limpar",
+            "clear",
+            "Limpar o gráfico",
+            "Remove todos os itens do gráfico (os presets continuam salvos).",
+        )
+        self.clear_btn.clicked.connect(self.clear)
+        chips_row.addWidget(self.clear_btn)
+        cv.addLayout(chips_row)
+
+        # ferramentas
+        tools = QHBoxLayout()
+        self.periods = plotkit.PeriodBar(default="5A")
+        self.periods.changed.connect(self.redraw)
+        self.base = plotkit.BaseSelector(default=plotkit.BASE_PERIOD)
+        self.base.changed.connect(self.redraw)
+        self.log_box = icons.toggle(
+            "Log", "log", "Escala logarítmica", "Distâncias iguais = variações percentuais iguais."
+        )
+        self.candle_box = icons.toggle(
+            "Candles", "candles", "Candles",
+            "Com um único ativo que tenha abertura/máxima/mínima, desenha candles diários.",
+        )  # fmt: skip
+        self.candle_box.setChecked(True)
+        self.tr_box = icons.toggle(
+            "Proventos", "accum", "Retorno total",
+            "Ativos da B3 com proventos conhecidos entram com dividendos e JCP reinvestidos.",
+        )  # fmt: skip
+        self.detail_btn = icons.button(
+            "Detalhes", "detach", "Gráfico detalhado",
+            "Abre o ativo em foco numa janela com médias móveis, tendência, drawdown e comparações.",
+        )  # fmt: skip
+        self.detail_btn.clicked.connect(self._detail_focused)
+        for box in (self.log_box, self.candle_box, self.tr_box):
+            box.toggled.connect(self.redraw)
+        tools.addWidget(self.base)
+        for w in (self.log_box, self.candle_box, self.tr_box, self.detail_btn):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        tools.addWidget(self.periods)
+        cv.addLayout(tools)
+
+        # gráfico com eixo extra à direita para taxas (% a.a.)
+        self.plot = pg.PlotWidget(
+            axisItems=plotkit.new_plot_item(sessions=True, right=plotkit.PlainAxis("right"))
+        )
+        self.pi = self.plot.getPlotItem()
+        self.pi.showGrid(x=True, y=True, alpha=0.15)
+        self.legend = self.pi.addLegend(offset=(10, 10))
+        self.vb2 = pg.ViewBox()
+        self.pi.scene().addItem(self.vb2)
+        self.pi.getAxis("right").linkToView(self.vb2)
+        self.vb2.setXLink(self.pi)
+        self.pi.vb.sigResized.connect(self._sync_views)
+        self.pi.hideAxis("right")
+        cv.addWidget(self.plot, 1)
+        self.readout = QLabel(" ")
+        cv.addWidget(self.readout)
+        self.note = QLabel(" ")
+        self.note.setObjectName("muted")
+        self.note.setWordWrap(True)
+        cv.addWidget(self.note)
+        self.cross = plotkit.Crosshair(self.pi, self.readout)
+        split.addWidget(center)
+        split.setStretchFactor(1, 1)
+        split.setSizes([330, 900])
+        left.setMinimumWidth(300)
+        self.focused_key = ""
+        self._refresh_chips()
+        self.redraw()
+
+    # itens ---------------------------------------------------------------------------------
+    def add_key(self, key: str) -> None:
+        key = key.strip()
+        if not key:
+            return
+        self.focused_key = key
+        self.focused.emit(key)
+        if key in self.keys:
+            return
+        self.keys.append(key)
+        used = set(self.colors.values())
+        # cor própria deste gráfico (o mesmo ticker pode ter outra cor em outro gráfico)
+        self.colors[key] = next(
+            (c for c in PALETTE if c not in used), PALETTE[len(self.keys) % len(PALETTE)]
+        )
+        self.browser.set_active(set(self.keys))
+        self._refresh_chips()
+        if key not in self.items:
+            self._load(key)
+        else:
+            self.redraw()
+
+    def _load(self, key: str) -> None:
+        self._pending.add(key)
+        self.note.setText(f"Carregando {label_of(key)}…")
+        loader = self._loader
+
+        def task(_progress: Callable[[str], None]) -> Item:
+            return loader(key)
+
+        job = workers.Job(task)
+        job.signals.done.connect(lambda item, k=key: self._loaded(k, item))
+        job.signals.failed.connect(lambda msg, k=key: self._failed(k, msg))
+        workers.start(job)
+
+    def _loaded(self, key: str, item: object) -> None:
+        self._pending.discard(key)
+        if isinstance(item, Item):
+            self.items[key] = item
+            self.errors.pop(key, None)
+        self.redraw()
+
+    def _failed(self, key: str, message: str) -> None:
+        self._pending.discard(key)
+        self.errors[key] = message
+        self.redraw()
+
+    def remove_key(self, key: str) -> None:
+        if key in self.keys:
+            self.keys.remove(key)
+            self.colors.pop(key, None)
+            self.styles.pop(key, None)
+        self.browser.set_active(set(self.keys))
+        self._refresh_chips()
+        self.redraw()
+
+    def clear(self) -> None:
+        self.keys.clear()
+        self.colors.clear()
+        self.styles.clear()
+        self.browser.set_active(set())
+        self._refresh_chips()
+        self.redraw()
+
+    def _refresh_chips(self) -> None:
+        while self.chips_lay.count() > 1:
+            taken = self.chips_lay.takeAt(0)
+            w = taken.widget() if taken is not None else None
+            if w is not None:
+                w.deleteLater()
+        for key in self.keys:
+            label = self.items[key].label if key in self.items else label_of(key)
+            chip = Chip(key, label, self.colors[key], selected=key == self.focused_key)
+            chip.removed.connect(self.remove_key)
+            chip.clicked.connect(self._focus)
+            chip.detail.connect(self.configure_curve)
+            self.chips_lay.insertWidget(self.chips_lay.count() - 1, chip)
+        self.empty_hint.setVisible(not self.keys)
+        self.clear_btn.setEnabled(bool(self.keys))
+
+    def _focus(self, key: str) -> None:
+        self.focused_key = key
+        self.focused.emit(key)
+        self._refresh_chips()
+        self.setFocus()  # atalhos c / Shift+C
+
+    # cores e estilo ---------------------------------------------------------------------------
+    def cycle_color(self, step: int = 1) -> None:
+        """Tecla c (step=1) / Shift+C (step=-1): próxima/anterior cor da paleta no item selecionado."""
+        key = self.focused_key
+        if key not in self.keys:
+            return
+        cur = self.colors.get(key, PALETTE[0])
+        i = PALETTE.index(cur) if cur in PALETTE else -1
+        self.colors[key] = PALETTE[(i + step) % len(PALETTE)]
+        self._refresh_chips()
+        self.redraw()
+
+    def set_curve(self, key: str, color: str, width: float, style: str) -> None:
+        self.colors[key] = color
+        self.styles[key] = {"width": float(width), "style": style}
+        self._refresh_chips()
+        self.redraw()
+
+    def configure_curve(self, key: str) -> None:
+        """Duplo clique no item: cor, espessura e tipo de linha da curva neste gráfico."""
+        self._focus(key)
+        dlg = CurveDialog(
+            label_of(key), self.colors.get(key, PALETTE[0]), self.styles.get(key, {}), self
+        )
+        if dlg.exec():
+            self.set_curve(key, dlg.color, dlg.width_spin.value(), dlg.style_combo.currentData())
+
+    def _pen(self, key: str, *, dashed: bool = False) -> Any:
+        st = self.styles.get(key, {})
+        style = LINE_STYLES.get(
+            str(st.get("style", "dash" if dashed else "solid")), Qt.PenStyle.SolidLine
+        )
+        return pg.mkPen(self.colors[key], width=float(st.get("width", 1.5)), style=style)
+
+    def _browser_focus(self, key: str) -> None:
+        if key in self.keys:  # item da aba que já está no gráfico: c / Shift+C valem para ele
+            self.focused_key = key
+            self._refresh_chips()
+        self.focused.emit(key)
+
+    def _detail_focused(self) -> None:
+        key = (
+            self.focused_key
+            if self.focused_key in self.keys
+            else (self.keys[-1] if self.keys else "")
+        )
+        if key:
+            self.open_detail.emit(key)
+
+    # presets ------------------------------------------------------------------------------
+    def current_preset(self, name: str) -> Preset:
+        return Preset(
+            name, list(self.keys), self.periods.current(), self.base.mode,
+            self.log_box.isChecked(), self.candle_box.isChecked(), self.tr_box.isChecked(),
+            dict(self.colors), {k: dict(v) for k, v in self.styles.items()},
+        )  # fmt: skip
+
+    def _save_preset_dialog(self) -> None:
+        if not self.keys:
+            self.note.setText("Adicione ativos ao gráfico antes de salvar um preset.")
+            return
+        name, ok = QInputDialog.getText(self, "Salvar preset", "Nome do preset:")
+        if ok and name.strip():
+            self.save_preset(name.strip())
+
+    def save_preset(self, name: str) -> None:
+        self.presets = [p for p in self.presets if p.name != name] + [self.current_preset(name)]
+        self._presets_updated()
+
+    def delete_preset(self, name: str) -> None:
+        self.presets = [p for p in self.presets if p.name != name]
+        self._presets_updated()
+
+    def _presets_updated(self) -> None:
+        self.preset_box.set_presets([p.name for p in self.presets])
+        self.presets_changed.emit([p.__dict__.copy() for p in self.presets])
+
+    def load_preset(self, name: str) -> None:
+        preset = next((p for p in self.presets if p.name == name), None)
+        if preset is None:
+            return
+        for box, value in (
+            (self.log_box, preset.log),
+            (self.candle_box, preset.candles),
+            (self.tr_box, preset.total_return),
+        ):
+            box.blockSignals(True)
+            box.setChecked(value)
+            box.blockSignals(False)
+        self.base.set_mode(preset.base)
+        self.periods.select(preset.period)
+        self.clear()
+        for key in preset.keys:
+            self.add_key(key)
+        self.colors.update({k: c for k, c in preset.colors.items() if k in self.keys})
+        self.styles.update({k: dict(v) for k, v in preset.styles.items() if k in self.keys})
+        self._refresh_chips()
+        self.redraw()
+
+    # desenho ------------------------------------------------------------------------------
+    def _sync_views(self) -> None:
+        self.vb2.setGeometry(self.pi.vb.sceneBoundingRect())
+        self.vb2.linkedViewChanged(self.pi.vb, self.vb2.XAxis)
+
+    def _close_of(self, item: Item) -> pd.Series:
+        if self.tr_box.isChecked() and item.total_return is not None:
+            return item.total_return
+        return item.close
+
+    def redraw(self) -> None:
+        if not shiboken6.isValid(self.pi) or not shiboken6.isValid(self.pi.vb):
+            return  # widget fechado antes de um carregamento terminar
+        self.pi.clear()
+        self.vb2.clear()
+        self.legend.clear()
+        self.cross.set_series({})
+        ready = [k for k in self.keys if k in self.items]
+        problems = [f"{label_of(k)}: {self.errors[k]}" for k in self.keys if k in self.errors]
+        loading = [label_of(k) for k in self.keys if k in self._pending]
+        if not ready:
+            self.pi.hideAxis("right")
+            self.note.setText(
+                " · ".join(problems)
+                or ("Carregando " + ", ".join(loading) + "…" if loading else " ")
+            )
+            return
+        items = {k: self.items[k] for k in ready}
+        end = max(i.close.index[-1] for i in items.values())
+        levels = [k for k in ready if not items[k].is_rate]
+        rates = [k for k in ready if items[k].is_rate]
+        mode = self.base.mode
+        if len(levels) > 1 and mode == plotkit.BASE_NONE:
+            mode = plotkit.BASE_PERIOD  # vários preços: precisa de base comum
+        candle_key = levels[0] if (len(levels) == 1 and self.candle_box.isChecked()
+                                   and items[levels[0]].ohlc is not None and not self.tr_box.isChecked()) else None  # fmt: skip
+        log = self.log_box.isChecked()
+        # 1) séries recortadas e na base escolhida
+        lines: list[tuple[str, pd.Series, bool]] = []  # (chave, série, é taxa)
+        scales: dict[str, float] = {}
+        for k in levels:
+            full = self._close_of(items[k])
+            s = plotkit.clip_period(full, self.periods.days, end)
+            if s.empty:
+                continue
+            scale = 1.0
+            if mode == plotkit.BASE_PERIOD:
+                scale = 100.0 / float(s.iloc[0])
+            elif mode == plotkit.BASE_SERIES:
+                scale = 100.0 / float(full.iloc[0])
+            scales[k] = scale
+            lines.append((k, s * scale, False))
+            if log and not bool((s > 0).all()):
+                log = False
+        for k in rates:
+            s = plotkit.clip_period(items[k].close, self.periods.days, end)
+            if not s.empty:
+                lines.append((k, s, True))
+        if not lines:
+            self.note.setText("Sem dados no período escolhido.")
+            return
+        # 2) eixo de pregões: união das datas dos itens (sem fins de semana/feriados vazios);
+        #    item sem pregão num dia repete o último valor (como as comparações do TradingView)
+        dates = pd.DatetimeIndex(sorted(set().union(*(s.index for _k, s, _r in lines))))
+        axis = self.pi.getAxis("bottom")
+        if isinstance(axis, plotkit.SessionAxis):
+            axis.set_dates(dates)
+        on_right = bool(levels)
+        drawn: dict[str, tuple[pd.Series, str]] = {}
+        for k, s, is_rate in lines:
+            aligned = s.reindex(dates).ffill()
+            aligned = aligned[(aligned.index >= s.index[0]) & (aligned.index <= s.index[-1])]
+            x = plotkit.positions(pd.DatetimeIndex(aligned.index), dates)
+            color = self.colors[k]
+            if not is_rate:
+                label = items[k].label
+                if k == candle_key and not log:
+                    o = items[k].ohlc
+                    assert o is not None
+                    o = o.reindex(s.index)
+                    sc = scales[k]
+                    self.pi.addItem(CandlestickItem(
+                        plotkit.positions(pd.DatetimeIndex(s.index), dates), o["open"].to_numpy() * sc,
+                        o["high"].to_numpy() * sc, o["low"].to_numpy() * sc, s.to_numpy(), 1.0,
+                    ))  # fmt: skip
+                    self.legend.addItem(pg.PlotDataItem(pen=pg.mkPen(color)), label)
+                else:
+                    self.pi.plot(x, aligned.to_numpy(), pen=self._pen(k), name=label)
+            else:
+                style = Qt.PenStyle.DashLine if on_right else Qt.PenStyle.SolidLine
+                curve = pg.PlotDataItem(
+                    x, aligned.to_numpy(), pen=pg.mkPen(color, width=1.5, style=style)
+                )
+                label = items[k].label + (" (% · eixo dir.)" if on_right else " (%)")
+                (self.vb2 if on_right else self.pi).addItem(curve)
+                self.legend.addItem(curve, label)
+            drawn[label] = (s, color)
+        self.pi.setLogMode(y=log)
+        if on_right and rates:
+            self.pi.showAxis("right")
+            self.vb2.enableAutoRange()
+            self._sync_views()
+        else:
+            self.pi.hideAxis("right")
+        self.cross.set_series(drawn)
+        self.cross.attach()
+        self.pi.enableAutoRange()
+        first = min((s.index[0] for s, _ in drawn.values()), default=end)
+        parts = [f"{first:%d/%m/%Y} a {end:%d/%m/%Y}"]
+        if levels and mode != plotkit.BASE_NONE:
+            parts.append(
+                "preços e índices em " + plotkit.base_description(mode, first).split(" (")[0]
+            )
+        if rates and levels:
+            parts.append("taxas (tracejadas) no eixo da direita, em %")
+        if self.tr_box.isChecked():
+            with_tr = [items[k].label for k in levels if items[k].total_return is not None]
+            parts.append(
+                "retorno total: "
+                + (", ".join(with_tr) if with_tr else "nenhum ativo com proventos na base")
+            )
+        parts += problems
+        if loading:
+            parts.append("carregando " + ", ".join(loading) + "…")
+        self.note.setText(" · ".join(parts))
+        self._refresh_chip_labels(items)
+
+    def _refresh_chip_labels(self, items: dict[str, Item]) -> None:
+        for i in range(self.chips_lay.count() - 1):
+            layout_item = self.chips_lay.itemAt(i)
+            chip = layout_item.widget() if layout_item is not None else None
+            if isinstance(chip, Chip) and chip.key in items:
+                chip.name.setText(items[chip.key].label)
+
+
+def describe_items(keys: list[str]) -> str:
+    """Texto curto com os itens (para títulos e testes)."""
+    return ", ".join(label_of(k) for k in keys)
+
+
+__all__ = ["ChartWorkspace", "Preset", "browser_tabs", "describe_items", "np"]

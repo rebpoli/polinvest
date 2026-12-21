@@ -292,6 +292,10 @@ def b3_live_symbol(key: str, hist: History) -> str | None:
 
     ind = INDICATORS.get(key)
     if ind is not None and ind.provider == "b3":
+        # histórico substituto (ex.: ETF de renda fixa mostrado pelo índice que replica): o preço
+        # ao vivo do ETF está em outra escala e não pode ser emendado
+        if hist.spec.provider == "local" and hist.spec.symbol not in (key, ind.symbol):
+            return None
         return ind.symbol
     if hist.spec.provider == "b3":
         return key
@@ -316,6 +320,9 @@ def with_live_today(key: str, hist: History, fetch: LiveFetch | None = None) -> 
     today = fetch(symbol)
     if today is None or today.empty or today.index[-1] <= hist.frame.index[-1]:
         return hist
+    jump = float(today["close"].iloc[-1]) / float(hist.frame["close"].iloc[-1])
+    if not 0.5 < jump < 2.0:
+        return hist  # escala incompatível com a série: melhor não emendar
     frame = pd.concat([hist.frame, today[hist.frame.columns.intersection(today.columns)]])
     tr = hist.total_return
     if tr is not None:

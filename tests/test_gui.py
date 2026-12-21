@@ -12,7 +12,6 @@ from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
 from polinvest.data.update import UpdateResult
 from polinvest.gui.main_window import MainWindow
-from polinvest.gui.pages import PAGES
 from polinvest.quotes import Quote
 from polinvest.quotes.model import unavailable
 from polinvest.settings import Settings
@@ -37,11 +36,13 @@ def make(qtbot: QtBot) -> MainWindow:
     return w
 
 
-def test_navigation_has_all_pages(qtbot: QtBot) -> None:
+def test_sessions_in_top_bar(qtbot: QtBot) -> None:
     w = make(qtbot)
-    assert w.nav.count() == len(PAGES) == w.stack.count()
-    w.nav.setCurrentRow(3)
-    assert w.stack.currentIndex() == 3
+    assert w.session == "chart"  # sessão padrão
+    assert [k for k, _l, _w in w.sessions][:3] == ["overview", "chart", "data"]
+    w.set_session("data")
+    assert w.stack.currentWidget() is w.data_page
+    assert w.session_actions["data"].isChecked()
 
 
 def test_market_panel_refresh_shows_values(qtbot: QtBot) -> None:

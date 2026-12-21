@@ -308,7 +308,8 @@ def test_live_today_candle_appended_without_storing() -> None:
     day, o, h, low, c = parse_b3_today(payload)  # type: ignore[misc]
     assert low <= o <= h and low <= c <= h
     idx = pd.DatetimeIndex([pd.Timestamp(day) - pd.Timedelta(days=3)])
-    base = pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]}, index=idx)
+    v = c * 0.99
+    base = pd.DataFrame({"open": [v], "high": [v], "low": [v], "close": [v]}, index=idx)
     hist = History(HistorySpec("PETR4", "PETR4", "b3", "PETR4.SA", "BRL", True), base, "x")
     today = pd.DataFrame(
         {"open": [o], "high": [h], "low": [low], "close": [c]}, index=pd.DatetimeIndex([day])
@@ -320,3 +321,22 @@ def test_live_today_candle_appended_without_storing() -> None:
     # fora da B3 (ex.: Bitstamp): não consulta
     btc = History(HistorySpec("BTCUSD", "BTC", "bitstamp", "btcusd", "USD", True), base, "x")
     assert with_live_today("BTCUSD", btc, fetch=lambda _s: 1 / 0).frame is base  # type: ignore[arg-type,return-value]
+
+
+def test_live_today_not_spliced_into_substitute_series() -> None:
+    from polinvest.market.history import History, HistorySpec, with_live_today
+
+    idx = pd.DatetimeIndex([pd.Timestamp("2026-12-18")])
+    index_frame = pd.DataFrame(
+        {"open": [12274.0], "high": [12274.0], "low": [12274.0], "close": [12274.0]}, index=idx
+    )
+    # B5P211 sem COTAHIST: histórico do índice IMAB5 (outra escala)
+    hist = History(
+        HistorySpec("B5P211", "B5P211", "local", "IMAB5", "BRL", False), index_frame, "x"
+    )
+    today = pd.DataFrame({"open": [120.0], "high": [121.0], "low": [119.0], "close": [120.5]},
+                         index=pd.DatetimeIndex([pd.Timestamp("2026-12-21")]))  # fmt: skip
+    assert with_live_today("B5P211", hist, fetch=lambda _s: today).frame is index_frame
+    # escala incompatível também é recusada mesmo num ativo da B3
+    b3 = History(HistorySpec("XPTO3", "XPTO3", "b3", "XPTO3.SA", "BRL", True), index_frame, "x")
+    assert len(with_live_today("XPTO3", b3, fetch=lambda _s: today).frame) == 1

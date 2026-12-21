@@ -52,3 +52,12 @@ def ordered(series_ids: list[str]) -> list[tuple[SeriesGroup, list[str]]]:
     if rest:
         out.append((OTHER, rest))
     return [(g, ids) for g, ids in out if ids]
+
+
+def is_advanced(series_id: str) -> bool:
+    """Séries só do modo avançado: variantes técnicas, como o prazo constante (_CM)."""
+    return series_id.endswith("_CM")
+
+
+def visible(series_ids: list[str], advanced: bool) -> list[str]:
+    return [s for s in series_ids if advanced or not is_advanced(s)]

@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QCompleter,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMainWindow,
     QSizePolicy,
     QSplitter,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
+from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
 from polinvest.gui import icons
 from polinvest.gui.chart import ChartWindow
@@ -28,7 +28,9 @@ from polinvest.gui.curve import CurveWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
 from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
+from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.gui.workspace import ChartWorkspace
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
@@ -66,20 +68,30 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Polinvest {__version__}")
         self.resize(1280, 780)
 
-        self._build_toolbar()
         self._db_path = db_path
-
-        self.nav = QListWidget()
-        self.nav.setObjectName("nav")
-        self.nav.setFixedWidth(190)
-        self.stack = QStackedWidget()
         self.data_page = DataPage(db_path, updater=updater)
         self.data_page.data_changed.connect(self._on_data_changed)
-        for spec in PAGES:
-            self.nav.addItem(spec.nav)
-            self.stack.addWidget(self.data_page if spec.key == "data" else InfoPage(spec))
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
-        self.nav.setCurrentRow(0)
+        self.workspace = ChartWorkspace(
+            db_path,
+            presets=self.settings.chart_presets,
+            enable_yahoo=lambda: self.settings.enable_yahoo,
+        )
+        self.overview = OverviewPage(db_path, enable_yahoo=lambda: self.settings.enable_yahoo)
+        pages = {p.key: p for p in PAGES}
+        # sessões (barra superior): o que aparece na área principal
+        self.sessions: list[tuple[str, str, QWidget]] = [
+            ("overview", "Overview", self.overview),
+            ("chart", "Gráfico", self.workspace),
+            ("data", "Dados", self.data_page),
+            *[
+                (k, pages[k].nav, InfoPage(pages[k]))
+                for k in ("simulator", "synthetic", "profile", "optimizer", "portfolio")
+            ],
+        ]
+        self.stack = QStackedWidget()
+        for _key, _label, widget in self.sessions:
+            self.stack.addWidget(widget)
+        self._build_toolbar()
 
         self.market = MarketPanel(
             self.settings.panel_keys or DEFAULT_PANEL,
@@ -103,17 +115,25 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self._tip_filter)
 
+        self.market.add_to_chart.connect(self.add_to_chart)
+        self.workspace.focused.connect(self.info.show_key)
+        self.workspace.open_detail.connect(self.open_chart)
+        self.workspace.presets_changed.connect(self._on_presets)
+        self.overview.open_in_chart.connect(self.add_to_chart)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(self.nav)
         splitter.addWidget(self.stack)
         splitter.addWidget(self.market)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([190, 760, 330])
-        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(0, 1)
+        splitter.setSizes([1000, 320])
+        splitter.setCollapsible(0, False)
         self.setCentralWidget(splitter)
 
         self._build_view_bar()
         self._on_data_changed()
+        self.set_advanced(self.settings.advanced)
+        known = {k for k, _l, _w in self.sessions}
+        self.set_session(self.settings.session if self.settings.session in known else "chart")
         if auto_refresh and self.settings.auto_update and self._needs_daily_update():
             # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela
             QTimer.singleShot(1500, self._auto_update)
@@ -127,6 +147,19 @@ class MainWindow(QMainWindow):
         brand = QLabel("  Polinvest  ")
         brand.setStyleSheet("font-weight: 700; font-size: 12pt;")
         bar.addWidget(brand)
+        bar.addSeparator()
+
+        self.session_actions: dict[str, QAction] = {}
+        sgroup = QActionGroup(self)
+        for key, label, _w in self.sessions:
+            act = bar.addAction(label)
+            act.setCheckable(True)
+            sgroup.addAction(act)
+            act.triggered.connect(lambda _c=False, k=key: self.set_session(k))
+            self.session_actions[key] = act
+            btn = bar.widgetForAction(act)
+            if btn is not None:
+                btn.setObjectName("sessionButton")
         bar.addSeparator()
 
         bar.addWidget(QLabel("Moeda:"))
@@ -151,6 +184,18 @@ class MainWindow(QMainWindow):
         self.snapshot_label = QLabel("")
         self.snapshot_label.setObjectName("muted")
         bar.addWidget(self.snapshot_label)
+        self.advanced_action = QAction(icons.icon("gear"), "", self)
+        self.advanced_action.setCheckable(True)
+        self.advanced_action.setChecked(self.settings.advanced)
+        self.advanced_action.setToolTip(
+            icons.tip(
+                "Modo avançado",
+                "Mostra séries técnicas, como as curvas de prazo constante (BR10Y_CM e similares), "
+                "nas abas do gráfico e na tela Dados.",
+            )
+        )
+        self.advanced_action.toggled.connect(self.set_advanced)
+        bar.addAction(self.advanced_action)
 
     def _build_view_bar(self) -> None:
         """Barra "Exibir": liga/desliga painéis e ajudas da janela principal."""
@@ -206,11 +251,12 @@ class MainWindow(QMainWindow):
         bar.addWidget(QLabel("  Abrir ativo: "))
         self.ticker_edit = QLineEdit()
         self.ticker_edit.setPlaceholderText("PETR4, HGLG11, IBOV…")
+        self.ticker_edit.setToolTip("Adiciona ao gráfico (sessão Gráfico)")
         self.ticker_edit.setFixedWidth(170)
         self.ticker_edit.setToolTip(
             icons.tip(
-                "Abrir gráfico de qualquer ativo",
-                "Ações, FIIs, ETFs e BDRs da B3 (base COTAHIST) e os indicadores do painel. "
+                "Adicionar qualquer ativo ao gráfico",
+                "Ações, FIIs, ETFs e BDRs da B3 (base COTAHIST), séries da base e indicadores do painel. "
                 "Digite o código e tecle Enter.",
             )
         )
@@ -260,6 +306,7 @@ class MainWindow(QMainWindow):
             return
         self._b3_tickers = set(tickers)
         self._completer_model.setStringList(sorted(set(HISTORY) | self._b3_tickers))
+        self.workspace.browser.set_tickers(sorted(self._b3_tickers))
 
     def _open_typed_ticker(self) -> None:
         key = self.ticker_edit.text().strip().upper()
@@ -267,14 +314,49 @@ class MainWindow(QMainWindow):
             return
         if key not in HISTORY and key not in self._b3_tickers:
             self._load_tickers()  # pode ter chegado dado novo
-        if key in HISTORY or key in self._b3_tickers:
+        if key in HISTORY or key in self._b3_tickers or key in SERIES:
             self.ticker_edit.clear()
-            self.open_chart(key)
+            self.add_to_chart(key)
         else:
             self.statusBar().showMessage(
                 f"{key}: ativo não encontrado na base (COTAHIST dos últimos 2 anos) nem no catálogo.",
                 6000,
             )
+
+    # sessões --------------------------------------------------------------------------------
+    def set_session(self, key: str) -> None:
+        idx = next(i for i, (k, _l, _w) in enumerate(self.sessions) if k == key)
+        self.stack.setCurrentIndex(idx)
+        self.session_actions[key].setChecked(True)
+        self.market.set_add_mode(key == "chart", set(HISTORY) | self._b3_tickers)
+        if key == "overview" and self.overview.data is None:
+            self.overview.refresh()
+        if self.settings.session != key:
+            self.settings.session = key
+            self._save()
+
+    @property
+    def session(self) -> str:
+        return self.sessions[self.stack.currentIndex()][0]
+
+    def add_to_chart(self, key: str) -> None:
+        """Adiciona ao gráfico da sessão Gráfico (e vai para ela)."""
+        if self.session != "chart":
+            self.set_session("chart")
+        self.workspace.add_key(key)
+
+    def set_advanced(self, on: bool) -> None:
+        if self.advanced_action.isChecked() != on:
+            self.advanced_action.setChecked(on)
+        self.data_page.set_advanced(on)
+        self.workspace.browser.set_advanced(on)
+        if self.settings.advanced != on:
+            self.settings.advanced = on
+            self._save()
+
+    def _on_presets(self, presets: list[dict[str, object]]) -> None:
+        self.settings.chart_presets = presets
+        self._save()
 
     def open_chart(self, key: str) -> ChartWindow | None:
         self.info.show_key(key)

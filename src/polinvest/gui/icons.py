@@ -20,6 +20,14 @@ DISABLED = "#545d68"
 
 # Só o conteúdo interno do <svg>; traço em "C" (substituído pela cor).
 PATHS: dict[str, str] = {
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "gear": '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1'
+    'M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+    "minus": '<path d="M5 12h14"/>',
+    "clear": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+    "save": '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h8M8 21v-7h8v7"/>',
+    "grid": '<rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/>'
+    '<rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/>',
     "refresh": '<path d="M20 11a8 8 0 0 0-14.6-4.5L3 9"/><path d="M3 4v5h5"/>'
     '<path d="M4 13a8 8 0 0 0 14.6 4.5L21 15"/><path d="M21 20v-5h-5"/>',
     "detach": '<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M10 14 21 3"/>'

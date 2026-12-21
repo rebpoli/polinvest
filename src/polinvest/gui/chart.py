@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
+import shiboken6
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QPainter, QPicture
 from PySide6.QtWidgets import (
@@ -28,7 +29,6 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
-from polinvest.data.transforms import epoch_seconds
 from polinvest.data.update import update_all
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.market import indicators as ind
@@ -291,12 +291,14 @@ class ChartWindow(QWidget):
 
         pg.setConfigOptions(antialias=True, background="#16191d", foreground="#c9d1d9")
         self.glw = pg.GraphicsLayoutWidget()
-        self.plot = self.glw.addPlot(row=0, col=0, axisItems=plotkit.new_plot_item())
+        self.plot = self.glw.addPlot(row=0, col=0, axisItems=plotkit.new_plot_item(sessions=True))
         self.plot.showGrid(x=True, y=True, alpha=0.15)
         self.plot.setMouseEnabled(x=True, y=False)
         self.plot.getViewBox().setAutoVisible(y=True)
         self.plot.addLegend(offset=(10, 10))
-        self.dd_plot = self.glw.addPlot(row=1, col=0, axisItems=plotkit.new_plot_item())
+        self.dd_plot = self.glw.addPlot(
+            row=1, col=0, axisItems=plotkit.new_plot_item(sessions=True)
+        )
         self.dd_plot.setXLink(self.plot)
         self.dd_plot.setMouseEnabled(x=True, y=False)
         self.dd_plot.setMaximumHeight(140)
@@ -550,6 +552,8 @@ class ChartWindow(QWidget):
         return [k for k, a in self.cmp_actions.items() if a.isChecked() and k in self.refs]
 
     def redraw(self) -> None:
+        if not shiboken6.isValid(self.plot) or not shiboken6.isValid(self.plot.getViewBox()):
+            return  # janela fechada antes de um carregamento em segundo plano terminar
         if self.history is None or self.history.frame.empty:
             if self.history is not None:
                 self.footer.setText("Série vazia.")
@@ -589,14 +593,19 @@ class ChartWindow(QWidget):
         base_value = close.iloc[0] if mode == plotkit.BASE_PERIOD else full_first.iloc[0]
         scale = 100.0 / base_value if normalize else 1.0
         self._base_desc = plotkit.base_description(mode, base_date)
-        x = epoch_seconds(df.index)
+        # eixo de pregões (como TradingView): uma posição por barra, sem fins de semana/feriados
+        x = np.arange(len(df), dtype=float)
+        for plot in (self.plot, self.dd_plot):
+            axis = plot.getAxis("bottom")
+            if isinstance(axis, plotkit.SessionAxis):
+                axis.set_dates(df.index)
         log = self.log_box.isChecked() and bool((close > 0).all())
         self.plot.setLogMode(y=log)
         self._drawn: dict[str, tuple[pd.Series, str]] = {}
         self._df = df * scale if normalize else df
 
         if self.mode.currentText() == "Candles" and self.history.has_ohlc and not log:
-            width = {"D": DAY, "W": 7 * DAY, "M": 30 * DAY}[interval]
+            width = 1.0  # uma barra
             self.plot.addItem(
                 CandlestickItem(
                     x,
@@ -631,7 +640,7 @@ class ChartWindow(QWidget):
             if not fit.empty:
                 label = f"Tendência ({fmt.num(growth, 1)}% a.a.)"
                 self.plot.plot(
-                    epoch_seconds(fit.index),
+                    plotkit.positions(pd.DatetimeIndex(fit.index), df.index),
                     fit.to_numpy(),
                     pen=pg.mkPen("#8b949e", width=1, style=Qt.PenStyle.DashLine),
                     name=label,
@@ -643,14 +652,16 @@ class ChartWindow(QWidget):
             # ancora a referência no valor da série principal na primeira data exibida
             anchor = float(close.iloc[0] * scale)
             rb = ind.rebase(ref.series, start, base=anchor)
-            if interval != "D":
-                rb = rb.reindex(df.index, method="ffill")
-            rb = rb.dropna()
+            # alinha aos pregões do ativo principal (repete o último valor quando falta o dia)
+            rb = rb.reindex(rb.index.union(df.index)).ffill().reindex(df.index).dropna()
             label = (
                 ref.label if k != "REF_IPCA_PLUS" else f"IPCA + {fmt.num(self.spread.value(), 1)}%"
             )
             self.plot.plot(
-                epoch_seconds(rb.index), rb.to_numpy(), pen=pg.mkPen(color, width=1.3), name=label
+                plotkit.positions(pd.DatetimeIndex(rb.index), df.index),
+                rb.to_numpy(),
+                pen=pg.mkPen(color, width=1.3),
+                name=label,
             )
             self._drawn[label] = (rb, color)
 

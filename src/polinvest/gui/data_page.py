@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest.data.catalog import SERIES
-from polinvest.data.groups import ordered
+from polinvest.data.groups import is_advanced, ordered
 from polinvest.data.store import DataStore, DataStoreBusy, SeriesStatus
 from polinvest.data.transforms import accumulate, epoch_seconds
 from polinvest.data.update import UpdateResult, update_all
@@ -213,7 +213,11 @@ class DataPage(QWidget):
             self.progress.setText(f"{exc}. Nova tentativa em 10 s…")
             QTimer.singleShot(10_000, self.reload)
             return
-        by_id = {st.series_id: st for st in self._statuses}
+        by_id = {
+            st.series_id: st
+            for st in self._statuses
+            if self.advanced or not is_advanced(st.series_id)
+        }
         groups = ordered(list(by_id))
         self.table.clearSpans()
         self.table.setRowCount(sum(len(ids) + 1 for _g, ids in groups))
@@ -357,6 +361,12 @@ class DataPage(QWidget):
             if item and item.text() in SERIES:
                 out.append(item.text())
         return out
+
+    advanced = False
+
+    def set_advanced(self, on: bool) -> None:
+        self.advanced = on
+        self.reload()
 
     def row_of(self, series_id: str) -> int:
         for r in range(self.table.rowCount()):

@@ -106,9 +106,96 @@ class PlainAxis(pg.AxisItem):  # type: ignore[misc]
         return [plain_number(10 ** float(v) * scale) for v in values]
 
 
-def new_plot_item(**kwargs: object) -> dict[str, object]:
-    """axisItems padrão: datas embaixo, números comuns à esquerda."""
-    return {"bottom": pg.DateAxisItem(), "left": PlainAxis("left"), **kwargs}
+MONTHS_PT = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+
+# níveis de marcação do eixo de pregões, do mais fino ao mais grosso: (tipo, passo)
+_LEVELS = [("D", 1), ("D", 2), ("W", 1), ("W", 2), ("M", 1), ("M", 2), ("M", 3), ("M", 6),
+           ("Y", 1), ("Y", 2), ("Y", 5), ("Y", 10), ("Y", 20)]  # fmt: skip
+
+
+def session_ticks(
+    dates: pd.DatetimeIndex, lo: int, hi: int, max_ticks: int
+) -> tuple[str, list[int]]:
+    """Posições (índices de barra) das marcas entre lo e hi, em fronteiras de dia/semana/mês/ano."""
+    d = dates[lo : hi + 1]
+    if len(d) < 2:
+        return "D", list(range(lo, hi + 1))
+    years = np.asarray(d.year)
+    months = years * 12 + np.asarray(d.month) - 1
+    weeks = np.asarray(d.isocalendar().week) + years * 53
+    for kind, step in _LEVELS:
+        if kind == "D":
+            pos = list(range(lo, hi + 1, step))
+        else:
+            key = {"W": weeks, "M": months, "Y": years}[kind]
+            change = np.flatnonzero(np.diff(key) != 0) + 1
+            if kind == "M":
+                change = change[(months[change] % step) == 0]
+            elif kind == "Y":
+                change = change[(years[change] % step) == 0]
+            elif step > 1:
+                change = change[::step]
+            pos = [lo + int(i) for i in change]
+        if len(pos) <= max_ticks:
+            return kind, pos
+    return "Y", []
+
+
+class SessionAxis(pg.AxisItem):  # type: ignore[misc]
+    """Eixo de pregões (como TradingView): x = posição da barra; sem buracos em fins de
+    semana e feriados. Os rótulos são as datas das barras."""
+
+    def __init__(self, orientation: str = "bottom", **kwargs: object) -> None:
+        super().__init__(orientation, **kwargs)
+        self.dates = pd.DatetimeIndex([])
+        self._kind = "D"
+
+    def set_dates(self, dates: pd.DatetimeIndex) -> None:
+        self.dates = pd.DatetimeIndex(dates)
+        self.picture = None
+        self.update()
+
+    def tickValues(
+        self, minVal: float, maxVal: float, size: float
+    ) -> list[tuple[float, list[float]]]:
+        n = len(self.dates)
+        lo, hi = max(0, math.ceil(minVal)), min(n - 1, math.floor(maxVal))
+        if n == 0 or hi <= lo:
+            return []
+        self._kind, pos = session_ticks(self.dates, lo, hi, max(2, int(size / 85)))
+        return [(1.0, [float(p) for p in pos])]
+
+    def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
+        out = []
+        for v in values:
+            i = round(v)
+            if not 0 <= i < len(self.dates):
+                out.append("")
+                continue
+            d = self.dates[i]
+            if self._kind == "Y":
+                out.append(f"{d.year}")
+            elif self._kind == "M":
+                out.append(f"{MONTHS_PT[d.month - 1]}/{d:%y}" if d.month != 1 else f"{d.year}")
+            else:
+                out.append(
+                    f"{d:%d/%m}"
+                    if not (d.month == 1 and d.day <= 7 and self._kind == "W")
+                    else f"{d:%d/%m/%y}"
+                )
+        return out
+
+
+def positions(index: pd.DatetimeIndex, dates: pd.DatetimeIndex) -> np.ndarray:
+    """Posição de cada data no eixo de pregões (NaN se a data não é barra)."""
+    idx = dates.get_indexer(index)
+    return np.where(idx >= 0, idx, np.nan).astype(float)
+
+
+def new_plot_item(*, sessions: bool = False, **kwargs: object) -> dict[str, object]:
+    """axisItems padrão: datas embaixo (tempo de calendário, ou pregões), números à esquerda."""
+    bottom = SessionAxis("bottom") if sessions else pg.DateAxisItem()
+    return {"bottom": bottom, "left": PlainAxis("left"), **kwargs}
 
 
 class Crosshair:
@@ -165,10 +252,16 @@ class Crosshair:
         self.vline.setPos(pt.x())
         self.hline.setPos(pt.y())
         y = 10 ** pt.y() if self.plot.getAxis("left").logMode else pt.y()
-        try:
-            when = pd.Timestamp(int(pt.x()), unit="s")
-        except (ValueError, OverflowError):
-            return
+        axis = self.plot.getAxis("bottom")
+        if isinstance(axis, SessionAxis):
+            if len(axis.dates) == 0:
+                return
+            when = axis.dates[int(min(max(round(pt.x()), 0), len(axis.dates) - 1))]
+        else:
+            try:
+                when = pd.Timestamp(int(pt.x()), unit="s")
+            except (ValueError, OverflowError):
+                return
         self.readout.setText(self.text_at(when, y))
 
 

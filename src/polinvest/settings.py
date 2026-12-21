@@ -34,6 +34,9 @@ class Settings:
     show_tips: bool = True  # dicas em pop-up ao passar o mouse
     auto_update: bool = True  # atualiza a base diária em segundo plano ao abrir o app
     last_auto_update: str = ""  # ISO 8601 da última atualização automática
+    advanced: bool = False  # modo avançado: mostra séries técnicas (ex.: prazo constante _CM)
+    session: str = "chart"  # sessão aberta por último
+    chart_presets: list[dict[str, object]] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:

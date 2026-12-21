@@ -51,6 +51,7 @@ class _FetchJob(QRunnable):
 
 class QuoteRow(QFrame):
     clicked = Signal(str)
+    add_requested = Signal(str)
 
     def __init__(self, key: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,6 +90,13 @@ class QuoteRow(QFrame):
         grid.addWidget(self.info, 1, 0)
         grid.addWidget(self.change, 1, 1)
         grid.addWidget(self.spark, 0, 2, 2, 1)
+        self.plus = QToolButton()
+        self.plus.setIcon(icons.icon("plus"))
+        self.plus.setAutoRaise(True)
+        self.plus.setToolTip(icons.tip("Adicionar ao gráfico", ind.label))
+        self.plus.clicked.connect(lambda: self.add_requested.emit(self.key))
+        self.plus.setVisible(False)
+        grid.addWidget(self.plus, 0, 3, 2, 1)
         grid.setColumnStretch(0, 1)
 
         self.last_ok: Quote | None = None
@@ -191,6 +199,7 @@ class MarketPanel(QFrame):
     yahoo_toggled = Signal(bool)
     open_chart = Signal(str)
     open_curve = Signal()
+    add_to_chart = Signal(str)  # botão + (sessão Gráfico ativa)
 
     def __init__(
         self,
@@ -256,6 +265,7 @@ class MarketPanel(QFrame):
                 rows.addWidget(gheader)
             row = QuoteRow(k)
             row.clicked.connect(self._row_clicked)
+            row.add_requested.connect(self.add_to_chart.emit)
             self.rows[k] = row
             self._group_rows[group].append(row)
             rows.addWidget(row)
@@ -329,6 +339,11 @@ class MarketPanel(QFrame):
         if self.timer.isActive():
             text += f" · próxima em {max(0, self.timer.remainingTime()) // 1000}s"
         self.status.setText(text)
+
+    def set_add_mode(self, on: bool, addable: set[str] | None = None) -> None:
+        """Mostra o + ao lado dos tickers que podem ir para o gráfico."""
+        for key, row in self.rows.items():
+            row.plus.setVisible(on and (addable is None or key in addable))
 
     def _row_clicked(self, key: str) -> None:
         if INDICATORS[key].provider == "di1c":

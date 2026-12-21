@@ -72,6 +72,12 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   - Eventos grandes listados só valem se o preço confirmar (ITUB 2011: "grupamento 100:1" que não mudou a cotação).
   - `polinvest data check-b3`: saltos suspeitos que restam após o ajuste (top-150 líquidos: 16 desde 2010, casos reais).
   - Pendente: proventos anteriores à 1ª coleta (fonte com histórico longo; hoje só via Yahoo opcional).
+- [x] **Interface em sessões** (21/12/2026):
+  - Barra superior: Overview, Gráfico, Dados, Simulador…; engrenagem do modo avançado (séries _CM).
+  - **Gráfico**: abas Índices, Brasil, Mundo e Séries com +/−, busca de qualquer ativo da B3, presets nomeados (+/−), Limpar, base 100, log, candles, proventos, taxas no eixo da direita. Cores por gráfico: `c`/`Shift+C` e duplo clique (cor, espessura, linha).
+  - Eixo de pregões (como TradingView): sem fins de semana e feriados vazios.
+  - **Overview**: quadros dos índices, retornos por horizonte (dia a 5 anos) como mapa de calor e mapa das 40 ações mais negociadas.
+  - Pregão de hoje ao vivo (B3) nos gráficos e na Overview, provisório e sem gravar na base.
 - [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).
 - [ ] **F1.6** Séries derivadas por classe de ativo + snapshots.
