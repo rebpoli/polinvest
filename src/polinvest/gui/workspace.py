@@ -51,6 +51,7 @@ from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.chart import CandlestickItem
 from polinvest.gui.flow import FlowLayout
+from polinvest.market import indicators as ind
 from polinvest.market.history import HISTORY
 from polinvest.market.items import Item, load_item
 from polinvest.quotes.catalog import INDICATORS
@@ -398,6 +399,9 @@ class CurveDialog(QDialog):
             self._set(c.name())
 
 
+INTERVALS = {"Auto": "", "Diário": "D", "Semanal": "W", "Mensal": "M"}
+
+
 @dataclass
 class Preset:
     name: str
@@ -409,6 +413,7 @@ class Preset:
     total_return: bool = False
     colors: dict[str, str] = field(default_factory=dict)
     styles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    interval: str = "Auto"  # Auto | Diário | Semanal | Mensal
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Preset:
@@ -521,9 +526,19 @@ class ChartWorkspace(QWidget):
         )
         self.candle_box = icons.toggle(
             "Candles", "candles", "Candles",
-            "Com um único ativo que tenha abertura/máxima/mínima, desenha candles diários.",
+            "Com um único ativo que tenha abertura/máxima/mínima, desenha candles no intervalo escolhido.",
         )  # fmt: skip
         self.candle_box.setChecked(True)
+        self.interval = QComboBox()
+        for name in INTERVALS:
+            self.interval.addItem(icons.icon("calendar"), name)
+        self.interval.setToolTip(
+            icons.tip(
+                "Intervalo de cada candle (e ponto das linhas)",
+                "Auto escolhe pelo período: diário até 2 anos, semanal até 10 anos e mensal acima disso.",
+            )
+        )
+        self.interval.currentIndexChanged.connect(self.redraw)
         self.tr_box = icons.toggle(
             "Proventos", "accum", "Retorno total",
             "Ativos da B3 com proventos conhecidos entram com dividendos e JCP reinvestidos.",
@@ -542,6 +557,7 @@ class ChartWorkspace(QWidget):
             self.base,
             self.log_box,
             self.candle_box,
+            self.interval,
             self.tr_box,
             self.detail_btn,
             self.periods,
@@ -721,6 +737,7 @@ class ChartWorkspace(QWidget):
             name, list(self.keys), self.periods.current(), self.base.mode,
             self.log_box.isChecked(), self.candle_box.isChecked(), self.tr_box.isChecked(),
             dict(self.colors), {k: dict(v) for k, v in self.styles.items()},
+            self.interval.currentText(),
         )  # fmt: skip
 
     def _save_preset_dialog(self) -> None:
@@ -758,6 +775,9 @@ class ChartWorkspace(QWidget):
             box.setChecked(value)
             box.blockSignals(False)
         self.base.set_mode(preset.base)
+        self.interval.blockSignals(True)
+        self.interval.setCurrentIndex(max(0, self.interval.findText(preset.interval)))
+        self.interval.blockSignals(False)
         self.periods.select(preset.period)
         self.clear()
         for key in preset.keys:
@@ -776,6 +796,14 @@ class ChartWorkspace(QWidget):
         if self.tr_box.isChecked() and item.total_return is not None:
             return item.total_return
         return item.close
+
+    def bar_interval(self) -> str:
+        """D, W ou M: escolhido, ou pelo período (Auto)."""
+        choice = self.interval.currentText()
+        if choice != "Auto":
+            return INTERVALS[choice]
+        days = self.periods.days or 99999
+        return "D" if days <= 2 * 365 else ("W" if days <= 10 * 365 else "M")
 
     def redraw(self) -> None:
         if not shiboken6.isValid(self.pi) or not shiboken6.isValid(self.pi.vb):
@@ -804,12 +832,18 @@ class ChartWorkspace(QWidget):
         candle_key = levels[0] if (len(levels) == 1 and self.candle_box.isChecked()
                                    and items[levels[0]].ohlc is not None and not self.tr_box.isChecked()) else None  # fmt: skip
         log = self.log_box.isChecked()
+        bar = self.bar_interval()
+        rule = ind.RULES[bar]
+
+        def resample(series: pd.Series) -> pd.Series:
+            return series if rule is None else series.resample(rule).last().dropna()
+
         # 1) séries recortadas e na base escolhida
         lines: list[tuple[str, pd.Series, bool]] = []  # (chave, série, é taxa)
         scales: dict[str, float] = {}
         for k in levels:
             full = self._close_of(items[k])
-            s = plotkit.clip_period(full, self.periods.days, end)
+            s = resample(plotkit.clip_period(full, self.periods.days, end))
             if s.empty:
                 continue
             scale = 1.0
@@ -822,7 +856,7 @@ class ChartWorkspace(QWidget):
             if log and not bool((s > 0).all()):
                 log = False
         for k in rates:
-            s = plotkit.clip_period(items[k].close, self.periods.days, end)
+            s = resample(plotkit.clip_period(items[k].close, self.periods.days, end))
             if not s.empty:
                 lines.append((k, s, True))
         if not lines:
@@ -846,7 +880,8 @@ class ChartWorkspace(QWidget):
                 if k == candle_key and not log:
                     o = items[k].ohlc
                     assert o is not None
-                    o = o.reindex(s.index)
+                    clip = plotkit.clip_period(o["close"], self.periods.days, end)
+                    o = ind.resample_ohlc(o.loc[clip.index], bar).reindex(s.index)
                     sc = scales[k]
                     self.pi.addItem(CandlestickItem(
                         plotkit.positions(pd.DatetimeIndex(s.index), dates), o["open"].to_numpy() * sc,

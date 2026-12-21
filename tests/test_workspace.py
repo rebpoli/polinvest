@@ -213,3 +213,19 @@ def test_browser_shows_curve_color_only_for_items_on_chart(qtbot: QtBot) -> None
     assert rows[other].icon(2).isNull() and rows[other].icon(0).isNull()
     b.set_active(set(), {})
     assert rows[some].icon(2).isNull()
+
+
+def test_candle_interval_selector(qtbot: QtBot) -> None:
+    ws = _workspace(qtbot)
+    ws.add_key("PETR4")
+    qtbot.waitUntil(lambda: "PETR4" in ws.items, timeout=3000)
+    ws.periods.select("1A")
+    ws.interval.setCurrentText("Diário")
+    daily = len(ws.pi.getAxis("bottom").dates)
+    ws.interval.setCurrentText("Semanal")
+    weekly = ws.pi.getAxis("bottom").dates
+    assert ws.bar_interval() == "W" and len(weekly) < daily / 4
+    assert all(d.weekday() == 4 for d in weekly)  # semana fecha na sexta
+    ws.interval.setCurrentText("Auto")
+    assert ws.bar_interval() == "D"  # 1 ano: diário
+    assert ws.current_preset("x").interval == "Auto"
