@@ -101,3 +101,35 @@ def test_type_follows_portfolio() -> None:
     assert by_portfolio("RF-DI", "", "Crédito privado", d, "X", "", 0.001)[0] == "RF-CP"
     assert by_portfolio("RF-CP", "", "Misto", d, "X", "", 0.001)[0] == "RF-CP"  # misto continua
     assert by_portfolio("RF-CP", "", None, None, "X", "", 0.001)[0] == "RF-CP"  # sem carteira
+
+
+def test_style_analysis_and_benchmark() -> None:
+    import numpy as np
+
+    from polinvest.market import fund_style as fs
+
+    weeks = pd.date_range("2024-01-05", periods=120, freq="W-FRI")
+    rng = np.random.default_rng(1)
+    rets = {k: rng.normal(0.001, 0.01 if k != "CDI" else 0.0001, len(weeks)) for k in fs.FACTORS}
+    rets["CDI"] = np.full(len(weeks), 0.0025)
+    idx = pd.DataFrame({k: 100 * np.exp(np.cumsum(v)) for k, v in rets.items()}, index=weeks)
+    idx["IMAB"] = idx["IMAB5"]
+    di = 100 * np.exp(np.cumsum(rets["CDI"] + rng.normal(0, 0.0001, len(weeks))))
+    mix = 100 * np.exp(
+        np.cumsum(0.6 * rets["IMAB5"] + 0.4 * rets["IBOV"] + rng.normal(0, 0.0005, len(weeks)))
+    )
+    funds = pd.DataFrame(
+        {"DI": di, "MIX": mix, "NOVO": np.r_[np.full(100, np.nan), di[:20]]}, index=weeks
+    )
+    out = fs.analyze(
+        fs.StyleInputs(funds, idx, {"DI": "DI de um dia", "MIX": "Ibovespa"})
+    ).set_index("fund_id")
+    assert out.loc["DI", "bench"] == "CDI" and not out.loc["DI", "bench_diverge"]
+    assert abs(out.loc["MIX", "w_IMAB5"] - 0.6) < 0.1 and abs(out.loc["MIX", "w_IBOV"] - 0.4) < 0.1
+    assert out.loc["MIX", "bench"] == "IBOV"  # declarado e confirmado (40% em ações)
+    assert pd.isna(out.loc["NOVO"].get("bench"))  # menos de 1 ano: sem índice
+    assert fs.declared_benchmark("Índice de Mercado Andima todas NTN-B") == "IMAB"
+    assert (
+        fs.declared_benchmark("IMA-B 5") == "IMAB5"
+        and fs.declared_benchmark("DI de um dia") == "CDI"
+    )

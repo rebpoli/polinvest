@@ -59,6 +59,7 @@ from polinvest.market.fund_rating import (
     WEIGHTS,
     star_text,
 )
+from polinvest.market.fund_style import SHORT as BENCH_SHORT
 from polinvest.market.items import FUND_PREFIX
 
 CREDIT_HINT = {
@@ -76,11 +77,17 @@ Index = QModelIndex | QPersistentModelIndex
 COLUMNS: list[tuple[str, str, str, str]] = [
     ("add", "", "add", "Adicionar ao gráfico"),
     ("name", "Fundo", "text", "Nome na CVM"),
-    ("stars", "Nota", "stars", "1 a 5 estrelas comparando com os fundos do mesmo tipo efetivo"),
+    (
+        "stars",
+        "Nota",
+        "stars",
+        "Nota de 0 a 10 (uma casa) e estrelas de 1 a 5, comparando com os pares "
+        "(mesmo tipo e crédito). Ordena pela nota.",
+    ),
     ("tipo", "Tipo", "tipo", "Tipo efetivo (o que o fundo faz na prática). Clique direito ajusta."),
     (
         "credito",
-        "Crédito",
+        "Créd.",
         "credit",
         "Risco de crédito pela carteira da CVM: SOB soberano (títulos públicos), "
         "BAN bancos, MIX misto, CP crédito privado. Clique direito ajusta.",
@@ -93,15 +100,22 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ),
     (
         "liquidez",
-        "Liquidez",
+        "Liq.",
         "liq",
         "Prazo do pedido de resgate até o dinheiro. Clique direito ajusta.",
     ),
+    (
+        "bench",
+        "Índice",
+        "bench",
+        "Índice de comparação: o declarado, se o comportamento confirma; "
+        "senão, o que domina a análise de estilo (⚠ = declara outro).",
+    ),
+    ("excess_12m", "vs índ.", "pct", "Retorno em 12 meses menos o do índice de comparação (p.p.)"),
     ("pl", "PL R$ mi", "mi", "Patrimônio líquido, em milhões de reais"),
     ("taxa_adm", "Taxa", "fee", "Taxa de administração, % a.a. (lâmina ou extrato da CVM)"),
     ("ret_12m", "12m", "pct", "Retorno em 12 meses da cota (já líquido de taxas, sem impostos)"),
     ("ret_36m_aa", "3a a.a.", "pct", "Retorno de 3 anos, ao ano"),
-    ("ret_60m_aa", "5a a.a.", "pct", "Retorno de 5 anos, ao ano"),
     ("vol_12m", "Vol 12m", "vol", "Volatilidade anualizada dos retornos diários"),
     ("max_dd_36m", "Queda 3a", "vol", "Pior queda: maior queda desde um pico nos últimos 3 anos"),
 ]
@@ -113,6 +127,49 @@ def format_cnpj(cnpj: str) -> str:
     if len(cnpj) != 14:
         return cnpj
     return f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}"
+
+
+def bench_tooltip(row: pd.Series) -> str:
+    e = html.escape
+    bench = row.get("bench")
+    if not isinstance(bench, str) or not bench:
+        return "Sem índice: menos de 1 ano de cotas semanais para a análise de estilo."
+    lines = [f"<b>Índice de comparação: {e(BENCH_SHORT.get(bench, bench))}</b>",
+             e(str(row.get("bench_why") or ""))]  # fmt: skip
+
+    def pct(key: str, signed: bool = False) -> str:
+        v = row.get(key)
+        if v is None or pd.isna(v):
+            return "—"
+        return fmt.signed_pct(float(v) * 100, 1) if signed else fmt.num(float(v) * 100, 1) + "%"
+
+    lines.append(
+        f"12 meses: fundo {pct('ret_12m')} · índice {pct('bench_12m')} · diferença {pct('excess_12m', True)}"
+    )
+    te, ir = row.get("te"), row.get("info_ratio")
+    if te is not None and not pd.isna(te):
+        irt = fmt.num(float(ir), 2) if ir is not None and not pd.isna(ir) else "—"
+        lines.append(
+            f"Desvio contra o índice (tracking error): {pct('te')} a.a. · razão de informação {irt}"
+        )
+    up, down = row.get("up_capture"), row.get("down_capture")
+    if up is not None and not pd.isna(up) and down is not None and not pd.isna(down):
+        lines.append(
+            f"Captura: {float(up) * 100:.0f}% das altas e {float(down) * 100:.0f}% das quedas do índice"
+        )
+    r2 = row.get("style_r2")
+    if r2 is not None and not pd.isna(r2):
+        lines.append(f"Estilo explica {float(r2) * 100:.0f}% da oscilação semanal")
+    lines.append("<i>Clique direito → Gráfico com o índice</i>")
+    return "<br>".join(lines)
+
+
+def score_text(row: pd.Series) -> str:
+    """Nota 0–10 (uma casa) + estrelas: o número desempata fundos com as mesmas estrelas."""
+    stars, score = row.get("stars"), row.get("score")
+    if stars is None or pd.isna(stars) or score is None or pd.isna(score):
+        return "—"
+    return f"{fmt.num(float(score) * 10, 1)} ★{int(stars)}"
 
 
 def _fmt(kind: str, v: Any) -> str:
@@ -197,7 +254,7 @@ def stars_tooltip(row: pd.Series) -> str:
         )
         return f"Sem nota: {html.escape(why)}"
     lines = [
-        f"<b>{star_text(stars)}</b> entre {int(row.get('peers') or 0)} fundos {html.escape(str(row.get('grupo') or row.get('tipo')))}"
+        f"<b>Nota {fmt.num(float(row.get('score') or 0) * 10, 1)} de 10 · {star_text(stars)}</b> entre {int(row.get('peers') or 0)} fundos {html.escape(str(row.get('grupo') or row.get('tipo')))}"
     ]
     for label, (col, _hi, w) in WEIGHTS.items():
         p = row.get("p_" + col)
@@ -275,8 +332,14 @@ class FundsModel(QAbstractTableModel):
                 return short_name(str(v))
             if kind == "stars" and bool(row.get("suspeito")):
                 return "⚠ dados"
+            if kind == "stars":
+                return score_text(row)
             if kind == "liq":
                 return liquidity_text(row) + (" ✎" if row.get("liquidez_manual") else "")
+            if kind == "bench":
+                if not isinstance(v, str) or not v:
+                    return "—"
+                return BENCH_SHORT.get(v, v) + (" ⚠" if row.get("bench_diverge") is True else "")
             if kind == "credit":
                 mark = " ✎" if row.get("credito_manual") else ""
                 return CREDIT_SHORT.get(str(v), "—") + mark
@@ -316,6 +379,8 @@ class FundsModel(QAbstractTableModel):
                     f"<br>Gestor: {html.escape(str(row.get('gestor') or '—'))}"
                     f"<br><i>Duplo clique copia o nome</i>"
                 )
+            if kind == "bench":
+                return bench_tooltip(row)
             if kind in ("tipo", "risk", "liq", "credit"):
                 return axis_tooltip(row, col)
             if kind == "stars":
@@ -777,16 +842,11 @@ class FundsPage(QWidget):
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         widths = {
-            "stars": 66,
-            "tipo": 62,
-            "credito": 50,
-            "risco": 40,
-            "liquidez": 58,
-            "pl": 72,
-            "taxa_adm": 50,
-        }
+            "stars": 64, "bench": 58, "excess_12m": 48, "tipo": 54, "credito": 44, "risco": 38,
+            "liquidez": 44, "pl": 66, "taxa_adm": 44, "ret_12m": 54,
+        }  # fmt: skip
         for i, (col, *_rest) in enumerate(COLUMNS[2:], start=2):
-            self.table.setColumnWidth(i, widths.get(col, 58))
+            self.table.setColumnWidth(i, widths.get(col, 50))
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setColumnWidth(0, 28)
         self.table.clicked.connect(self._clicked)
@@ -1067,6 +1127,10 @@ class FundsPage(QWidget):
         tipo = row.get("grupo") or row.get("tipo")
         peers_act = menu.addAction(f"Ver pares (fundos {tipo} comparados na nota)")
         peers_act.triggered.connect(lambda _c=False: self.show_peers(fid))
+        bench = row.get("bench")
+        if isinstance(bench, str) and bench:
+            vs = menu.addAction(f"Gráfico com o índice ({BENCH_SHORT.get(bench, bench)})")
+            vs.triggered.connect(lambda _c=False, b=bench: self.chart_with_index(fid, b))
         if index.column() == next(i for i, c in enumerate(COLUMNS) if c[0] == "stars"):
             menu.setActiveAction(peers_act)  # clicou nas estrelas: "Ver pares" já destacado
         menu.addSeparator()
@@ -1107,6 +1171,11 @@ class FundsPage(QWidget):
         a.setChecked(not auto_ok)
         a.triggered.connect(lambda _c=False: self.set_override(fid, "dados", "ok"))
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def chart_with_index(self, fund_id: str, bench: str) -> None:
+        """Fundo e índice de comparação juntos no gráfico (base 100)."""
+        self.add_to_chart.emit(FUND_PREFIX + fund_id)
+        self.add_to_chart.emit(bench)
 
     def set_override(self, fund_id: str, field: str, value: str | None) -> None:
         """Grava o ajuste (None = volta ao automático) e recalcula classificação e estrelas."""

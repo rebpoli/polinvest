@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from polinvest.data.catalog import SeriesSpec
@@ -135,6 +136,13 @@ CREATE TABLE IF NOT EXISTS fund_portfolio (  -- carteira (CDA CVM), já aberta a
 );
 CREATE TABLE IF NOT EXISTS fund_holdings (   -- maiores posições de cada fundo (após abrir fundos investidos)
     fund_id VARCHAR, rank INTEGER, label VARCHAR, bucket VARCHAR, weight DOUBLE
+);
+CREATE TABLE IF NOT EXISTS fund_style (      -- análise de estilo e índice de comparação (recalculada)
+    fund_id VARCHAR, weeks INTEGER, r2 DOUBLE, w_CDI DOUBLE, w_IRFM1MAIS DOUBLE, w_IMAB5 DOUBLE,
+    w_IMAB5MAIS DOUBLE, w_IBOV DOUBLE, w_SMLL DOUBLE, w_IFIX DOUBLE, w_PTAX_USD DOUBLE,
+    style_main VARCHAR, style_mix VARCHAR, bench_declared VARCHAR, bench VARCHAR, bench_why VARCHAR,
+    bench_diverge BOOLEAN, te DOUBLE, info_ratio DOUBLE, up_capture DOUBLE, down_capture DOUBLE,
+    bench_12m DOUBLE, excess_12m DOUBLE
 );
 CREATE TABLE IF NOT EXISTS fund_extrato (  -- extrato anual CVM: regras do fundo (o mais recente)
     fund_id VARCHAR PRIMARY KEY, date DATE, condominio VARCHAR, dias_resgate DOUBLE,
@@ -621,6 +629,7 @@ class DataStore:
         """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
         out: dict[str, object] = {}
         tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato", "fund_portfolio"]
+        tables.append("fund_style")
         if self._run(
             "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
         )[0][0]:
@@ -702,6 +711,8 @@ class DataStore:
                    e.carencia, l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS lam_dias,
                    s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
                    s.vol_robust, s.vol_quiet, s.has_spike, s.frac_flat, s.max_jump, s.max_jump_date, s.max_gap_days,
+                   st.bench, st.bench_why, st.bench_diverge, st.style_mix, st.r2 AS style_r2,
+                   st.te, st.info_ratio, st.excess_12m, st.bench_12m, st.up_capture, st.down_capture,
                    p.credito AS cart_credito, p.credito_why AS cart_credito_why, p.date AS cart_date,
                    s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
             FROM fund_stats s
@@ -712,6 +723,7 @@ class DataStore:
             LEFT JOIN fund_lamina l ON l.fund_id IN (s.fund_id, split_part(s.fund_id, '-', 1))
             LEFT JOIN fund_extrato e ON e.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_portfolio p ON p.fund_id = split_part(s.fund_id, '-', 1)
+            LEFT JOIN fund_style st ON st.fund_id = s.fund_id
             WHERE coalesce(r.exclusivo, false) = false OR prev
             ORDER BY s.pl DESC NULLS LAST
             """,
@@ -763,7 +775,13 @@ class DataStore:
         if "frac_flat" not in self._columns("fund_stats"):  # base de versão anterior
             self.compute_fund_stats()
             self._run("DROP TABLE IF EXISTS fund_rating")
-        if self._columns("fund_rating") and "grupo" not in self._columns("fund_rating"):
+        if (
+            not self._run("SELECT count(*) FROM fund_style")[0][0]
+            and self._run("SELECT count(*) FROM fund_stats")[0][0]
+        ):
+            self.compute_fund_style()  # base de versão anterior: calcula o estilo uma vez
+            self._run("DROP TABLE IF EXISTS fund_rating")
+        if self._columns("fund_rating") and "p_info_ratio" not in self._columns("fund_rating"):
             self._run("DROP TABLE fund_rating")
         base = self._funds_base()
         if base.empty:
@@ -775,6 +793,65 @@ class DataStore:
             self.rate_funds()
         rating = self.con.execute("SELECT * FROM fund_rating").df()
         return base.merge(rating, on="fund_id", how="left")
+
+    def compute_fund_style(self) -> int:
+        """Análise de estilo + índice de comparação de cada fundo ativo (tabela fund_style)."""
+        from polinvest.data.catalog import SERIES
+        from polinvest.data.transforms import accumulate
+        from polinvest.market import fund_style
+
+        quotas = self.con.execute(
+            """
+            WITH last AS (SELECT max(date) AS d FROM fund_daily)
+            SELECT f.fund_id, date_trunc('week', f.date) + INTERVAL 4 DAY AS week,
+                   arg_max(f.quota, f.date) AS quota
+            FROM fund_daily f JOIN fund_stats s USING (fund_id)
+            WHERE f.date >= (SELECT d FROM last) - INTERVAL 1110 DAY
+            GROUP BY ALL
+            """
+        ).df()
+        if quotas.empty:
+            return 0
+        funds = quotas.pivot(index="week", columns="fund_id", values="quota")
+        funds.index = pd.DatetimeIndex(funds.index)
+        start = funds.index.min() - pd.Timedelta(days=400)
+        levels = {}
+        for key in fund_style.BENCHMARKS:
+            rows = self._run(
+                "SELECT date, value FROM observations WHERE series_id = ? AND date >= ? ORDER BY date",
+                [key, start.date()],
+            )
+            if not rows:
+                continue
+            s = pd.Series(
+                [float(str(v)) for _d, v in rows], index=pd.DatetimeIndex([d for d, _v in rows])
+            )
+            spec = SERIES.get(key)
+            if spec is not None and spec.kind.compounds:
+                s = accumulate(s, base=100.0)  # CDI: taxa diária → índice acumulado
+            levels[key] = fund_style.weekly(s)
+        indices = pd.DataFrame(levels).reindex(funds.index).ffill()
+        declared: dict[object, object] = dict(
+            self._run(  # type: ignore[arg-type]
+                "SELECT s.fund_id, coalesce(r.benchmark, l.indice_ref, '') FROM fund_stats s "
+                "LEFT JOIN fund_registry r ON r.fund_id = split_part(s.fund_id, '-', 1) "
+                "LEFT JOIN fund_lamina l ON l.fund_id = split_part(s.fund_id, '-', 1)"
+            )
+        )
+        out = fund_style.analyze(
+            fund_style.StyleInputs(funds, indices, {str(k): str(v) for k, v in declared.items()})
+        )
+        for col in fund_style.OUTPUT_COLUMNS:
+            if col not in out:
+                out[col] = np.nan
+        out["bench_diverge"] = out["bench_diverge"].astype(object).eq(True)
+        self.con.register("incoming_style", out[fund_style.OUTPUT_COLUMNS])
+        try:
+            self._run("DELETE FROM fund_style")
+            self._run("INSERT INTO fund_style SELECT * FROM incoming_style")
+        finally:
+            self.con.unregister("incoming_style")
+        return len(out)
 
     def compute_fund_stats(self) -> int:
         """Retornos (12/36/60 meses), volatilidade, pior queda e % do CDI de cada fundo ativo."""

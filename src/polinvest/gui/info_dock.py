@@ -212,7 +212,13 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
                 pv = g(f"rating.p_{col}")
                 if pv is not None:
                     detail.append(f"{crit}: melhor que {float(pv) * 100:.0f}%")
-            nota = (f"<b style='color:#e3b341'>{star_text(stars)}</b> entre {int(g('rating.peers') or 0)} fundos "
+            sc = g("rating.score")
+            num = (
+                f"{fmt.num(float(sc) * 10, 1)} de 10 · "
+                if isinstance(sc, (int, float)) and sc == sc
+                else ""
+            )
+            nota = (f"<b style='color:#e3b341'>{num}{star_text(stars)}</b> entre {int(g('rating.peers') or 0)} fundos "
                     f"{e(str(g('rating.grupo') or g('rating.tipo')))}<br><span style='color:#8b949e'>{e('; '.join(detail))}</span>")  # fmt: skip
         else:
             nota = "<span style='color:#8b949e'>sem nota (menos de 12 meses de cota ou poucos pares)</span>"
@@ -259,6 +265,32 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
             f"<p style='color:#8b949e'>Composição e Diversificação das Aplicações{via}.</p>"
             + (f"<b>Maiores posições</b><table>{top}</table>" if top else "")
         )
+
+    if g("style.bench"):
+        from polinvest.market.fund_style import SHORT as BSHORT
+
+        bench = str(g("style.bench"))
+        rows_s = [
+            ("Índice de comparação", BSHORT.get(bench, bench)),
+            ("Por quê", str(g("style.bench_why") or "")),
+            ("Mistura de estilo", str(g("style.style_mix") or "—")),
+            ("Estilo explica", _pct(g("style.r2"), 0) + " da oscilação semanal"),
+            ("12 meses vs índice", _pct(g("style.excess_12m"), 1, signed=True)
+             + f" (índice {_pct(g('style.bench_12m'), 1)})"),
+            ("Desvio vs índice", _pct(g("style.te"), 1) + " a.a."),
+        ]  # fmt: skip
+        ir_v = g("style.info_ratio")
+        if isinstance(ir_v, (int, float)) and ir_v == ir_v:
+            rows_s.append(("Razão de informação", fmt.num(float(ir_v), 2)))
+        up, down = g("style.up_capture"), g("style.down_capture")
+        if (
+            isinstance(up, (int, float))
+            and up == up
+            and isinstance(down, (int, float))
+            and down == down
+        ):
+            rows_s.append(("Captura alta / queda", f"{up * 100:.0f}% / {down * 100:.0f}%"))
+        table("Estilo e índice (análise dos retornos semanais)", rows_s)
 
     table("Custos e regras (CVM)", [
         ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nos arquivos abertos"),

@@ -63,10 +63,11 @@ MIN_PEERS = 8
 
 WEIGHTS = {  # critério → (coluna, maior é melhor?, peso)
     "Retorno 3 anos": ("ret_36m_aa", True, 0.20),
-    "Retorno 12 meses": ("ret_12m", True, 0.15),
-    "Retorno por risco": ("sharpe_12m", True, 0.25),
+    "Retorno 12 meses": ("ret_12m", True, 0.10),
+    "Retorno por risco": ("sharpe_12m", True, 0.20),
+    "Contra o índice": ("info_ratio", True, 0.15),  # ganho sobre o índice por unidade de desvio
     "Volatilidade": ("vol_12m", False, 0.15),
-    "Pior queda": ("max_dd_36m", True, 0.15),  # menos negativo = melhor
+    "Pior queda": ("max_dd_36m", True, 0.10),  # menos negativo = melhor
     "Custo (taxa)": ("taxa_adm", False, 0.10),
 }
 STAR_CUTS = [(0.90, 5), (0.675, 4), (0.325, 3), (0.10, 2), (0.0, 1)]
@@ -241,6 +242,8 @@ def rate(df: pd.DataFrame, exclude: pd.Series | None = None) -> pd.DataFrame:
         total = pd.Series(0.0, index=idx)
         wsum = pd.Series(0.0, index=idx)
         for label, (col, higher, w) in WEIGHTS.items():
+            if col not in group:
+                continue  # critério sem dado nesta base (ex.: sem análise de estilo)
             values = group[col].astype(float)
             if values.notna().sum() < MIN_PEERS:
                 continue

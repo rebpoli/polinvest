@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
@@ -244,7 +245,9 @@ def test_quick_filters_brands_names_and_copy(qtbot: QtBot) -> None:
     idx = page.model.index(1, 1)
     page._double(idx)
     assert QGuiApplication.clipboard().text() == page.model.df.iloc[1]["name"]
-    assert page.model.data(page.model.index(0, 2)).startswith("★")  # coluna Nota
+    assert re.fullmatch(
+        r"\d+,\d ★[1-5]", page.model.data(page.model.index(0, 2))
+    )  # nota 0–10 + estrelas
     page.quick.clear()
     assert page.model.rowCount() == 4
 

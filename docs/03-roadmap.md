@@ -96,12 +96,13 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   4. *Documentos (PDF)*: extração de texto e regex primeiro (taxas, carregamento, prazos); só a página com o achado vai para o modelo, se a regex falhar.
   5. O app funciona inteiro sem LLM; a interpretação é opcional e usa a credencial do usuário.
   - Ordem de grandeza: 15 mil fundos × 600 tokens ≈ 9 M tokens ≈ US$ 0,45 no Haiku em lote, uma vez; depois, só os que mudam (centenas por mês, centavos).
-- [ ] **F1.4d Índice de comparação e análise de estilo** — contra o que medir cada fundo.
-  - Análise de estilo pelos retornos (Sharpe, 1992): explicar os retornos semanais do fundo como uma mistura não negativa de índices (CDI, IMA-S, IRF-M, IMA-B 5, IMA-B, IDA-DI/IDA-IPCA para crédito, Ibovespa, SMLL, IFIX, S&P 500 em reais, dólar). Mostrar o índice dominante, o R² (quanto o estilo explica) e a mistura.
-  - **Índice de comparação** = o declarado (cadastro/lâmina) quando bate com o estilo; senão, o índice de melhor ajuste, com aviso de "declarado X, se comporta como Y".
-  - Métricas contra o índice: retorno excedente (alfa), erro de acompanhamento (tracking error), razão de informação, captura de alta e de baixa. Entram nos critérios das estrelas.
-  - Faltam na base: IMA-S, IRF-M, IDA-DI e IDA-IPCA (ANBIMA, uso pessoal) e S&P 500 em reais (sintético: SPX × dólar).
-  - Entrega: colunas "Índice" e "vs índice 12m" e gráfico fundo × índice com um clique. Teste: a análise mostra que o Trend Pós II é ≈100% CDI/IMA-S.
+- [x] **F1.4d Índice de comparação e análise de estilo** ✅ (só código, sem LLM).
+  - Análise de estilo (Sharpe, 1992): os retornos semanais de até 3 anos (mínimo 1 ano) viram uma mistura não negativa de CDI, IRF-M 1+, IMA-B 5, IMA-B 5+, Ibovespa, SMLL, IFIX e dólar. O cálculo é um gradiente projetado no simplex, vetorizado em numpy: ~8 s para 18 mil fundos.
+  - **Índice de comparação**: o declarado no cadastro ou na lâmina, quando o estilo dá ≥25% à família dele (pós, pré, IPCA, ações, FII, dólar). Senão, o índice dominante no estilo, com o aviso "declara X, se comporta como Y" (⚠ na coluna; ~1 mil fundos).
+  - Métricas contra o índice: diferença em 12 meses, tracking error, razão de informação, captura de alta e de baixa (fora do CDI). A razão de informação entra nas estrelas ("Contra o índice", 15%).
+  - **Nota de 0 a 10** com uma casa (média ponderada dos percentis entre os pares) ao lado das estrelas; a coluna ordena pela nota.
+  - Clique direito → "Gráfico com o índice" põe o fundo e o índice juntos no gráfico.
+  - Ainda faltam na base: IDA-DI e IDA-IPCA (crédito) e S&P 500 em reais.
 - [ ] **F1.4b Robô de complemento de fundos (web)**: buscar na internet o que a CVM não traz em dados estruturados, a começar pela **taxa de administração** (hoje só ~1.100 fundos com lâmina a têm; masters, previdência e fundos sem lâmina ficam com "—"), e também taxa de performance, taxa máxima/global, aplicação mínima, prazos de resgate, distribuidores e link da lâmina/regulamento.
   - Fontes candidatas, da mais confiável para a menos: (1) documentos oficiais na CVM/Fundos.NET: **regulamento** e **lâmina** em PDF, extraindo o texto da taxa; (2) **ANBIMA Data** (página pública de cada fundo); (3) agregadores como **Mais Retorno**; (4) páginas do gestor ou dos distribuidores. Avaliar cada uma (termos de uso, robots.txt, estabilidade, cobertura) antes de usar.
   - Regras: roda em segundo plano e sob demanda (fundo aberto em "Sobre", favoritos, maiores PLs), com limite de requisições e cache local; guarda **valor + fonte + data + trecho de onde saiu**; o dado oficial (CVM) sempre tem prioridade e divergências são mostradas, nunca sobrescritas. Na interface, o valor complementar aparece marcado ("fonte: …, em dd/mm").

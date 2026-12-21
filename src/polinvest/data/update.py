@@ -167,6 +167,8 @@ def update_funds(
     update_fund_portfolios(store, dl, today, say)
     say("Fundos: calculando retornos, volatilidade e pior queda…")
     n = store.compute_fund_stats()
+    say("Fundos: análise de estilo e índice de comparação…")
+    store.compute_fund_style()
     say("Fundos: classificação efetiva (tipo, risco, liquidez) e estrelas…")
     store.rate_funds()
     say(f"Fundos: {n} fundos ativos com estatísticas")
