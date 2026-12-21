@@ -30,6 +30,8 @@ class Settings:
     refresh_seconds: int = 60
     panel_keys: list[str] = field(default_factory=list)  # vazio = lista padrão
     show_market: bool = True  # painel "Mercado hoje"
+    market_favorites: list[str] | None = None  # None = favoritos padrão; [] = nenhum
+    market_only_favorites: bool = False  # Mercado hoje mostra só os favoritos
     show_info: bool = True  # painel "Sobre"
     show_tips: bool = True  # dicas em pop-up ao passar o mouse
     auto_update: bool = True  # atualiza a base diária em segundo plano ao abrir o app

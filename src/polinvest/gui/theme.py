@@ -18,6 +18,8 @@ QListWidget#nav::item {{ padding: 9px 14px; border-radius: 4px; margin: 1px 6px;
 QListWidget#nav::item:selected {{ background: #263244; color: white; }}
 QListWidget#nav::item:hover:!selected {{ background: #20262e; }}
 QFrame#panel {{ background: #1b1f24; border-left: 1px solid {WINDOW_BORDER}; }}
+QLabel, QCheckBox, QRadioButton {{ background: transparent; }}
+QFrame#panel QScrollArea, QWidget#panelBody, QFrame#quoteRow, QFrame#groupHeader {{ background: transparent; }}
 QFrame#quoteRow {{ border-bottom: 1px solid #23282e; }}
 QLabel#panelTitle {{ font-size: 12pt; font-weight: 600; }}
 QLabel#pageTitle {{ font-size: 18pt; font-weight: 600; }}

@@ -143,6 +143,7 @@ def test_status_indicator_states(qtbot: QtBot) -> None:
     from polinvest.gui import workers
     from polinvest.gui.status import StatusIndicator
 
+    workers._activity = None  # registro novo: tarefas de outros testes não contam aqui
     ind = StatusIndicator()
     qtbot.addWidget(ind)
     ind.set_data("18/12/2026", [("FUNDOS", "18/12/2026")])
@@ -226,3 +227,26 @@ def test_status_flags_stale_series() -> None:
         st("SMLL", "D", date(2026, 12, 18), errors=2),
     ], today)  # fmt: skip
     assert [o.split(":")[0] for o in out] == ["BR1Y", "IGPM", "SMLL"]
+
+
+def test_market_favorites_on_top_and_filter(qtbot: QtBot) -> None:
+    from polinvest.gui.market_panel import MarketPanel
+
+    panel = MarketPanel(["IBOV", "CDI", "USDBRL"], fetcher=lambda _k, _y: [], auto_refresh=False,
+                        favorites=["USDBRL"])  # fmt: skip
+    qtbot.addWidget(panel)
+    panel.show()
+    order = [panel._layout.itemAt(i).widget() for i in range(panel._layout.count())]
+    rows = [w.key for w in order if w is not None and hasattr(w, "key")]
+    assert rows[0] == "USDBRL"  # favorito no topo e também no grupo de origem
+    assert rows.count("USDBRL") == 2 and rows.count("IBOV") == 1
+    with qtbot.waitSignal(panel.favorites_changed) as sig:
+        panel.rows["CDI"].star.click()
+    assert sig.args == [["USDBRL", "CDI"]]
+    assert panel.fav_rows["CDI"].star.isChecked() and panel.rows["CDI"].star.isChecked()
+    panel.fav_rows["USDBRL"].star.click()  # desmarcar na cópia desmarca a original
+    assert "USDBRL" not in panel.fav_rows and not panel.rows["USDBRL"].star.isChecked()
+    panel.set_only_favorites(True)
+    assert not panel.rows["IBOV"].isVisible() and panel.fav_rows["CDI"].isVisible()
+    panel.set_only_favorites(False)
+    assert panel.rows["IBOV"].isVisible()

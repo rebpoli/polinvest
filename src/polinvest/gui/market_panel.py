@@ -6,11 +6,10 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -29,6 +28,8 @@ from polinvest.quotes import INDICATORS, Quote, fetch_quotes
 Fetcher = Callable[[Sequence[str], bool], list[Quote]]
 
 STALE_MINUTES = 30  # acima disso, mostra "atrasado/encerrado"
+FAV_GROUP = "★ Favoritos"
+DEFAULT_FAVORITES = ("BOVA11", "CDI", "USDBRL", "BR10Y")  # até o usuário marcar os seus
 
 
 def default_fetcher(keys: Sequence[str], enable_yahoo: bool) -> list[Quote]:
@@ -49,9 +50,32 @@ class _FetchJob(QRunnable):
         self.signals.done.emit(self._fetcher(self._keys, self._yahoo))
 
 
+class ElidedLabel(QLabel):
+    """Rótulo que encolhe com reticências ("Juro prefixado…") em vez de cortar a seco."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._full = text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        elided = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, self.width()
+        )
+        if elided != self.text():
+            self.setText(elided)
+
+
 class QuoteRow(QFrame):
+    """Uma linha por indicador: ★ · nome · valor · variação · mini-gráfico · (+).
+    A hora da cotação não aparece na linha (a hora da atualização fica no topo do painel);
+    atraso ou falha viram um sinal discreto (⏱/⚠) com os detalhes na dica."""
+
     clicked = Signal(str)
     add_requested = Signal(str)
+    star_toggled = Signal(str, bool)
 
     def __init__(self, key: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -60,46 +84,78 @@ class QuoteRow(QFrame):
         self.key = key
         ind = INDICATORS[key]
         action = "a curva de juros" if ind.provider == "di1c" else "o gráfico completo"
-        self.setToolTip(
-            icons.tip(
-                ind.label, ind.tip or f"Fonte: {ind.provider}", f"Clique para abrir {action}."
-            )
+        self._tip_base = icons.tip(
+            ind.label, ind.tip or f"Fonte: {ind.provider}", f"Clique para abrir {action}."
         )
-        grid = QGridLayout(self)
-        grid.setContentsMargins(10, 6, 10, 6)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(1)
+        self.setToolTip(self._tip_base)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 1, 6, 1)
+        lay.setSpacing(6)
 
-        self.name = QLabel(ind.label)
+        self.star = QToolButton()
+        self.star.setObjectName("starButton")
+        self.star.setCheckable(True)
+        self.star.setAutoRaise(True)
+        self.star.setFixedWidth(22)
+        self.star.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.star.toggled.connect(self._star_changed)
+        self._paint_star(False)
+
+        self.name = ElidedLabel(ind.label)
         self.value = QLabel("…")
-        self.value.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.value.setStyleSheet("font-weight: 600;")
         self.change = QLabel("")
-        self.change.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.info = QLabel("")
-        self.info.setObjectName("muted")
+        self.change.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.change.setMinimumWidth(58)
+        self.flag = QLabel("")  # ⏱ atrasado · ⚠ falha (detalhes na dica)
+        self.flag.setFixedWidth(14)
+        self.info = QLabel("")  # texto do estado (data, atraso, falha): vai para a dica do sinal
         self.spark = Sparkline()
-        # textos longos (ex.: mensagem de erro) são cortados, nunca alargam o painel inteiro:
-        # o texto completo fica na dica
-        for label in (self.name, self.info):
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            label.setMinimumWidth(0)
+        self.spark.setFixedSize(56, 18)
 
-        grid.addWidget(self.name, 0, 0)
-        grid.addWidget(self.value, 0, 1)
-        grid.addWidget(self.info, 1, 0)
-        grid.addWidget(self.change, 1, 1)
-        grid.addWidget(self.spark, 0, 2, 2, 1)
+        lay.addWidget(self.star)
+        lay.addWidget(self.name, 1)
+        lay.addWidget(self.value)
+        lay.addWidget(self.change)
+        lay.addWidget(self.flag)
+        lay.addWidget(self.spark)
         self.plus = QToolButton()
         self.plus.setIcon(icons.icon("plus"))
         self.plus.setAutoRaise(True)
         self.plus.setToolTip(icons.tip("Adicionar ao gráfico", ind.label))
         self.plus.clicked.connect(lambda: self.add_requested.emit(self.key))
         self.plus.setVisible(False)
-        grid.addWidget(self.plus, 0, 3, 2, 1)
-        grid.setColumnStretch(0, 1)
+        lay.addWidget(self.plus)
 
         self.last_ok: Quote | None = None
+
+    # favorito -------------------------------------------------------------------------------
+    def set_favorite(self, on: bool) -> None:
+        self.star.blockSignals(True)
+        self.star.setChecked(on)
+        self.star.blockSignals(False)
+        self._paint_star(on)
+
+    def _star_changed(self, on: bool) -> None:
+        self._paint_star(on)
+        self.star_toggled.emit(self.key, on)
+
+    def _paint_star(self, on: bool) -> None:
+        self.star.setText("★" if on else "☆")
+        self.star.setStyleSheet(
+            f"color: {'#e3b341' if on else theme.MUTED}; border: none; background: transparent;"
+        )
+        self.star.setToolTip(
+            "Tirar dos favoritos" if on else "Marcar como favorito (vai para o grupo do topo)"
+        )
+
+    def _set_state(self, text: str, flag: str, detail: str) -> None:
+        self.info.setText(text)
+        self.flag.setText(flag)
+        self.flag.setStyleSheet(f"color: {theme.DOWN if flag == '⚠' else theme.MUTED};")
+        self.flag.setToolTip(detail or text)
+        self.setToolTip(self._tip_base + (f"<br><br>{text}" if text else ""))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -115,15 +171,13 @@ class QuoteRow(QFrame):
         ):
             # falha temporária: mantém o último valor válido e avisa
             when = fmt.when(self.last_ok.timestamp, date_only=ind.provider == "bcb")
-            self.info.setText(f"falha ao atualizar; valor de {when}")
-            self.info.setToolTip(q.note)
+            self._set_state(f"falha ao atualizar; valor de {when}", "⚠", q.note)
             return
         if not q.ok or q.value is None:
             self.last_ok = None
             self.value.setText("—")
             self.change.setText("")
-            self.info.setText(q.note)
-            self.info.setToolTip(q.note)
+            self._set_state(q.note, "" if "desativado" in q.note else "⚠", q.note)
             self.spark.set_values(())
             return
         self.value.setText(fmt.num(q.value, ind.decimals) + (f" {ind.unit}" if ind.unit else ""))
@@ -136,11 +190,11 @@ class QuoteRow(QFrame):
         when = fmt.when(q.timestamp, date_only=ind.provider == "bcb")
         age = q.age_minutes()
         stale = ind.provider != "bcb" and age is not None and age > STALE_MINUTES
-        self.info.setText(f"{when}{' · atrasado' if stale else ''}")
-        tip = f"Fonte: {q.source}" + (f"\n{q.note}" if q.note else "")
+        detail = f"Cotação de {when} · fonte: {q.source}" + (f"\n{q.note}" if q.note else "")
         if stale:
-            tip += "\nCotação com mais de 30 min (mercado fechado ou dado atrasado)."
-        self.info.setToolTip(tip)
+            detail += "\nCotação com mais de 30 min (mercado fechado ou dado atrasado)."
+        self._set_state(f"cotação de {when}{' · atrasado' if stale else ''}",
+                        "⏱" if stale else "", detail)  # fmt: skip
         self.spark.set_values(q.history[-30:])
         self.last_ok = q
 
@@ -201,6 +255,8 @@ class MarketPanel(QFrame):
     open_curve = Signal()
     add_to_chart = Signal(str)  # botão + (sessão Gráfico ativa)
     busy_changed = Signal(bool)  # buscando cotações ao vivo (sinalizador de status)
+    favorites_changed = Signal(list)  # chaves favoritas, na ordem (para salvar)
+    only_favorites_changed = Signal(bool)
 
     def __init__(
         self,
@@ -210,6 +266,8 @@ class MarketPanel(QFrame):
         refresh_seconds: int = 60,
         fetcher: Fetcher = default_fetcher,
         auto_refresh: bool = True,
+        favorites: Sequence[str] | None = None,
+        only_favorites: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -220,6 +278,9 @@ class MarketPanel(QFrame):
         self._enable_yahoo = enable_yahoo
         self._busy = False
         self._pool = QThreadPool.globalInstance()
+        fav = DEFAULT_FAVORITES if favorites is None else favorites
+        self.favorites: list[str] = [k for k in fav if k in self._keys]
+        self.only_favorites = only_favorites
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 8, 0, 6)
@@ -238,8 +299,15 @@ class MarketPanel(QFrame):
         )
         self.refresh_btn.setFixedWidth(34)
         self.refresh_btn.clicked.connect(self.refresh)
+        self.star_filter = QToolButton()
+        self.star_filter.setCheckable(True)
+        self.star_filter.setChecked(only_favorites)
+        self.star_filter.setFixedWidth(34)
+        self.star_filter.toggled.connect(self.set_only_favorites)
+        self._paint_filter()
         header.addWidget(title)
         header.addStretch(1)
+        header.addWidget(self.star_filter)
         header.addWidget(self.refresh_btn)
         outer.addLayout(header)
 
@@ -249,12 +317,21 @@ class MarketPanel(QFrame):
         outer.addWidget(self.status)
 
         body = QWidget()
-        rows = QVBoxLayout(body)
-        rows.setContentsMargins(0, 0, 0, 0)
-        rows.setSpacing(0)
+        body.setObjectName("panelBody")
+        self._layout = QVBoxLayout(body)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
         self.rows: dict[str, QuoteRow] = {}
         self.headers: dict[str, GroupHeader] = {}
         self._group_rows: dict[str, list[QuoteRow]] = {}
+        # cópia da linha no grupo Favoritos (a original continua no grupo de origem)
+        self.fav_rows: dict[str, QuoteRow] = {}
+        self.fav_header = GroupHeader(FAV_GROUP)
+        self.fav_header.toggled.connect(lambda shown: self._show_group(FAV_GROUP, shown))
+        self._fav_empty = QLabel("  Marque ☆ ao lado de um indicador para ele vir para cá.")
+        self._fav_empty.setObjectName("muted")
+        self._fav_empty.setWordWrap(True)
+        self._fav_empty.setContentsMargins(10, 2, 10, 6)
         for k in self._keys:
             group = INDICATORS[k].group or "Outros"
             if group not in self.headers:
@@ -263,15 +340,12 @@ class MarketPanel(QFrame):
                 gheader.curve_requested.connect(self.open_curve.emit)
                 self.headers[group] = gheader
                 self._group_rows[group] = []
-                rows.addWidget(gheader)
-            row = QuoteRow(k)
-            row.clicked.connect(self._row_clicked)
-            row.add_requested.connect(self.add_to_chart.emit)
+            row = self._new_row(k)
             self.rows[k] = row
             self._group_rows[group].append(row)
-            rows.addWidget(row)
+        self._layout.addStretch(1)
         self._apply_default_collapse(enable_yahoo)
-        rows.addStretch(1)
+        self._relayout()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -327,6 +401,8 @@ class MarketPanel(QFrame):
         for q in quotes:
             if q.key in self.rows:
                 self.rows[q.key].show_quote(q)
+            if q.key in self.fav_rows:
+                self.fav_rows[q.key].show_quote(q)
         self._ok = sum(q.ok for q in quotes)
         self._total = len(quotes)
         self._updated_at = f"{datetime.now():%H:%M:%S}"
@@ -347,15 +423,16 @@ class MarketPanel(QFrame):
     def _tick(self) -> None:
         if self._busy or not self._updated_at:
             return
-        text = f"{self._ok}/{self._total} disponíveis · {self._updated_at}"
+        text = f"Atualizado às {self._updated_at} · {self._ok}/{self._total} com valor"
         if self.timer.isActive():
             text += f" · próxima em {max(0, self.timer.remainingTime()) // 1000}s"
         self.status.setText(text)
 
     def set_add_mode(self, on: bool, addable: set[str] | None = None) -> None:
         """Mostra o + ao lado dos tickers que podem ir para o gráfico."""
-        for key, row in self.rows.items():
-            row.plus.setVisible(on and (addable is None or key in addable))
+        for rows in (self.rows, self.fav_rows):
+            for key, row in rows.items():
+                row.plus.setVisible(on and (addable is None or key in addable))
 
     def _row_clicked(self, key: str) -> None:
         if INDICATORS[key].provider == "di1c":
@@ -363,9 +440,93 @@ class MarketPanel(QFrame):
         else:
             self.open_chart.emit(key)
 
+    # favoritos -------------------------------------------------------------------------------
+    def _new_row(self, key: str) -> QuoteRow:
+        row = QuoteRow(key)
+        row.clicked.connect(self._row_clicked)
+        row.add_requested.connect(self.add_to_chart.emit)
+        row.star_toggled.connect(self._star_toggled)
+        row.set_favorite(key in self.favorites)
+        return row
+
+    def _fav_row(self, key: str) -> QuoteRow:
+        row = self.fav_rows.get(key)
+        if row is None:
+            row = self.fav_rows[key] = self._new_row(key)
+            origin = self.rows[key]
+            if origin.last_ok is not None:
+                row.show_quote(origin.last_ok)
+            row.plus.setVisible(origin.plus.isVisible())
+        return row
+
+    def _star_toggled(self, key: str, on: bool) -> None:
+        if on and key not in self.favorites:
+            self.favorites.append(key)
+        elif not on and key in self.favorites:
+            self.favorites.remove(key)
+        self.rows[key].set_favorite(on)
+        if not on and key in self.fav_rows:
+            self.fav_rows.pop(key).deleteLater()  # sai dos favoritos: a cópia vai embora
+        self._relayout()
+        self.favorites_changed.emit(list(self.favorites))
+
+    def set_only_favorites(self, on: bool) -> None:
+        self.only_favorites = on
+        if self.star_filter.isChecked() != on:
+            self.star_filter.setChecked(on)
+        self._paint_filter()
+        self._relayout()
+        self.only_favorites_changed.emit(on)
+
+    def _paint_filter(self) -> None:
+        on = self.star_filter.isChecked()
+        self.star_filter.setText("★" if on else "☆")
+        self.star_filter.setStyleSheet(
+            f"color: {'#e3b341' if on else theme.MUTED}; font-size: 15px;"
+        )
+        self.star_filter.setToolTip(
+            icons.tip(
+                "Só favoritos" if on else "Todos os indicadores",
+                "Clique para mostrar todos (favoritos continuam no topo)." if on
+                else "Clique para mostrar só os favoritos (marcados com ★ na lista).",
+            )
+        )  # fmt: skip
+
+    def _relayout(self) -> None:
+        """Favoritos no topo (na ordem em que foram marcados); depois todos os grupos de origem,
+        onde o favorito também aparece."""
+        lay = self._layout
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.setParent(None)  # sai do layout sem ser apagado (é reposto abaixo)
+        fav_rows = [self._fav_row(k) for k in self.favorites]
+        lay.addWidget(self.fav_header)
+        self.fav_header.button.setText(f"{FAV_GROUP} ({len(fav_rows)})")
+        lay.addWidget(self._fav_empty)
+        self._fav_empty.setVisible(not fav_rows and self.fav_header.expanded)
+        for row in fav_rows:
+            lay.addWidget(row)
+            row.setVisible(self.fav_header.expanded)
+        for group, header in self.headers.items():
+            rest = self._group_rows[group]
+            show_group = not self.only_favorites and bool(rest)
+            lay.addWidget(header)
+            header.setVisible(show_group)
+            for row in rest:
+                lay.addWidget(row)
+                row.setVisible(show_group and header.expanded)
+        lay.addStretch(1)
+
     def _show_group(self, group: str, shown: bool) -> None:
+        if group == FAV_GROUP:
+            for row in self.fav_rows.values():
+                row.setVisible(shown)
+            self._fav_empty.setVisible(shown and not self.favorites)
+            return
         for row in self._group_rows.get(group, []):
-            row.setVisible(shown)
+            row.setVisible(shown and not self.only_favorites)
 
     def _apply_default_collapse(self, yahoo: bool) -> None:
         """Grupos que dependem só do Yahoo ficam recolhidos enquanto ele está desativado."""

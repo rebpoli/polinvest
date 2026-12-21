@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -9,10 +10,12 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QCompleter,
+    QFrame,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
@@ -31,12 +34,17 @@ from polinvest.gui.data_page import DataPage, Updater, default_updater
 from polinvest.gui.funds import FundsPage
 from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
+from polinvest.gui.optimizer_page import OptimizerPage
 from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.gui.profile_page import ProfilePage
+from polinvest.gui.simulator import SimulatorPage
 from polinvest.gui.status import StatusIndicator
 from polinvest.gui.status_page import StatusPage
 from polinvest.gui.workspace import ChartWorkspace, Preset
 from polinvest.market.history import HISTORY
+from polinvest.market.profile import from_dict as profile_from_dict
+from polinvest.market.profile import to_dict as profile_to_dict
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
 
@@ -95,6 +103,15 @@ class MainWindow(QMainWindow):
             )
         )
         self.status_page = StatusPage(self.data_page, db_path, self.yahoo_action)
+        # MVP: Simulador (F2), Perfil (F3) e Otimizador (F4). Perfil → Otimizador → Simulador.
+        self.simulator = SimulatorPage(db_path)
+        self.profile = ProfilePage(db_path)
+        self.optimizer = OptimizerPage(db_path)
+        self.profile.bands_changed.connect(self.optimizer.set_bands)
+        self.optimizer.send_to_simulator.connect(self._to_simulator)
+        for page in (self.simulator, self.profile, self.optimizer):
+            page.set_enable_yahoo(self.settings.enable_yahoo)
+        self.optimizer.set_bands(self.profile.current_bands())
         self.funds.reg_running.connect(self.status_page.set_reg_running)
         self.status_page.reg_btn.clicked.connect(self.funds.toggle_regulations)
         pages = {p.key: p for p in PAGES}
@@ -104,14 +121,17 @@ class MainWindow(QMainWindow):
             ("chart", "Gráfico", self.workspace),
             ("funds", "Fundos", self.funds),
             ("status", "Status", self.status_page),
-            *[
-                (k, pages[k].nav, InfoPage(pages[k]))
-                for k in ("simulator", "synthetic", "profile", "optimizer", "portfolio")
-            ],
+            ("simulator", pages["simulator"].nav, self.simulator),
+            ("synthetic", pages["synthetic"].nav, InfoPage(pages["synthetic"])),
+            ("profile", pages["profile"].nav, self.profile),
+            ("optimizer", pages["optimizer"].nav, self.optimizer),
+            ("portfolio", pages["portfolio"].nav, InfoPage(pages["portfolio"])),
         ]
         self.stack = QStackedWidget()
+        wide = (self.simulator, self.profile, self.optimizer)
         for _key, _label, widget in self.sessions:
-            self.stack.addWidget(widget)
+            # telas largas rolam na horizontal em vez de alargar a janela (painéis laterais abertos)
+            self.stack.addWidget(_scrolling(widget) if widget in wide else widget)
         # a largura mínima vale só para a sessão visível (senão a mais larga trava a janela toda)
         self.stack.currentChanged.connect(self._fit_stack)
         self._build_toolbar()
@@ -122,7 +142,11 @@ class MainWindow(QMainWindow):
             refresh_seconds=self.settings.refresh_seconds,
             fetcher=fetcher,
             auto_refresh=auto_refresh,
+            favorites=self.settings.market_favorites,
+            only_favorites=self.settings.market_only_favorites,
         )
+        self.market.favorites_changed.connect(self._on_favorites)
+        self.market.only_favorites_changed.connect(self._on_only_favorites)
         self.market.yahoo_toggled.connect(self._on_yahoo)
         self.market.open_chart.connect(self.open_chart)
         self.market.open_curve.connect(self.open_curve)
@@ -519,6 +543,7 @@ class MainWindow(QMainWindow):
             "chart": chart,
             "funds": self.funds.view_state(),
             "info_key": self.info.key or "",
+            "profile": profile_to_dict(self.profile.current_bands()),
         }
 
     def restore_view_state(self, state: dict[str, object]) -> None:
@@ -534,6 +559,11 @@ class MainWindow(QMainWindow):
         funds = state.get("funds")
         if isinstance(funds, dict):
             self.funds.restore_view(funds)
+        bands = state.get("profile")
+        if isinstance(bands, dict):
+            with contextlib.suppress(KeyError, TypeError, ValueError):  # versão antiga: padrão
+                self.profile.set_bands(profile_from_dict(bands))
+        self.optimizer.set_bands(self.profile.current_bands())
         info_key = state.get("info_key")
         if isinstance(info_key, str) and info_key:
             self.info.show_key(info_key)
@@ -578,4 +608,27 @@ class MainWindow(QMainWindow):
 
     def _on_yahoo(self, checked: bool) -> None:
         self.settings.enable_yahoo = checked
+        for page in (self.simulator, self.profile, self.optimizer):
+            page.set_enable_yahoo(checked)
         self._save()
+
+    def _on_favorites(self, keys: list[str]) -> None:
+        self.settings.market_favorites = list(keys)
+        self._save()
+
+    def _on_only_favorites(self, on: bool) -> None:
+        self.settings.market_only_favorites = on
+        self._save()
+
+    def _to_simulator(self, weights: dict[str, float], name: str) -> None:
+        """Otimizador → Simulador: a carteira escolhida vai para a simulação com aportes."""
+        self.simulator.load_portfolio(weights, name)
+        self.set_session("simulator")
+
+
+def _scrolling(page: QWidget) -> QScrollArea:
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(page)
+    return area

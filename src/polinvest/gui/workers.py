@@ -120,10 +120,14 @@ class Job(QRunnable):
     `label` descreve o trabalho no sinalizador de status (ex.: "carregando BOVA11")."""
 
     def __init__(
-        self, fn: Callable[[Callable[[str], None]], Any], label: str = "processando"
+        self,
+        fn: Callable[[Callable[[str], None]], Any],
+        label: str = "processando",
+        owner: QObject | None = None,
     ) -> None:
         super().__init__()
-        self.signals = JobSignals()
+        # com dono, os sinais morrem junto com ele: resposta de tela já fechada é descartada
+        self.signals = JobSignals(owner)
         self._fn = fn
         self.label = label
 
