@@ -1,4 +1,4 @@
-"""Painel Atividades: o que está rodando em segundo plano e o registro do que foi feito.
+"""Atividades (sessão Status): o que está rodando em segundo plano e o registro do que foi feito.
 
 Em cima, as tarefas em andamento (há quanto tempo e a última mensagem); embaixo, o registro com
 hora de cada passo (atualização da base, robô de regulamentos, cálculos). O registro também vai
@@ -10,7 +10,6 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
-    QDockWidget,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -26,7 +25,7 @@ from polinvest.gui import workers
 
 
 class ActivityView(QWidget):
-    """Tarefas em andamento + registro (usado na sessão Status e no painel acoplável)."""
+    """Tarefas em andamento + registro (aba Atividades da sessão Status)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -108,16 +107,3 @@ class ActivityView(QWidget):
         self.summary.setText(
             f"{len(rows)} tarefa(s) em andamento." if rows else "Nada rodando agora."
         )
-
-
-class ActivityDock(QDockWidget):
-    """Painel acoplável "Atividades": acompanhar o que roda enquanto usa outra sessão."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("Atividades", parent)
-        self.setObjectName("activity_dock")
-        self.view = ActivityView()
-        self.setWidget(self.view)
-
-    def refresh(self) -> None:
-        self.view.refresh()

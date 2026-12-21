@@ -25,7 +25,6 @@ from polinvest import __version__
 from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, workers
-from polinvest.gui.activity_panel import ActivityDock
 from polinvest.gui.chart import ChartWindow
 from polinvest.gui.curve import CurveWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
@@ -136,8 +135,6 @@ class MainWindow(QMainWindow):
         from polinvest.data.store import default_db_path
 
         workers.activity().log_file = (db_path or default_db_path()).parent / "atividades.log"
-        self.activity = ActivityDock(self)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
         self.data_page.focused.connect(self.info.show_key)
         self._tip_filter = TipFilter(self)
         app = QApplication.instance()
@@ -298,14 +295,6 @@ class MainWindow(QMainWindow):
             "Pode ser solto como janela à parte.",
             self.settings.show_info,
         )  # fmt: skip
-        self.activity_action = toggle(
-            "Atividades", "line", "Painel de atividades",
-            "Mostra o que está rodando em segundo plano (atualização da base, robô de regulamentos, "
-            "cálculos), há quanto tempo, o passo atual e um registro com hora de tudo. O registro "
-            "também fica em atividades.log, na pasta de dados. Clicar no sinalizador da barra de "
-            "status, embaixo, também abre.",
-            self.settings.show_activity,
-        )  # fmt: skip
         self.tips_action = toggle(
             "Dicas", "average", "Dicas ao passar o mouse",
             "Liga ou desliga as explicações em pop-up dos botões e controles.",
@@ -314,14 +303,11 @@ class MainWindow(QMainWindow):
         self.market_action.toggled.connect(self._on_show_market)
         self.info_action.toggled.connect(self._on_show_info)
         self.info.visibilityChanged.connect(self._info_visibility)
-        self.activity_action.toggled.connect(self._on_show_activity)
-        self.activity.visibilityChanged.connect(self._activity_visibility)
         self.tips_action.toggled.connect(self._on_show_tips)
         self.yahoo_action.toggled.connect(self.market.yahoo_box.setChecked)
         self.market.yahoo_toggled.connect(self._sync_yahoo_action)
         self._on_show_market(self.settings.show_market)
         self._on_show_info(self.settings.show_info)
-        self._on_show_activity(self.settings.show_activity)
         self._on_show_tips(self.settings.show_tips)
 
         bar.addSeparator()
@@ -367,25 +353,6 @@ class MainWindow(QMainWindow):
             else:
                 page.setSizePolicy(ignored, ignored)
         self.stack.adjustSize()
-
-    def _on_show_activity(self, shown: bool) -> None:
-        self.activity.setVisible(shown)
-        if shown and not self.activity.isFloating():
-            self.resizeDocks([self.activity], [230], Qt.Orientation.Vertical)
-        if shown:
-            self.activity.raise_()
-            self.activity.refresh()
-        self.settings.show_activity = shown
-        self._save()
-
-    def _activity_visibility(self, visible: bool) -> None:
-        if (
-            not visible
-            and not self.isMinimized()
-            and self.isVisible()
-            and self.activity_action.isChecked()
-        ):
-            self.activity_action.setChecked(False)
 
     def _info_visibility(self, visible: bool) -> None:
         # fechado pelo "x" do próprio painel (sem minimizar a janela): reflete na barra

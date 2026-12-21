@@ -31,7 +31,6 @@ class Settings:
     panel_keys: list[str] = field(default_factory=list)  # vazio = lista padrão
     show_market: bool = True  # painel "Mercado hoje"
     show_info: bool = True  # painel "Sobre"
-    show_activity: bool = False  # painel "Atividades" (tarefas em segundo plano e registro)
     show_tips: bool = True  # dicas em pop-up ao passar o mouse
     auto_update: bool = True  # atualiza a base diária em segundo plano ao abrir o app
     last_auto_update: str = ""  # ISO 8601 da última atualização automática
