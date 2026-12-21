@@ -68,7 +68,7 @@ WEIGHTS = {  # critério → (coluna, maior é melhor?, peso)
     "Contra o índice": ("info_ratio", True, 0.15),  # ganho sobre o índice por unidade de desvio
     "Volatilidade": ("vol_12m", False, 0.15),
     "Pior queda": ("max_dd_36m", True, 0.10),  # menos negativo = melhor
-    "Custo (taxa)": ("taxa_adm", False, 0.10),
+    "Custo (taxa)": ("taxa_total", False, 0.10),  # inclui a dos fundos investidos
 }
 STAR_CUTS = [(0.90, 5), (0.675, 4), (0.325, 3), (0.10, 2), (0.0, 1)]
 

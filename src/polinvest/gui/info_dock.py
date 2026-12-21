@@ -104,6 +104,19 @@ def _pct(v: object, digits: int = 2, *, signed: bool = False) -> str:
     )
 
 
+def _perf_text(v: object) -> str:
+    """Taxa de performance: número vira "20% do que exceder o índice"; texto passa como está."""
+    if v is None or v == "":
+        return "—"
+    try:
+        x = float(str(v).replace(",", "."))
+    except ValueError:
+        return str(v)
+    return (
+        "não há" if x == 0 else f"{fmt.num(x, 2).rstrip('0').rstrip(',')}% do que exceder o índice"
+    )
+
+
 def describe_fund(fund_id: str, db_path: Path | None) -> str:
     """Cadastro, lâmina e números de um fundo (CVM)."""
     import html
@@ -334,9 +347,45 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
         )
         table(f"Estilo e índice (retornos semanais{span})", rows_s)
 
+    fee_rows: list[tuple[str, str]] = []
+    tot = g("fee_total.taxa_total")
+    if isinstance(tot, (int, float)) and tot == tot:
+        src = str(g("fee_total.taxa_propria_src") or "")
+        own_v = g("fee_total.taxa_propria")
+        fee_rows.append(("Taxa total", f"{fmt.num(float(tot), 2)} % a.a."))
+        if isinstance(own_v, (int, float)) and own_v == own_v:
+            fee_rows.append(("Taxa própria", f"{fmt.num(float(own_v), 2)} % a.a. ({src})"))
+        if g("fee_total.aviso"):
+            fee_rows.append(("⚠ Fundos investidos", str(g("fee_total.aviso"))))
+    if g("regdoc.status") in ("ok", "parcial"):
+
+        def pc(key: str) -> str:
+            v = g(f"regdoc.{key}")
+            return f"{fmt.num(float(v), 2)}%" if isinstance(v, (int, float)) and v == v else "—"
+
+        parts = [f"{name} {pc(k)}" for name, k in (("adm.", "adm"), ("gestão", "gestao"),
+                 ("distribuição máx.", "distrib_max"), ("previdência", "estrut"), ("global", "global"))
+                 if pc(k) != "—"]  # fmt: skip
+        teto = pc("total_max")
+        docs = str(g("regdoc.docs") or "").replace("|", ", ")
+        vig = g("regdoc.vigencia")
+        fee_rows.append(("Regulamento (CVM)", "; ".join(parts) + (f"; teto {teto} a.a." if teto != "—" else "")
+                         + (" — a taxa máxima já inclui a dos fundos investidos" if g("regdoc.nested_included") else "")))  # fmt: skip
+        if g("regdoc.custodia_max") is not None:
+            fee_rows.append(("Custódia (máx.)", pc("custodia_max") + " a.a."))
+        fee_rows.append(("Documento", f"{docs}" + (f", vigente desde {vig:%d/%m/%Y}" if hasattr(vig, "strftime") else "")
+                         + (f" · lido em {g('regdoc.checked_at'):%d/%m/%Y}" if hasattr(g("regdoc.checked_at"), "strftime") else "")))  # fmt: skip
+    elif g("regdoc.status") == "falhou":
+        fee_rows.append(
+            (
+                "Regulamento (CVM)",
+                "baixado, mas as taxas não foram lidas automaticamente (fica para revisão)",
+            )
+        )
     table("Custos e regras (CVM)", [
-        ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nos arquivos abertos"),
-        ("Taxa de performance", str(g("lamina.taxa_perf") or g("extrato.taxa_perf") or g("registry.taxa_perf") or "—")),
+        *fee_rows,
+        ("Taxa de adm. (lâmina/extrato/cadastro)", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nesses arquivos"),
+        ("Taxa de performance", _perf_text(g("lamina.taxa_perf") or g("extrato.taxa_perf") or g("regdoc.performance") or g("registry.taxa_perf"))),
         ("Risco (1 a 5, do gestor)", f"{int(float(risk))}" if isinstance(risk, (int, float)) else "—"),
         ("Aplicação mínima", f"R$ {fmt.num(float(aplic), 2)}" if isinstance(aplic, (int, float)) else "—"),
         ("Resgate", resgate),

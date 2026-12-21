@@ -134,6 +134,17 @@ CREATE TABLE IF NOT EXISTS fund_portfolio (  -- carteira (CDA CVM), já aberta a
     ACOES DOUBLE, EXT DOUBLE, CAIXA DOUBLE, FUNDO DOUBLE, CONF DOUBLE, OUTRO DOUBLE,
     credito VARCHAR, credito_why VARCHAR, detail_date DATE, sigilo DOUBLE
 );
+CREATE TABLE IF NOT EXISTS fund_regdoc (     -- taxas lidas do anexo/regulamento vigente na CVM (robô)
+    fund_id VARCHAR PRIMARY KEY, checked_at TIMESTAMP, found BOOLEAN, docs VARCHAR, vigencia DATE,
+    adm DOUBLE, adm_max DOUBLE, gestao DOUBLE, gestao_max DOUBLE, distrib_max DOUBLE, estrut DOUBLE,
+    "global" DOUBLE, global_max DOUBLE, custodia_max DOUBLE, performance VARCHAR,
+    nested_included BOOLEAN, status VARCHAR, total DOUBLE, total_max DOUBLE, excerpt VARCHAR
+);
+CREATE TABLE IF NOT EXISTS fund_fee_total (   -- taxa consolidada: própria + fundos investidos
+    fund_id VARCHAR PRIMARY KEY, taxa_propria DOUBLE, taxa_propria_src VARCHAR, taxa_teto BOOLEAN,
+    pct_fundos DOUBLE, taxa_investidas DOUBLE, cobertura DOUBLE, incluida BOOLEAN, taxa_total DOUBLE,
+    aviso VARCHAR
+);
 CREATE TABLE IF NOT EXISTS cda_positions (    -- posições da CDA já lidas, por mês (evita reler o zip)
     month VARCHAR, fund_id VARCHAR, date DATE, bucket VARCHAR, label VARCHAR, child VARCHAR,
     fidc_like BOOLEAN, value DOUBLE
@@ -652,7 +663,7 @@ class DataStore:
         """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
         out: dict[str, object] = {}
         tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato", "fund_portfolio"]
-        tables += ["fund_style", "fund_fee_hist"]
+        tables += ["fund_style", "fund_fee_hist", "fund_regdoc", "fund_fee_total"]
         if self._run(
             "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
         )[0][0]:
@@ -687,6 +698,105 @@ class DataStore:
         finally:
             self.con.unregister("incoming_pf")
             self.con.unregister("incoming_top")
+
+    # --- robô de regulamentos e taxa consolidada -------------------------------------------------
+    def regdoc_names(self, fund_id: str) -> set[str]:
+        rows = self._run("SELECT docs FROM fund_regdoc WHERE fund_id = ?", [fund_id])
+        if not rows or not rows[0][0]:
+            return set()
+        return {d.split(":", 1)[1] for d in str(rows[0][0]).split("|") if ":" in d}
+
+    def save_regdoc(self, fund_id: str, found: bool, docs: list[tuple[str, str, str]],
+                    row: dict[str, object] | None) -> None:  # fmt: skip
+        """Grava o resultado da leitura. ``row`` None: documentos iguais aos já lidos (só a data)."""
+        names = "|".join(f"{kind}:{name}" for kind, name, _v in docs)
+        vig = max((v for _k, _n, v in docs if v), default=None)
+        if row is None:
+            self._run(
+                "UPDATE fund_regdoc SET checked_at = now(), found = ?, docs = ? WHERE fund_id = ?",
+                [found, names, fund_id],
+            )
+            return
+        cols = ["adm", "adm_max", "gestao", "gestao_max", "distrib_max", "estrut", "global",
+                "global_max", "custodia_max", "performance", "nested_included", "status", "total",
+                "total_max", "excerpt"]  # fmt: skip
+        self._run(
+            "INSERT OR REPLACE INTO fund_regdoc VALUES (?, now(), ?, ?, ?, "
+            + ", ".join("?" for _ in cols)
+            + ")",
+            [fund_id, found, names, vig, *[row.get(c) for c in cols]],
+        )
+
+    def regdoc_candidates(self, limit: int, recheck_days: int = 120) -> list[str]:
+        """Fundos (CNPJ da classe) a consultar: nunca consultados ou vencidos; primeiro os sem
+        taxa, depois os que investem em outros fundos, depois os maiores."""
+        rows = self._run(
+            f"""
+            WITH f AS (
+                SELECT split_part(s.fund_id, '-', 1) AS id, max(s.pl) AS pl FROM fund_stats s
+                WHERE s.last_date >= (SELECT max(last_date) FROM fund_stats) - INTERVAL 20 DAY
+                GROUP BY 1
+            ), fees AS (
+                SELECT fund_id AS id, taxa_adm FROM fund_lamina WHERE taxa_adm IS NOT NULL
+                UNION ALL SELECT fund_id, taxa_adm FROM fund_extrato WHERE taxa_adm IS NOT NULL
+            ), fic AS (SELECT DISTINCT fund_id AS id FROM cda_positions WHERE bucket = 'FUNDO')
+            SELECT f.id FROM f
+            LEFT JOIN fund_regdoc r ON r.fund_id = f.id
+            WHERE r.checked_at IS NULL OR r.checked_at < now() - INTERVAL {int(recheck_days)} DAY
+            ORDER BY (f.id IN (SELECT id FROM fees)), (f.id NOT IN (SELECT id FROM fic)),
+                     r.checked_at NULLS FIRST, f.pl DESC NULLS LAST
+            LIMIT {int(limit)}
+            """
+        )
+        return [str(r[0]) for r in rows]
+
+    def compute_fee_total(self) -> int:
+        """Taxa total de cada fundo: a própria + a dos fundos investidos (pela carteira da CVM, em
+        cascata). Se o regulamento diz que a taxa máxima já inclui as dos investidos, não soma de
+        novo (usa a maior das duas). Grava avisos legíveis em ``fund_fee_total``."""
+        own = self.con.execute(
+            """
+            WITH ids AS (SELECT DISTINCT split_part(fund_id, '-', 1) AS id FROM fund_stats
+                         UNION SELECT DISTINCT child FROM cda_positions WHERE child <> '')
+            SELECT ids.id AS fund_id,
+                   coalesce(CASE WHEN g.status = 'ok' THEN g.total END, l.taxa_adm, e.taxa_adm,
+                            r.taxa_adm, g.total_max, h.taxa_adm) AS taxa,
+                   CASE WHEN g.status = 'ok' AND g.total IS NOT NULL THEN 'regulamento CVM'
+                        WHEN l.taxa_adm IS NOT NULL THEN 'lâmina'
+                        WHEN e.taxa_adm IS NOT NULL THEN 'extrato'
+                        WHEN r.taxa_adm IS NOT NULL THEN 'cadastro antigo'
+                        WHEN g.total_max IS NOT NULL THEN 'regulamento CVM (teto)'
+                        WHEN h.taxa_adm IS NOT NULL THEN 'histórico do cadastro' END AS src,
+                   coalesce(g.nested_included, false) AS incluida
+            FROM ids
+            LEFT JOIN fund_regdoc g ON g.fund_id = ids.id
+            LEFT JOIN fund_lamina l ON l.fund_id = ids.id
+            LEFT JOIN fund_extrato e ON e.fund_id = ids.id
+            LEFT JOIN fund_registry r ON r.fund_id = ids.id
+            LEFT JOIN fund_fee_hist h ON h.fund_id = ids.id
+            """
+        ).df()
+        edges = self.con.execute(
+            """
+            WITH last AS (SELECT fund_id, max(date) AS d FROM cda_positions GROUP BY 1),
+            pos AS (SELECT c.* FROM cda_positions c JOIN last l ON c.fund_id = l.fund_id AND c.date = l.d),
+            tot AS (SELECT fund_id, sum(value) AS t FROM pos GROUP BY 1)
+            SELECT p.fund_id, p.child, sum(p.value) / any_value(t.t) AS w
+            FROM pos p JOIN tot t USING (fund_id)
+            WHERE p.bucket = 'FUNDO' AND p.child <> '' AND p.child <> p.fund_id AND t.t > 0
+            GROUP BY p.fund_id, p.child
+            """
+        ).df()
+        from polinvest.market.fund_fees import consolidate
+
+        out = consolidate(own, edges)
+        self.con.register("incoming_fee_total", out)
+        try:
+            self._run("DELETE FROM fund_fee_total")
+            self._run("INSERT INTO fund_fee_total SELECT * FROM incoming_fee_total")
+        finally:
+            self.con.unregister("incoming_fee_total")
+        return len(out)
 
     def cda_months(self) -> set[str]:
         return {str(r[0]) for r in self._run("SELECT DISTINCT month FROM cda_positions")}
@@ -760,6 +870,9 @@ class DataStore:
                        AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
                    s.pl, s.holders,
                    coalesce(l.taxa_adm, e.taxa_adm, r.taxa_adm, h.taxa_adm) AS taxa_adm,
+                   coalesce(ft.taxa_total, l.taxa_adm, e.taxa_adm, r.taxa_adm, h.taxa_adm) AS taxa_total,
+                   ft.aviso AS taxa_aviso, ft.taxa_propria_src, ft.taxa_teto, ft.pct_fundos,
+                   ft.taxa_investidas, ft.incluida AS taxa_incluida,
                    CASE WHEN l.taxa_adm IS NOT NULL THEN 'lâmina'
                         WHEN e.taxa_adm IS NOT NULL THEN 'extrato ' || strftime(e.date, '%m/%Y')
                         WHEN r.taxa_adm IS NOT NULL THEN 'cadastro antigo'
@@ -786,6 +899,7 @@ class DataStore:
             LEFT JOIN fund_lamina l ON l.fund_id IN (s.fund_id, split_part(s.fund_id, '-', 1))
             LEFT JOIN fund_extrato e ON e.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_fee_hist h ON h.fund_id = split_part(s.fund_id, '-', 1)
+            LEFT JOIN fund_fee_total ft ON ft.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_portfolio p ON p.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_style st ON st.fund_id = s.fund_id
             WHERE coalesce(r.exclusivo, false) = false OR prev

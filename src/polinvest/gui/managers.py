@@ -13,17 +13,20 @@ from PySide6.QtWidgets import QHeaderView, QLabel, QTableView, QVBoxLayout, QWid
 
 from polinvest import fmt
 from polinvest.gui import theme
+from polinvest.gui.multisort import SortBar, SortKeys, clicked_keys, header_label, sort_frame
 
 Index = QModelIndex | QPersistentModelIndex
+ASC_FIRST = frozenset({"brand", "taxa", "low"})  # 1º clique: do menor para o maior
+DEFAULT_SORT: SortKeys = [("nota", False), ("pl", False)]
 SHRINK = 5  # fundos "médios" somados a cada gestor: poucos fundos não bastam para liderar
 
 COLUMNS = [  # coluna, título, formato, dica
     ("brand", "Gestor", "text", "Marca do gestor (agrupa as gestoras do mesmo grupo). Duplo clique abre os fundos dele."),
+    ("fundos", "Fundos", "int", "Fundos do gestor na lista filtrada"),
     ("nota", "Nota", "num1", "Nota consolidada de 0 a 10: média das notas dos fundos, puxada para a média geral "
      f"quando o gestor tem poucos fundos com nota (como se tivesse mais {SHRINK} fundos medianos)."),
     ("nota_media", "Média", "num1", "Média simples das notas dos fundos com nota"),
     ("nota_pl", "Pond. PL", "num1", "Média das notas ponderada pelo patrimônio de cada fundo"),
-    ("fundos", "Fundos", "int", "Fundos do gestor na lista filtrada"),
     ("com_nota", "c/ nota", "int", "Fundos com nota (12 meses de cota, pares suficientes e dados confiáveis)"),
     ("top", "★4–5", "pct0", "Parte dos fundos com nota que têm 4 ou 5 estrelas"),
     ("low", "★1–2", "pct0", "Parte dos fundos com nota que têm 1 ou 2 estrelas"),
@@ -51,7 +54,7 @@ def manager_table(df: pd.DataFrame) -> pd.DataFrame:
     d["_pl"] = pl
     d["_spl"] = d["_s"] * pl
     d["_wpl"] = pl.where(d["_s"].notna(), 0.0)
-    fee = pd.to_numeric(d.get("taxa_adm"), errors="coerce")
+    fee = pd.to_numeric(d.get("taxa_total", d.get("taxa_adm")), errors="coerce")  # com investidos
     d["_fpl"] = fee * pl
     d["_fw"] = pl.where(fee.notna(), 0.0)
     g = d.groupby("_brand")
@@ -84,11 +87,17 @@ class ManagersModel(QAbstractTableModel):
     def __init__(self) -> None:
         super().__init__()
         self.df = pd.DataFrame(columns=[c for c, *_ in COLUMNS])
+        self.sort_keys: SortKeys = []
 
     def set_frame(self, df: pd.DataFrame) -> None:
         self.beginResetModel()
-        self.df = df.reset_index(drop=True)
+        self.df = sort_frame(df, self.sort_keys or DEFAULT_SORT).reset_index(drop=True)
         self.endResetModel()
+
+    def set_sort(self, keys: SortKeys) -> None:
+        self.sort_keys = list(keys)
+        self.set_frame(self.df)
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(COLUMNS) - 1)
 
     def rowCount(self, parent: Index = QModelIndex()) -> int:  # noqa: B008
         return 0 if parent.isValid() else len(self.df)
@@ -102,9 +111,10 @@ class ManagersModel(QAbstractTableModel):
         if orientation != Qt.Orientation.Horizontal:
             return None
         if role == Qt.ItemDataRole.DisplayRole:
-            return COLUMNS[section][1]
+            return header_label(COLUMNS[section][1], COLUMNS[section][0], self.sort_keys)
         if role == Qt.ItemDataRole.ToolTipRole:
-            return COLUMNS[section][3]
+            return (COLUMNS[section][3] + "<br><i>Clique: ordena · Shift+clique: acrescenta critério "
+                    "(até 4) · Ctrl+clique: tira</i>")  # fmt: skip
         return None
 
     def data(self, index: Index, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
@@ -141,12 +151,7 @@ class ManagersModel(QAbstractTableModel):
         return None
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
-        col = COLUMNS[column][0]
-        self.beginResetModel()
-        self.df = self.df.sort_values(
-            col, ascending=order == Qt.SortOrder.AscendingOrder, na_position="last", kind="stable"
-        ).reset_index(drop=True)
-        self.endResetModel()
+        self.set_sort([(COLUMNS[column][0], order == Qt.SortOrder.AscendingOrder)])
 
 
 class ManagersView(QWidget):
@@ -160,28 +165,30 @@ class ManagersView(QWidget):
         self.info.setObjectName("muted")
         self.info.setWordWrap(True)
         lay.addWidget(self.info)
+        self.sort_bar = SortBar("maior nota consolidada")
+        self.sort_bar.changed.connect(self.set_sort)
+        lay.addWidget(self.sort_bar)
         self.model = ManagersModel()
         self.table = QTableView()
         self.table.setModel(self.model)
-        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSectionsClickable(True)
+        self.table.horizontalHeader().sectionClicked.connect(self._header_clicked)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(24)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(len(COLUMNS) - 1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setStretchLastSection(True)  # "Tipos principais" fica com a sobra
+        self.sort_bar.show_keys([], {})
+        self.table.setColumnWidth(0, 230)
         for i in range(1, len(COLUMNS) - 1):
             self.table.setColumnWidth(i, 66)
-        self.table.horizontalHeader().setSortIndicator(1, Qt.SortOrder.DescendingOrder)
         self.table.doubleClicked.connect(self._double)
         lay.addWidget(self.table, 1)
 
     def set_funds(self, df: pd.DataFrame) -> None:
         table = manager_table(df)
         self.model.set_frame(table)
-        sec = self.table.horizontalHeader().sortIndicatorSection()
-        self.model.sort(sec, self.table.horizontalHeader().sortIndicatorOrder())
         rated = int(table["com_nota"].sum()) if not table.empty else 0
         self.info.setText(
             f"{len(table):,} gestores · {rated:,} fundos com nota na lista filtrada (os filtros da "
@@ -189,6 +196,13 @@ class ManagersView(QWidget):
             f"para a média geral quando há poucos fundos (+{SHRINK} medianos). Duplo clique abre os "
             "fundos do gestor.".replace(",", ".")
         )
+
+    def set_sort(self, keys: SortKeys) -> None:
+        self.model.set_sort(keys)
+        self.sort_bar.show_keys(keys, {c: t for c, t, *_ in COLUMNS})
+
+    def _header_clicked(self, section: int) -> None:
+        self.set_sort(clicked_keys(self.model.sort_keys, COLUMNS[section][0], ASC_FIRST))
 
     def _double(self, index: QModelIndex) -> None:
         if index.isValid():

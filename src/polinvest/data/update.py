@@ -12,7 +12,7 @@ import pandas as pd
 from polinvest.data.catalog import SERIES, SeriesSpec
 from polinvest.data.derived import DERIVED
 from polinvest.data.download import Downloader, NotFound
-from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, cvm, tesouro
+from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, cvm, cvm_docs, tesouro
 from polinvest.data.store import DataStore
 from polinvest.data.validate import validate
 
@@ -185,10 +185,71 @@ def update_funds(
     n = store.compute_fund_stats()
     say("Fundos: análise de estilo e índice de comparação…")
     store.compute_fund_style()
+    # 6) regulamentos e anexos na CVM (taxas): aos poucos, com limite de tempo por atualização
+    update_fund_regulations(store, say, budget_s=REG_BUDGET_S)
+    say("Fundos: taxa total (própria + fundos investidos)…")
+    store.compute_fee_total()
     say("Fundos: classificação efetiva (tipo, risco, liquidez) e estrelas…")
     store.rate_funds()
     say(f"Fundos: {n} fundos ativos com estatísticas")
     return UpdateResult("FUNDOS", new, store.fund_rows(), store.fund_last_date(), 0, 0)
+
+
+REG_BUDGET_S = 600  # robô de regulamentos: até 10 min por atualização (continua na próxima)
+REG_BATCH = 400  # fundos considerados por vez (os que faltam vêm na próxima atualização)
+
+
+def fetch_fund_regulation(
+    store: DataStore, fund_id: str, client: cvm_docs.CvmDocsClient | None = None
+) -> str:
+    """Consulta a CVM para um fundo: baixa o anexo/regulamento vigente (se mudou), lê as taxas
+    e grava. Devolve o status (ok, parcial, falhou, igual, não achado)."""
+    cnpj = fund_id.split("-")[0]
+    client = client or cvm_docs.CvmDocsClient()
+    known = store.regdoc_names(cnpj)
+    with store.released():
+        docs = cvm_docs.fetch_docs(client, cnpj, known)
+    names = {n for _k, n, _v in docs.docs}
+    if docs.docs and names <= known and not docs.texts:
+        store.save_regdoc(cnpj, docs.found, docs.docs, None)
+        return "igual"
+    if not docs.found:
+        store.save_regdoc(cnpj, False, [], cvm_docs.Fees(status="não achado").as_row())
+        return "não achado"
+    fees = cvm_docs.merge([cvm_docs.parse_fees(t) for t in docs.texts])
+    store.save_regdoc(cnpj, True, docs.docs, fees.as_row())
+    return fees.status
+
+
+def update_fund_regulations(
+    store: DataStore, say: Callable[[str], None], *, budget_s: float, batch: int = REG_BATCH
+) -> int:
+    """Robô dos regulamentos: consulta os fundos em ordem de prioridade até o tempo acabar."""
+    import time
+
+    if not cvm_docs.pdftotext_available():
+        say("Fundos: regulamentos não lidos — instale poppler-utils (pdftotext)")
+        return 0
+    todo = store.regdoc_candidates(batch)
+    if not todo:
+        return 0
+    client = cvm_docs.CvmDocsClient()
+    start, done, stats = time.monotonic(), 0, {"ok": 0, "parcial": 0}
+    for fid in todo:
+        if time.monotonic() - start > budget_s:
+            break
+        say(
+            f"Fundos: regulamentos na CVM {done + 1}/{len(todo)} (taxas; o resto na próxima atualização)…"
+        )
+        try:
+            status = fetch_fund_regulation(store, fid, client)
+        except Exception as exc:  # um fundo com problema não para o robô
+            say(f"Fundos: regulamento de {fid} indisponível ({exc})")
+            continue
+        stats[status] = stats.get(status, 0) + 1
+        done += 1
+    say(f"Fundos: {done} regulamentos consultados ({stats.get('ok', 0)} com taxa lida)")
+    return done
 
 
 def update_fund_portfolios(

@@ -23,7 +23,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QGuiApplication
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,6 +38,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QTabWidget,
     QVBoxLayout,
@@ -46,9 +48,10 @@ from PySide6.QtWidgets import (
 
 from polinvest import fmt
 from polinvest.data.store import DataStore
-from polinvest.gui import icons, theme, workers
+from polinvest.gui import icons, multisort, theme, workers
 from polinvest.gui.flow import FlowLayout
 from polinvest.gui.managers import ManagersView
+from polinvest.gui.multisort import MAX_SORT, SortBar, SortKeys, clicked_keys, header_label
 from polinvest.market.fund_portfolio import CREDIT_SHORT
 from polinvest.market.fund_rating import (
     BY_CODE,
@@ -116,11 +119,12 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ("excess_12m", "vs índ.", "pct", "Retorno em 12 meses menos o do índice de comparação (p.p.)"),
     ("pl", "PL mi", "mi", "Patrimônio líquido, em milhões de reais"),
     (
-        "taxa_adm",
+        "taxa_total",
         "Taxa",
         "fee",
-        "Taxa de administração, % a.a. (lâmina, extrato ou cadastro da CVM; "
-        "em cinza: histórico do cadastro, pode estar desatualizada)",
+        "Taxa total, % a.a.: a do fundo (regulamento, lâmina, extrato ou cadastro da CVM) mais a "
+        "dos fundos em que ele investe. Laranja: inclui taxas de fundos investidos; cinza: taxa "
+        "antiga do histórico do cadastro.",
     ),
     ("ret_12m", "12m", "pct", "Retorno em 12 meses da cota (já líquido de taxas, sem impostos)"),
     ("ret_36m_aa", "3a a.a.", "pct", "Retorno de 3 anos, ao ano"),
@@ -128,45 +132,40 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ("max_dd_36m", "Queda 3a", "vol", "Pior queda: maior queda desde um pico nos últimos 3 anos"),
 ]
 SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
-MAX_SORT = 4  # critérios de ordenação encadeados
 DATA_COL_WIDTH = 70  # largura única das colunas de dados (depois de +, Fundo e Nota)
 # colunas em que o 1º clique ordena do menor para o maior (texto, custo, risco, prazo)
-ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_adm", "bench", "vol_12m"}
-SortKeys = list[tuple[str, bool]]  # (coluna, crescente?) na ordem de prioridade
-_SUP = "¹²³⁴"
+RENAMED = {"taxa_adm": "taxa_total"}  # colunas renomeadas (ordem salva em versões anteriores)
+ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_total", "bench", "vol_12m"}
+
+
+COUNT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class CountDelegate(QStyledItemDelegate):
+    """Item de lista com o número de fundos numa coluna à direita (alinhado)."""
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: Index) -> None:
+        super().paint(painter, option, index)
+        count = index.data(COUNT_ROLE)
+        if not count:
+            return
+        painter.save()
+        painter.setPen(QColor(theme.MUTED))
+        rect = option.rect.adjusted(0, 0, -6, 0)
+        painter.drawText(
+            rect, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), str(count)
+        )
+        painter.restore()
 
 
 def update_sort(keys: SortKeys, col: str, *, add: bool = False, remove: bool = False) -> SortKeys:
     """Clique: só essa coluna (de novo: inverte). Shift: acrescenta como próximo critério (já na
     lista: inverte o sentido). Ctrl: tira da lista."""
-    keys = list(keys)
-    pos = next((i for i, (c, _a) in enumerate(keys) if c == col), None)
-    if remove:
-        return [k for k in keys if k[0] != col]
-    if add:
-        if pos is not None:
-            keys[pos] = (col, not keys[pos][1])
-        elif len(keys) < MAX_SORT:
-            keys.append((col, col in ASC_FIRST))
-        else:
-            keys[-1] = (col, col in ASC_FIRST)
-        return keys
-    if keys == [(col, True)] or keys == [(col, False)]:
-        return [(col, not keys[0][1])]
-    return [(col, col in ASC_FIRST)]
+    return multisort.update_sort(keys, col, add=add, remove=remove, asc_first=ASC_FIRST)
 
 
 def sort_frame(df: pd.DataFrame, keys: SortKeys) -> pd.DataFrame:
-    cols, asc = [], []
-    for col, a in keys:
-        key = SORT_KEY.get(col, col)
-        key = key if key in df else col
-        if key in df and key not in cols:
-            cols.append(key)
-            asc.append(a)
-    if not cols:
-        return df
-    return df.sort_values(cols, ascending=asc, na_position="last", kind="stable")
+    return multisort.sort_frame(df, keys, SORT_KEY)
 
 
 PCT_COLS = {"pct", "vol"}
@@ -214,8 +213,40 @@ def bench_tooltip(row: pd.Series) -> str:
 
 
 def _old_fee(row: pd.Series) -> bool:
-    src = row.get("taxa_src")
+    src = row.get("taxa_propria_src") or row.get("taxa_src")
     return isinstance(src, str) and src.startswith("histórico")
+
+
+def _nested_fee(row: pd.Series) -> bool:
+    inv = row.get("taxa_investidas")
+    return (
+        isinstance(row.get("taxa_aviso"), str)
+        and bool(row.get("taxa_aviso"))
+        and isinstance(inv, float)
+        and inv > 0
+        and row.get("taxa_incluida") is not True
+    )
+
+
+def fee_tooltip(row: pd.Series) -> str:
+    e = html.escape
+    src = row.get("taxa_propria_src") or row.get("taxa_src")
+    total = row.get("taxa_total")
+    if not isinstance(src, str) or not src:
+        if isinstance(total, float) and total == total:
+            return f"Taxa só dos fundos investidos: {fmt.num(total, 2)}% a.a."
+        return ("Taxa não encontrada (regulamento, lâmina, extrato e cadastro da CVM). "
+                "<i>Clique direito → Buscar regulamento na CVM agora</i>")  # fmt: skip
+    lines = [f"<b>Taxa total: {fmt.num(float(total), 2)}% a.a.</b>" if isinstance(total, float) else "",
+             f"Taxa própria: {e(src)}"]  # fmt: skip
+    if row.get("taxa_teto") is True:
+        lines.append("<i>É o teto do regulamento (a cobrada pode ser menor).</i>")
+    if _old_fee(row):
+        lines.append("<i>Taxa antiga, de antes da adaptação à RCVM 175: pode ter mudado.</i>")
+    aviso = row.get("taxa_aviso")
+    if isinstance(aviso, str) and aviso:
+        lines.append(f"⚠ {e(aviso)}")
+    return "<br>".join(x for x in lines if x)
 
 
 def score_text(row: pd.Series) -> str:
@@ -356,14 +387,8 @@ class FundsModel(QAbstractTableModel):
     ) -> Any:
         if orientation != Qt.Orientation.Horizontal:
             return None
-        col = COLUMNS[section][0]
-        pos = next((i for i, (c, _a) in enumerate(self.sort_keys) if c == col), None)
         if role == Qt.ItemDataRole.DisplayRole:
-            if pos is None:
-                return COLUMNS[section][1]
-            arrow = "▲" if self.sort_keys[pos][1] else "▼"
-            num = _SUP[pos] if len(self.sort_keys) > 1 else ""
-            return f"{COLUMNS[section][1]} {num}{arrow}"
+            return header_label(COLUMNS[section][1], COLUMNS[section][0], self.sort_keys)
         if role == Qt.ItemDataRole.ToolTipRole:
             tip = COLUMNS[section][3] or ""
             how = ("<br><i>Clique: ordena por esta coluna · Shift+clique: acrescenta como próximo "
@@ -431,6 +456,8 @@ class FundsModel(QAbstractTableModel):
             "credit",
         ):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole and kind == "fee" and _nested_fee(row):
+            return QColor("#f0883e")  # soma taxas de fundos investidos
         if role == Qt.ItemDataRole.ForegroundRole and kind == "fee" and _old_fee(row):
             return QColor(theme.MUTED)  # taxa do histórico do cadastro: pode estar desatualizada
         if role == Qt.ItemDataRole.ForegroundRole and kind == "stars":
@@ -453,15 +480,7 @@ class FundsModel(QAbstractTableModel):
             if kind == "bench":
                 return bench_tooltip(row)
             if kind == "fee":
-                src = row.get("taxa_src")
-                if not isinstance(src, str) or not src:
-                    return "Taxa não encontrada na lâmina, no extrato nem no cadastro da CVM"
-                warn = (
-                    "<br><i>Taxa antiga, de antes da adaptação à RCVM 175: pode ter mudado.</i>"
-                    if _old_fee(row)
-                    else ""
-                )
-                return f"Fonte: {html.escape(src)}{warn}"
+                return fee_tooltip(row)
             if kind in ("tipo", "risk", "liq", "credit"):
                 return axis_tooltip(row, col)
             if kind == "stars":
@@ -734,6 +753,7 @@ class QuickFilters(QFrame):
         self.brand_search.textChanged.connect(self._filter_brands)
         lay.addWidget(self.brand_search)
         self.brands = QListWidget()
+        self.brands.setItemDelegate(CountDelegate(self.brands))
         self.brands.setToolTip(
             icons.tip(
                 BRAND_GROUP, "Marque um ou mais gestores (agrupados pela marca: Itaú, BB, XP…)."
@@ -754,8 +774,10 @@ class QuickFilters(QFrame):
         self.brands.blockSignals(True)
         self.brands.clear()
         for brand, n in counts.items():
-            item = QListWidgetItem(f"{brand}  ({int(n):,})".replace(",", "."))
+            item = QListWidgetItem(str(brand))
             item.setData(Qt.ItemDataRole.UserRole, str(brand))
+            item.setData(COUNT_ROLE, f"{int(n):,}".replace(",", "."))
+            item.setToolTip(f"{brand}: {int(n):,} fundos na lista".replace(",", "."))
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(
                 Qt.CheckState.Checked if brand in checked else Qt.CheckState.Unchecked
@@ -960,27 +982,8 @@ class FundsPage(QWidget):
         pb.addWidget(back)
         self.peer_bar.hide()
         flay.addWidget(self.peer_bar)
-        self.sort_bar = QFrame()
-        sb = QHBoxLayout(self.sort_bar)
-        sb.setContentsMargins(0, 0, 0, 0)
-        sb.setSpacing(4)
-        self.sort_title = QLabel("Ordem:")
-        self.sort_title.setObjectName("muted")
-        sb.addWidget(self.sort_title)
-        self.sort_chips = QHBoxLayout()
-        self.sort_chips.setSpacing(4)
-        sb.addLayout(self.sort_chips)
-        self.sort_hint = QLabel(
-            "clique no cabeçalho ordena · Shift+clique acrescenta critério (até 4) · Ctrl+clique tira"
-        )
-        self.sort_hint.setObjectName("muted")
-        sb.addWidget(self.sort_hint, 1)
-        self.sort_clear = QPushButton("Limpar ordem")
-        self.sort_clear.setToolTip(
-            "Tira todos os critérios e volta à ordem padrão (maior PL primeiro)"
-        )
-        self.sort_clear.clicked.connect(lambda: self.set_sort([]))
-        sb.addWidget(self.sort_clear)
+        self.sort_bar = SortBar("maior PL")
+        self.sort_bar.changed.connect(self.set_sort)
         flay.addWidget(self.sort_bar)
         self._refresh_sort_bar()
         self.peer_of: str | None = None
@@ -1082,16 +1085,8 @@ class FundsPage(QWidget):
     # ordenação em vários níveis ---------------------------------------------------------------
     def _header_clicked(self, section: int) -> None:
         col, _t, kind, _tip = COLUMNS[section]
-        if kind == "add":
-            return
-        mods = QGuiApplication.keyboardModifiers()
-        self.set_sort(
-            update_sort(
-                self.model.sort_keys, col,
-                add=bool(mods & Qt.KeyboardModifier.ShiftModifier),
-                remove=bool(mods & Qt.KeyboardModifier.ControlModifier),
-            )
-        )  # fmt: skip
+        if kind != "add":
+            self.set_sort(clicked_keys(self.model.sort_keys, col, ASC_FIRST))
 
     def set_sort(self, keys: SortKeys) -> None:
         previous = self._fund_at(self.table.currentIndex())
@@ -1105,33 +1100,7 @@ class FundsPage(QWidget):
         self._reselect(previous)
 
     def _refresh_sort_bar(self) -> None:
-        while self.sort_chips.count():
-            item = self.sort_chips.takeAt(0)
-            if item is not None and (w := item.widget()) is not None:
-                w.deleteLater()
-        titles = {c: t for c, t, *_ in COLUMNS}
-        keys = self.model.sort_keys
-        for i, (col, asc) in enumerate(keys):
-            chip = QPushButton(f"{i + 1}. {titles.get(col, col)} {'▲' if asc else '▼'}")
-            chip.setToolTip("Clique inverte o sentido (▲ crescente, ▼ decrescente)")
-            chip.clicked.connect(
-                lambda _c=False, c=col: self.set_sort(
-                    update_sort(self.model.sort_keys, c, add=True)
-                )
-            )
-            close = QPushButton("✕")
-            close.setFixedWidth(24)
-            close.setStyleSheet("padding: 0px;")
-            close.setToolTip(f"Tira {titles.get(col, col)} da ordenação")
-            close.clicked.connect(
-                lambda _c=False, c=col: self.set_sort(
-                    update_sort(self.model.sort_keys, c, remove=True)
-                )
-            )
-            self.sort_chips.addWidget(chip)
-            self.sort_chips.addWidget(close)
-        self.sort_title.setText("Ordem:" if keys else "Ordem: padrão (maior PL) —")
-        self.sort_clear.setVisible(bool(keys))
+        self.sort_bar.show_keys(self.model.sort_keys, {c: t for c, t, *_ in COLUMNS})
 
     # estado da tela (para reabrir igual) ---------------------------------------------------------
     def view_state(self) -> dict[str, object]:
@@ -1154,7 +1123,9 @@ class FundsPage(QWidget):
         sort = state.get("sort")
         if isinstance(sort, list):
             self.model.sort_keys = [
-                (str(k[0]), bool(k[1])) for k in sort if isinstance(k, list) and len(k) == 2
+                (RENAMED.get(str(k[0]), str(k[0])), bool(k[1]))
+                for k in sort
+                if isinstance(k, list) and len(k) == 2
             ][:MAX_SORT]
             self._refresh_sort_bar()
         for w in (self.search, self.publico, self.min_pl, self.lamina_only):
@@ -1327,6 +1298,9 @@ class FundsPage(QWidget):
         tipo = row.get("grupo") or row.get("tipo")
         peers_act = menu.addAction(f"Ver pares (fundos {tipo} comparados na nota)")
         peers_act.triggered.connect(lambda _c=False: self.show_peers(fid))
+        reg = menu.addAction("Buscar regulamento na CVM agora (taxas)")
+        reg.setToolTip("Baixa o anexo/regulamento vigente na CVM, lê as taxas e recalcula")
+        reg.triggered.connect(lambda _c=False: self.fetch_regulation(fid))
         bench = row.get("bench")
         if isinstance(bench, str) and bench:
             vs = menu.addAction(f"Gráfico com o índice ({BENCH_SHORT.get(bench, bench)})")
@@ -1371,6 +1345,34 @@ class FundsPage(QWidget):
         a.setChecked(not auto_ok)
         a.triggered.connect(lambda _c=False: self.set_override(fid, "dados", "ok"))
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def fetch_regulation(self, fund_id: str) -> None:
+        """Consulta a CVM só para este fundo (em segundo plano) e recalcula taxa total e notas."""
+        db_path = self._db_path
+
+        def task(_p: Callable[[str], None]) -> str:
+            from polinvest.data.update import fetch_fund_regulation
+
+            with DataStore(db_path) as store:
+                status = fetch_fund_regulation(store, fund_id)
+                store.compute_fee_total()
+                store.rate_funds()
+            return status
+
+        self.status.setText("Buscando o regulamento na CVM (anexo da classe e regulamento)…")
+        job = workers.Job(task, "buscando regulamento na CVM")
+        job.signals.done.connect(lambda st: self._regulation_done(fund_id, str(st)))
+        job.signals.failed.connect(
+            lambda m: self.status.setText(f"Falha ao buscar regulamento: {m}")
+        )
+        workers.start(job)
+
+    def _regulation_done(self, fund_id: str, status: str) -> None:
+        msg = {"ok": "taxas lidas", "parcial": "só o teto das taxas foi lido",
+               "falhou": "o texto não trouxe taxas legíveis (fica para revisão)",
+               "igual": "documentos iguais aos já lidos", "não achado": "fundo não achado na CVM"}  # fmt: skip
+        self.message.emit(f"Regulamento: {msg.get(status, status)}")
+        self._override_saved(fund_id)
 
     def chart_with_index(self, fund_id: str, bench: str) -> None:
         """Fundo e índice de comparação juntos no gráfico (base 100)."""

@@ -400,13 +400,13 @@ def test_multi_level_sort(qtbot) -> None:  # type: ignore[no-untyped-def]
 
     keys = update_sort([], "stars")  # clique: só a nota, maior primeiro
     assert keys == [("stars", False)]
-    keys = update_sort(keys, "taxa_adm", add=True)  # Shift: desempata pela taxa, menor primeiro
-    assert keys == [("stars", False), ("taxa_adm", True)]
-    assert update_sort(keys, "taxa_adm", add=True)[1] == (
-        "taxa_adm",
+    keys = update_sort(keys, "taxa_total", add=True)  # Shift: desempata pela taxa, menor primeiro
+    assert keys == [("stars", False), ("taxa_total", True)]
+    assert update_sort(keys, "taxa_total", add=True)[1] == (
+        "taxa_total",
         False,
     )  # Shift de novo: inverte
-    assert update_sort(keys, "stars", remove=True) == [("taxa_adm", True)]  # Ctrl: tira
+    assert update_sort(keys, "stars", remove=True) == [("taxa_total", True)]  # Ctrl: tira
     assert update_sort(keys, "pl") == [("pl", False)]  # clique simples recomeça
     full = keys
     for c in ("pl", "ret_12m", "vol_12m"):
@@ -414,7 +414,11 @@ def test_multi_level_sort(qtbot) -> None:  # type: ignore[no-untyped-def]
     assert len(full) == 4 and full[-1][0] == "vol_12m"  # no máximo 4: troca o último
 
     df = pd.DataFrame(
-        {"fund_id": list("abcd"), "score": [0.9, 0.9, 0.5, None], "taxa_adm": [1.0, 0.5, 0.1, 0.2]}
+        {
+            "fund_id": list("abcd"),
+            "score": [0.9, 0.9, 0.5, None],
+            "taxa_total": [1.0, 0.5, 0.1, 0.2],
+        }
     )
     assert list(sort_frame(df, keys)["fund_id"]) == [
         "b",
@@ -428,7 +432,7 @@ def test_multi_level_sort(qtbot) -> None:  # type: ignore[no-untyped-def]
     model = FundsModel()
     model.set_sort(keys)
     nota = next(i for i, c in enumerate(COLUMNS) if c[0] == "stars")
-    taxa = next(i for i, c in enumerate(COLUMNS) if c[0] == "taxa_adm")
+    taxa = next(i for i, c in enumerate(COLUMNS) if c[0] == "taxa_total")
     assert model.headerData(nota, Qt.Orientation.Horizontal).endswith("¹▼")
     assert model.headerData(taxa, Qt.Orientation.Horizontal).endswith("²▲")
     _ = FundsPage  # a tela usa o mesmo modelo (cabeçalho clicável + barra "Ordem")
@@ -509,3 +513,25 @@ def test_managers_tab_consolidates_and_opens_list(qtbot: QtBot) -> None:
     page.managers._double(first)  # duplo clique no gestor
     assert page.tabs.currentIndex() == 0
     assert page.model.rowCount() == 10 and page.quick.checked_brands() == {brand}
+
+
+def test_managers_multi_sort_and_brand_counts(qtbot: QtBot) -> None:
+    from polinvest.gui.funds import COUNT_ROLE
+    from polinvest.gui.managers import COLUMNS, ManagersView
+
+    df = pd.DataFrame({
+        "_brand": ["A"] * 3 + ["B"] * 3 + ["C"],
+        "score": [0.8, 0.8, 0.8, 0.6, 0.6, 0.6, 0.85], "stars": [4, 4, 4, 3, 3, 3, 5],
+        "pl": [1e8] * 3 + [5e8] * 3 + [1e7], "taxa_adm": 0.5, "tipo": "RF-DI", "excess_12m": 0.0,
+    })  # fmt: skip
+    view = ManagersView()
+    qtbot.addWidget(view)
+    view.set_funds(df)
+    assert view.model.df.iloc[0]["brand"] == "A"  # padrão: maior nota consolidada
+    view.set_sort([("fundos", False), ("pl", False)])  # mais fundos; desempate: maior PL
+    assert list(view.model.df["brand"]) == ["B", "A", "C"]
+    assert view.model.headerData(1, Qt.Orientation.Horizontal).endswith(
+        "¹▼"
+    )  # Fundos é a 2ª coluna
+    assert COLUMNS[1][0] == "fundos"
+    assert int(Qt.ItemDataRole.UserRole) < COUNT_ROLE
