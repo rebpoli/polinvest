@@ -418,8 +418,10 @@ class MainWindow(QMainWindow):
         summary = self.data_page.summary()
         self.snapshot_label.setText(summary + "  ")
         self.statusBar().showMessage(
-            f"{summary}  ·  Fontes: Banco Central, B3, ANBIMA, Tesouro Direto"
+            f"{summary}  ·  Fontes: Banco Central, B3, ANBIMA, Tesouro Direto, CVM"
         )
+        if self.funds._loaded_once:  # tela Fundos já aberta: recarrega com os dados novos
+            self.funds.refresh()
 
     # preferências -----------------------------------------------------------------------------
     def _save(self) -> None:

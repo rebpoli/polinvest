@@ -312,7 +312,7 @@ class FundsPage(QWidget):
         self.classe.blockSignals(False)
         if df.empty:
             self.status.setText(
-                'Nenhum fundo na base. Rode "Atualizar dados" (conjunto FUNDOS, ~1 GB na 1ª vez).'
+                'Nenhum fundo na base. Vá em Dados → "Atualizar dados" (a 1ª carga baixa ~1 GB da CVM).'
             )
         self.apply_filters()
 
