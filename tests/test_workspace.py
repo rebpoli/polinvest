@@ -198,3 +198,18 @@ def test_color_cycle_shortcut_and_curve_config(qtbot: QtBot) -> None:
     ws2 = _workspace(qtbot)
     ws2.add_key("IBOV")
     assert ws2.colors["IBOV"] == PALETTE[0]
+
+
+def test_browser_shows_curve_color_only_for_items_on_chart(qtbot: QtBot) -> None:
+    from polinvest.gui.workspace import AssetBrowser
+
+    b = AssetBrowser()
+    qtbot.addWidget(b)
+    rows = {key: row for _h, row, key in b._rows}
+    some = next(iter(rows))
+    other = next(k for k in rows if k != some)
+    b.set_active({some}, {some: "#ff0000"})
+    assert not rows[some].icon(2).isNull()
+    assert rows[other].icon(2).isNull() and rows[other].icon(0).isNull()
+    b.set_active(set(), {})
+    assert rows[some].icon(2).isNull()

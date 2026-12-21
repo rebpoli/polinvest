@@ -138,7 +138,7 @@ class AssetBrowser(QWidget):
         for tab, groups in browser_tabs():
             tree = QTreeWidget()
             tree.setHeaderHidden(True)
-            tree.setColumnCount(2)
+            tree.setColumnCount(3)  # nome | +/− | cor da curva (só se está no gráfico)
             tree.setRootIsDecorated(False)
             tree.setIndentation(8)
             for group, keys in groups:
@@ -155,8 +155,6 @@ class AssetBrowser(QWidget):
                     row = QTreeWidgetItem(tree, [label_of(key)])
                     row.setData(0, Qt.ItemDataRole.UserRole, key)
                     row.setToolTip(0, key)
-                    if key in SERIES:
-                        row.setIcon(0, _swatch(plotkit.series_color(key)))
                     btn = QToolButton()
                     btn.setIcon(icons.icon("plus"))
                     btn.setAutoRaise(True)
@@ -168,6 +166,7 @@ class AssetBrowser(QWidget):
             tree.header().setStretchLastSection(False)
             tree.header().setSectionResizeMode(0, tree.header().ResizeMode.Stretch)
             tree.setColumnWidth(1, 30)
+            tree.setColumnWidth(2, 22)
             tree.itemClicked.connect(self._item_clicked)
             tree.itemDoubleClicked.connect(self._item_double)
             self.tabs.addTab(tree, tab)
@@ -207,7 +206,18 @@ class AssetBrowser(QWidget):
         if key and key not in self.active:
             self.add.emit(str(key))
 
-    def set_active(self, keys: set[str]) -> None:
+    def set_active(self, keys: set[str], colors: dict[str, str] | None = None) -> None:
+        """Itens no gráfico: botão vira − e aparece a cor da curva à direita."""
+        colors = colors or {}
+        for _head, row, key in self._rows:
+            color = colors.get(key) if key in keys else None
+            row.setIcon(2, _swatch(color) if color else QIcon())
+            row.setToolTip(
+                2,
+                "Cor no gráfico (c / Shift+C muda; duplo clique no chip configura)"
+                if color
+                else "",
+            )
         self.active = set(keys)
         for key, btns in self.buttons.items():
             on = key in keys
@@ -576,7 +586,7 @@ class ChartWorkspace(QWidget):
         self.colors[key] = next(
             (c for c in PALETTE if c not in used), PALETTE[len(self.keys) % len(PALETTE)]
         )
-        self.browser.set_active(set(self.keys))
+        self.browser.set_active(set(self.keys), self.colors)
         self._refresh_chips()
         if key not in self.items:
             self._load(key)
@@ -613,7 +623,7 @@ class ChartWorkspace(QWidget):
             self.keys.remove(key)
             self.colors.pop(key, None)
             self.styles.pop(key, None)
-        self.browser.set_active(set(self.keys))
+        self.browser.set_active(set(self.keys), self.colors)
         self._refresh_chips()
         self.redraw()
 
@@ -639,6 +649,7 @@ class ChartWorkspace(QWidget):
             chip.detail.connect(self.configure_curve)
             self.chips_lay.insertWidget(self.chips_lay.count() - 1, chip)
         self.empty_hint.setVisible(not self.keys)
+        self.browser.set_active(set(self.keys), self.colors)
         self.keys_changed.emit(set(self.keys))
         self.clear_btn.setEnabled(bool(self.keys))
 
