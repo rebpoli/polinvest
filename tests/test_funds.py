@@ -157,3 +157,24 @@ def test_funds_page_requests_scoped_update(qtbot: QtBot, tmp_path: Path) -> None
     w.data_page.update_btn.click()
     qtbot.waitUntil(lambda: len(calls) == 2 and w.data_page.update_btn.isEnabled(), timeout=5000)
     assert calls[1] == ["COTAHIST"]
+
+
+def test_search_all_words_any_order_without_accents() -> None:
+    from polinvest.gui.funds import filter_funds
+
+    df = pd.DataFrame({
+        "fund_id": ["11111111000111", "22222222000122", "33333333000133"],
+        "name": ["ITAÚ PRIVILÈGE RENDA FIXA REFERENCIADO DI", "BB RENDA FIXA LONGO PRAZO", "VERDE AM MULTIMERCADO"],
+        "gestor": ["ITAU UNIBANCO ASSET", "BB GESTAO", "VERDE ASSET"],
+        "classe": ["Renda Fixa", "Renda Fixa", "Multimercados Livre"],
+        "publico": "Público Geral", "pl": 1e9, "has_lamina": True,
+    })  # fmt: skip
+    assert list(filter_funds(df, "fixa itau")["fund_id"]) == ["11111111000111"]
+    assert len(filter_funds(df, "renda fixa")) == 2
+    assert len(filter_funds(df, "privilege di")) == 1
+    assert len(filter_funds(df, "verde livre")) == 1
+    assert len(filter_funds(df, "verde fixa")) == 0
+    assert (
+        len(filter_funds(df, "priv")) == 1 and len(filter_funds(df, "ixa")) == 0
+    )  # início de palavra
+    assert list(filter_funds(df, "22.222.222/0001")["fund_id"]) == ["22222222000122"]

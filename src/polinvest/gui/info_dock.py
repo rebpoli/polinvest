@@ -152,10 +152,9 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
     table("Números (cota diária da CVM)", [
         ("Última cota", f"{fmt.num(float(g('stats.quota') or 0), 6)} em {g('stats.last_date'):%d/%m/%Y}" if g("stats.last_date") else "—"),
         ("Cota desde", f"{g('stats.first_date'):%d/%m/%Y}" if g("stats.first_date") else "—"),
-        ("12 meses", _pct(g("stats.ret_12m"), signed=True)),
-        ("% do CDI (12 meses)", _pct(g("stats.cdi_12m"), 0)),
-        ("3 anos (a.a.)", _pct(g("stats.ret_36m_aa"), signed=True)),
-        ("5 anos (a.a.)", _pct(g("stats.ret_60m_aa"), signed=True)),
+        ("12 meses", _pct(g("stats.ret_12m"), 1, signed=True)),
+        ("3 anos (a.a.)", _pct(g("stats.ret_36m_aa"), 1, signed=True)),
+        ("5 anos (a.a.)", _pct(g("stats.ret_60m_aa"), 1, signed=True)),
         ("Volatilidade (12 meses)", _pct(g("stats.vol_12m"), 1)),
         ("Pior queda (3 anos)", _pct(g("stats.max_dd_36m"), 1)),
         ("Patrimônio", f"R$ {fmt.num(float(g('stats.pl') or 0) / 1e6, 1)} mi" if g("stats.pl") else "—"),

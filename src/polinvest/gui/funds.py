@@ -7,6 +7,8 @@ classe, público e patrimônio. Clique = "Sobre o ativo" (lâmina); + ou duplo c
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -44,7 +46,6 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ("taxa_adm", "Taxa adm.", "fee", "% a.a. (lâmina ou cadastro)"),
     ("risco", "Risco", "int", "1 (menor) a 5 (maior), segundo o próprio gestor"),
     ("ret_12m", "12 meses", "pct", "Retorno da cota (já líquido de taxas, sem impostos)"),
-    ("cdi_12m", "% CDI", "cdi", "Retorno de 12 meses em % do CDI"),
     ("ret_36m_aa", "3 anos a.a.", "pct", ""),
     ("ret_60m_aa", "5 anos a.a.", "pct", ""),
     ("vol_12m", "Vol. 12m", "vol", "Volatilidade anualizada dos retornos diários"),
@@ -64,9 +65,10 @@ def _fmt(kind: str, v: Any) -> str:
     if kind == "fee":
         return fmt.num(float(v), 2) + "%"
     if kind == "pct":
-        return fmt.signed_pct(float(v) * 100, 2)
+        return fmt.signed_pct(float(v) * 100, 1)
     if kind == "vol":
-        return fmt.num(float(v) * 100, 1) + "%"
+        x = round(float(v) * 100, 1)
+        return fmt.num(x if x != 0 else 0.0, 1) + "%"  # sem "-0,0%"
     if kind == "cdi":
         return fmt.num(float(v) * 100, 0) + "%"
     if kind == "days":
@@ -162,6 +164,36 @@ PUBLIC_OPTIONS = ["Público: todos", "Público geral", "Qualificado", "Profissio
 MAX_ROWS = 3000  # mostra os maiores; os filtros refinam
 
 
+def fold(text: str) -> str:
+    """Maiúsculas sem acentos ("Itaú" → "ITAU"), para a busca."""
+    norm = unicodedata.normalize("NFKD", text.upper())
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+def haystack(df: pd.DataFrame) -> pd.Series:
+    return (
+        df["name"].fillna("") + " " + df["gestor"].fillna("") + " " + df["classe"].fillna("")
+    ).map(fold)
+
+
+def search_mask(df: pd.DataFrame, text: str) -> pd.Series:
+    """Todas as palavras precisam aparecer, em qualquer ordem, no nome, gestor, classe ou CNPJ.
+    Cada palavra casa com o início de uma palavra ("priv" acha "PRIVILÈGE"; "di" não acha "MÉDIA").
+    Sem diferença de acentos e maiúsculas; pontuação do CNPJ é ignorada."""
+    hay = (
+        df["name"].fillna("") + " " + df["gestor"].fillna("") + " " + df["classe"].fillna("")
+    ).map(fold)
+    ids = df["fund_id"].fillna("")
+    mask = pd.Series(True, index=df.index)
+    for word in fold(text).split():
+        digits = "".join(ch for ch in word if ch.isdigit())
+        hit = hay.str.contains(r"(?<![A-Z0-9])" + re.escape(word), regex=True)  # início de palavra
+        if len(digits) >= 4 and len(digits) == len("".join(ch for ch in word if ch.isalnum())):
+            hit |= ids.str.contains(digits, regex=False)
+        mask &= hit
+    return mask
+
+
 def filter_funds(
     df: pd.DataFrame,
     text: str = "",
@@ -171,15 +203,8 @@ def filter_funds(
     lamina_only: bool = False,
 ) -> pd.DataFrame:
     out = df
-    if text:
-        t = text.strip().upper()
-        digits = "".join(ch for ch in t if ch.isdigit())
-        mask = out["name"].str.upper().str.contains(t, regex=False, na=False) | out[
-            "gestor"
-        ].str.upper().str.contains(t, regex=False, na=False)
-        if len(digits) >= 6:
-            mask |= out["fund_id"].str.startswith(digits)
-        out = out[mask]
+    if text.strip():
+        out = out[search_mask(out, text)]
     if classe:
         out = out[out["classe"] == classe]
     if publico and publico != PUBLIC_OPTIONS[0]:
@@ -231,7 +256,9 @@ class FundsPage(QWidget):
 
         bar = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Buscar por nome, gestor ou CNPJ…")
+        self.search.setPlaceholderText(
+            "Buscar: palavras em qualquer ordem (nome, gestor, classe ou CNPJ)…"
+        )
         self.search.textChanged.connect(self.apply_filters)
         self.classe = QComboBox()
         self.classe.setMinimumWidth(220)
@@ -316,8 +343,11 @@ class FundsPage(QWidget):
             self._loaded_once = True
             self.refresh()
 
-    def _loaded(self, df: object) -> None:
-        assert isinstance(df, pd.DataFrame)
+    def _loaded(self, result: object) -> None:
+        assert isinstance(result, pd.DataFrame)
+        df = result
+        if not df.empty:
+            df = df.assign(_hay=haystack(df))  # texto de busca preparado uma vez
         self.all = df
         current = self.classe.currentText()
         self.classe.blockSignals(True)
