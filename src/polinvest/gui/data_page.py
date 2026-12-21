@@ -5,16 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-import numpy as np
+import pandas as pd
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -26,8 +25,18 @@ from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore, SeriesStatus
 from polinvest.data.transforms import accumulate, epoch_seconds
 from polinvest.data.update import UpdateResult, update_all
-from polinvest.gui import theme, workers
+from polinvest.gui import icons, plotkit, theme, workers
 
+SERIES_COLORS = [
+    theme.ACCENT,
+    "#f0b429",
+    "#98c379",
+    "#e06c75",
+    "#c678dd",
+    "#56b6c2",
+    "#d19a66",
+    "#be5046",
+]
 COLUMNS = ["Série", "Nome", "Fonte", "Unidade", "Início", "Fim", "Obs.", "Qualidade"]
 
 Updater = Callable[[DataStore, Callable[[str], None]], list[UpdateResult]]
@@ -37,8 +46,13 @@ def default_updater(store: DataStore, progress: Callable[[str], None]) -> list[U
     return update_all(store, progress=progress)
 
 
+# séries da base que têm visualizador (chave do HISTORY)
+CHART_KEYS = {"CDI": "CDI", "PTAX_USD": "USDBRL", "SELIC_META": "SELIC", "IPCA": "IPCA12"}
+
+
 class DataPage(QWidget):
     data_changed = Signal()
+    open_chart = Signal(str)
 
     def __init__(
         self,
@@ -60,7 +74,14 @@ class DataPage(QWidget):
         lay.addWidget(title)
 
         bar = QHBoxLayout()
-        self.update_btn = QPushButton("Atualizar dados")
+        self.update_btn = icons.button(
+            "Atualizar dados",
+            "refresh",
+            "Atualizar a base local",
+            "Baixa das fontes oficiais só o que falta (e revisa os últimos 30 dias), valida e "
+            "guarda uma cópia do arquivo original. Roda em segundo plano.",
+            "O primeiro download completo leva alguns minutos.",
+        )
         self.update_btn.clicked.connect(self.start_update)
         self.progress = QLabel("")
         self.progress.setObjectName("muted")
@@ -72,41 +93,95 @@ class DataPage(QWidget):
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self.plot_selected)
+        self.table.cellDoubleClicked.connect(self._on_double_click)
+        self.table.setToolTip(
+            icons.tip(
+                "Séries da base local",
+                "<b>Clique</b>: mostra a série no gráfico.<br><b>Ctrl+clique</b>: adiciona ou remove "
+                "séries para comparar.<br><b>Shift+clique</b>: seleciona um intervalo de linhas.<br>"
+                "<b>Duplo clique</b>: abre o visualizador completo (candles, médias, referências).",
+            )
+        )
 
         plot_box = QWidget()
         plot_lay = QVBoxLayout(plot_box)
         plot_lay.setContentsMargins(0, 6, 0, 0)
         opts = QHBoxLayout()
-        self.plot_title = QLabel("Selecione uma série")
-        self.accum_box = QCheckBox("Acumulado (índice)")
-        self.accum_box.setChecked(True)
-        self.log_box = QCheckBox("Escala log")
-        self.log_box.setChecked(True)
-        self.since_real = QCheckBox("Desde o Plano Real (07/1994)")
-        self.since_real.setChecked(True)
+        self.plot_title = QLabel("Selecione uma série (Ctrl+clique para comparar várias)")
+        self.accum_box = icons.toggle(
+            "Acumulado",
+            "accum",
+            "Acumular taxas",
+            "Transforma taxas por período (CDI diário, IPCA mensal…) num número-índice "
+            "acumulado, que mostra quanto R$ 100 teriam virado. Desligado, mostra a taxa de cada período.",
+            checked=True,
+        )
+        self.log_box = icons.toggle(
+            "Log",
+            "log",
+            "Escala logarítmica",
+            "Distâncias iguais no eixo vertical = variações percentuais iguais. Essencial para "
+            "séries longas ou com inflação alta.",
+            checked=True,
+        )
+        self.since_real = icons.toggle(
+            "Plano Real",
+            "flag",
+            "Só desde o Plano Real (07/1994)",
+            "Ignora dados anteriores a 01/07/1994: moedas antigas (cruzeiro, cruzado…) e "
+            "hiperinflação distorcem gráficos e comparações.",
+            checked=True,
+        )
         for box in (self.accum_box, self.log_box, self.since_real):
             box.toggled.connect(self.plot_selected)
+        self.base = plotkit.BaseSelector(plotkit.BASE_PERIOD)
+        self.base.changed.connect(self.plot_selected)
+        self.periods = plotkit.PeriodBar("Máx")
+        self.periods.changed.connect(self.plot_selected)
         opts.addWidget(self.plot_title, 1)
         opts.addWidget(self.since_real)
         opts.addWidget(self.accum_box)
         opts.addWidget(self.log_box)
         plot_lay.addLayout(opts)
+        opts2 = QHBoxLayout()
+        opts2.addWidget(self.base)
+        opts2.addStretch(1)
+        opts2.addWidget(self.periods)
+        self.detach_btn = icons.button(
+            "Destacar",
+            "detach",
+            "Abrir o gráfico numa janela separada",
+            "Move o gráfico para uma janela própria, que pode ser maximizada ou levada para "
+            "outro monitor. A seleção de séries continua sendo feita nesta tabela.",
+            "Feche a janela (ou clique em Recolocar) para devolvê-lo.",
+        )
+        self.detach_btn.clicked.connect(self.toggle_detach)
+        opts2.addSpacing(10)
+        opts2.addWidget(self.detach_btn)
+        plot_lay.addLayout(opts2)
 
         pg.setConfigOptions(antialias=True, background="#16191d", foreground="#c9d1d9")
-        self.plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
+        self.plot = pg.PlotWidget(axisItems=plotkit.new_plot_item())
         self.plot.showGrid(x=True, y=True, alpha=0.15)
+        self.legend = self.plot.addLegend(offset=(10, 10))
         plot_lay.addWidget(self.plot)
+        self.readout = QLabel(" ")
+        plot_lay.addWidget(self.readout)
+        self.cross = plotkit.Crosshair(self.plot.getPlotItem(), self.readout)
         self.source_note = QLabel("")
         self.source_note.setObjectName("muted")
         self.source_note.setWordWrap(True)
         plot_lay.addWidget(self.source_note)
 
+        self.plot_box = plot_box
+        self.detached: DetachedWindow | None = None
         split = QSplitter(Qt.Orientation.Vertical)
+        self.split = split
         split.addWidget(self.table)
         split.addWidget(plot_box)
         split.setSizes([260, 420])
@@ -189,38 +264,158 @@ class DataPage(QWidget):
         self.progress.setText(f"Falha na atualização: {message}")
         self.update_btn.setEnabled(True)
 
+    def _on_double_click(self, row: int, _col: int) -> None:
+        item = self.table.item(row, 0)
+        if item and item.text() in CHART_KEYS:
+            self.open_chart.emit(CHART_KEYS[item.text()])
+
+    # janela destacada ------------------------------------------------------------------------
+    def toggle_detach(self) -> None:
+        if self.detached is None:
+            self.detached = DetachedWindow(self)
+            self.detached.setStyleSheet(self.window().styleSheet())
+            self.detached.take(self.plot_box)
+            self.detach_btn.setText("Recolocar")
+            icons.decorate(
+                self.detach_btn,
+                "attach",
+                "Recolocar o gráfico",
+                "Devolve o gráfico para a tela Dados e fecha a janela separada.",
+            )
+            self.detached.show()
+        else:
+            self.detached.close()
+
+    def _reattach(self) -> None:
+        self.split.addWidget(self.plot_box)
+        self.plot_box.show()
+        self.split.setSizes([260, 420])
+        self.detach_btn.setText("Destacar")
+        icons.decorate(
+            self.detach_btn,
+            "detach",
+            "Abrir o gráfico numa janela separada",
+            "Move o gráfico para uma janela própria, que pode ser maximizada ou levada "
+            "para outro monitor.",
+        )
+        self.detached = None
+
     # gráfico --------------------------------------------------------------------------------
+    def selected_ids(self) -> list[str]:
+        rows = sorted(i.row() for i in self.table.selectionModel().selectedRows())
+        out = []
+        for r in rows:
+            item = self.table.item(r, 0)
+            if item and item.text() in SERIES:
+                out.append(item.text())
+        return out
+
     def selected_id(self) -> str | None:
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
-            return None
-        item = self.table.item(rows[0].row(), 0)
-        return item.text() if item else None
+        ids = self.selected_ids()
+        return ids[0] if ids else None
 
     def plot_selected(self) -> None:
-        sid = self.selected_id()
+        ids = self.selected_ids()
         self.plot.clear()
-        if sid is None or sid not in SERIES:
+        self.legend.clear()
+        self.cross.set_series({})
+        self.readout.setText(" ")
+        if not ids:
             return
-        spec = SERIES[sid]
+        raw: dict[str, pd.Series] = {}
         with self._store() as store:
-            s = store.get_series(sid, start=None)
-        if self.since_real.isChecked():
-            s = s[s.index >= "1994-07-01"]
-        accum = self.accum_box.isChecked() and spec.kind.compounds
-        self.accum_box.setEnabled(spec.kind.compounds)
-        if accum:
-            s = accumulate(s, base=100.0)
-        if s.empty:
+            for sid in ids:
+                s = store.get_series(sid)
+                if self.since_real.isChecked():
+                    s = s[s.index >= "1994-07-01"]
+                if not s.empty:
+                    raw[sid] = s
+        if not raw:
             return
-        x = epoch_seconds(s.index)
-        y = s.to_numpy(dtype=float)
-        log = self.log_box.isChecked() and bool(np.all(y > 0))
+        self.accum_box.setEnabled(any(SERIES[k].kind.compounds for k in raw))
+        end = max(s.index[-1] for s in raw.values())
+        multi = len(raw) > 1
+        drawn: dict[str, tuple[pd.Series, str]] = {}
+        for color, (sid, s) in zip(SERIES_COLORS, raw.items(), strict=False):
+            spec = SERIES[sid]
+            accum = self.accum_box.isChecked() and spec.kind.compounds
+            if accum:
+                s = accumulate(s, base=100.0)
+            is_level = accum or spec.kind.name in ("PRICE", "INDEX_LEVEL")
+            mode = self.base.mode
+            if multi and mode == plotkit.BASE_NONE and is_level:
+                mode = plotkit.BASE_PERIOD  # várias séries: precisa de base comum
+            full = s
+            s = plotkit.clip_period(s, self.periods.days, end)
+            if s.empty:
+                continue
+            if is_level and mode == plotkit.BASE_PERIOD:
+                s = s / s.iloc[0] * 100.0
+            elif is_level and mode == plotkit.BASE_SERIES:
+                s = s / full.iloc[0] * 100.0
+            drawn[spec.name if multi else sid] = (s.astype(float), color)
+        if not drawn:
+            return
+        log = self.log_box.isChecked() and all(bool((s > 0).all()) for s, _ in drawn.values())
         self.plot.setLogMode(y=log)
-        self.plot.plot(x, y, pen=pg.mkPen(theme.ACCENT, width=1.4))
-        what = "índice acumulado (base 100)" if accum else spec.unit
-        self.plot_title.setText(f"{spec.name}: {what}")
-        self.source_note.setText(
-            f"Fonte: {spec.source.upper()} (código {spec.source_code}) · {spec.license} · "
-            f"{s.index[0]:%d/%m/%Y} a {s.index[-1]:%d/%m/%Y} · {spec.description}"
-        )
+        for label, (s, color) in drawn.items():
+            self.plot.plot(
+                epoch_seconds(s.index),
+                s.to_numpy(),
+                pen=pg.mkPen(color, width=1.4),
+                name=label if multi else None,
+            )
+        self.cross.set_series(drawn)
+        self.cross.attach()
+        self.plot.enableAutoRange()
+
+        first = min(s.index[0] for s, _ in drawn.values())
+        base_note = ""
+        if self.base.mode != plotkit.BASE_NONE or multi:
+            mode = self.base.mode if self.base.mode != plotkit.BASE_NONE else plotkit.BASE_PERIOD
+            base_note = (
+                "índices e preços em " + plotkit.base_description(mode, first).split(" (")[0]
+            )
+        if multi:
+            self.plot_title.setText(f"{len(drawn)} séries · {base_note}")
+            sources = "; ".join(
+                f"{SERIES[k].name}: {SERIES[k].source.upper()} {SERIES[k].source_code}" for k in raw
+            )
+            self.source_note.setText(f"{first:%d/%m/%Y} a {end:%d/%m/%Y} · Fontes: {sources}")
+        else:
+            sid = next(iter(raw))
+            spec = SERIES[sid]
+            accum = self.accum_box.isChecked() and spec.kind.compounds
+            is_level = accum or spec.kind.name in ("PRICE", "INDEX_LEVEL")
+            what = "índice acumulado" if accum else spec.unit
+            if is_level and base_note:
+                what += " · " + base_note.removeprefix("índices e preços em ")
+            self.plot_title.setText(f"{spec.name}: {what}")
+            self.source_note.setText(
+                (
+                    f"Série derivada: {spec.source_code} · "
+                    if spec.source == "derivado"
+                    else f"Fonte: {spec.source.upper()} (código {spec.source_code}) · "
+                )
+                + f"{spec.license} · "
+                f"{first:%d/%m/%Y} a {end:%d/%m/%Y} · {spec.description}"
+            )
+
+
+class DetachedWindow(QWidget):
+    """Janela independente que hospeda o gráfico; ao fechar, devolve-o à tela Dados."""
+
+    def __init__(self, page: DataPage) -> None:
+        super().__init__(None, Qt.WindowType.Window)
+        self._page = page
+        self.setWindowTitle("Gráfico · Base de dados local · Polinvest")
+        self.resize(1200, 700)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(12, 10, 12, 10)
+
+    def take(self, widget: QWidget) -> None:
+        self._lay.addWidget(widget)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._page._reattach()
+        super().closeEvent(event)

@@ -171,3 +171,26 @@ def test_epoch_seconds_independent_of_resolution() -> None:
     for unit in ("s", "ms", "ns"):
         idx = pd.DatetimeIndex(["1994-07-04"]).as_unit(unit)
         assert transforms.epoch_seconds(idx)[0] == 773280000.0
+
+
+def test_ipca_plus_6_derived_series(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from datetime import date as _date
+
+    from polinvest.data import update as upd
+    from polinvest.data.catalog import SERIES as _S
+    from polinvest.data.derived import ipca_plus_monthly
+    from polinvest.data.store import DataStore as _DS
+
+    rate = ipca_plus_monthly(pd.Series([0.0] * 12), 6.0)
+    assert ((1 + rate / 100).prod() - 1) * 100 == pytest.approx(6.0)
+
+    with _DS(tmp_path / "x.duckdb") as store:
+        store.register_series(_S["IPCA"])
+        months = pd.date_range("2023-01-01", periods=12, freq="MS")
+        store.upsert_observations("IPCA", pd.DataFrame({"date": months.date, "value": 0.4}), None)
+        res = upd.update_series(store, None, _S["IPCA_6"], _date(2024, 1, 1))  # type: ignore[arg-type]
+        assert res.total_rows == 12 and res.errors == 0
+        year = transforms.period_return(
+            _S["IPCA_6"].kind, store.get_series("IPCA_6"), _date(2023, 1, 1), _date(2023, 12, 31)
+        )
+        assert year == pytest.approx((1.004**12 * 1.06 - 1) * 100, abs=1e-6)

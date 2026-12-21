@@ -65,6 +65,13 @@ SERIES: dict[str, SeriesSpec] = {
             min_value=-5.0, max_value=100.0,
         ),
         SeriesSpec(
+            "IPCA_6", "IPCA + 6% a.a.", "derivado", "IPCA (433) + 6% a.a.", Kind.RATE_MONTHLY_PCT,
+            "% a.m.", "M", "BRL", date(1980, 1, 1), "derivada de dados ODbL do Banco Central",
+            "Referência de juro real: inflação mais 6% ao ano, composta mês a mês "
+            "((1 + IPCA) × 1,06^(1/12) − 1). Meta comum de longo prazo (previdência, NTN-B).",
+            min_value=-5.0, max_value=100.0,
+        ),
+        SeriesSpec(
             "IGPM", "IGP-M mensal", "bcb", "189", Kind.RATE_MONTHLY_PCT, "% a.m.", "M", "BRL",
             date(1989, 6, 1), BCB_LICENSE, "Índice Geral de Preços do Mercado (FGV).",
             min_value=-10.0, max_value=100.0,

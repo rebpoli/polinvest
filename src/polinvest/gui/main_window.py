@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
+from polinvest.gui.chart import ChartWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
 
@@ -63,6 +65,10 @@ class MainWindow(QMainWindow):
             auto_refresh=auto_refresh,
         )
         self.market.yahoo_toggled.connect(self._on_yahoo)
+        self.market.open_chart.connect(self.open_chart)
+        self.data_page.open_chart.connect(self.open_chart)
+        self._db_path = db_path
+        self.charts: list[ChartWindow] = []
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.nav)
@@ -108,6 +114,16 @@ class MainWindow(QMainWindow):
         self.snapshot_label = QLabel("")
         self.snapshot_label.setObjectName("muted")
         bar.addWidget(self.snapshot_label)
+
+    def open_chart(self, key: str) -> ChartWindow | None:
+        if key not in HISTORY:
+            self.statusBar().showMessage(f"Sem histórico disponível para {key}.", 5000)
+            return None
+        win = ChartWindow(key, enable_yahoo=self.settings.enable_yahoo, db_path=self._db_path)
+        win.setStyleSheet(self.styleSheet())
+        win.show()
+        self.charts = [c for c in self.charts if c.isVisible()] + [win]
+        return win
 
     def _on_data_changed(self) -> None:
         summary = self.data_page.summary()

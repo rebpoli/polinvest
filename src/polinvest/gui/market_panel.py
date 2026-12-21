@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import fmt
-from polinvest.gui import theme
+from polinvest.gui import icons, theme
 from polinvest.gui.sparkline import Sparkline
 from polinvest.quotes import INDICATORS, Quote, fetch_quotes
 
@@ -47,9 +48,13 @@ class _FetchJob(QRunnable):
 
 
 class QuoteRow(QFrame):
+    clicked = Signal(str)
+
     def __init__(self, key: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("quoteRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Clique para abrir o gráfico completo")
         self.key = key
         ind = INDICATORS[key]
         grid = QGridLayout(self)
@@ -75,6 +80,11 @@ class QuoteRow(QFrame):
         grid.setColumnStretch(0, 1)
 
         self.last_ok: Quote | None = None
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.key)
+        super().mouseReleaseEvent(event)
 
     def show_quote(self, q: Quote) -> None:
         ind = INDICATORS[q.key]
@@ -119,6 +129,7 @@ class MarketPanel(QFrame):
     """Lista de indicadores do dia, atualizada em segundo plano."""
 
     yahoo_toggled = Signal(bool)
+    open_chart = Signal(str)
 
     def __init__(
         self,
@@ -146,8 +157,14 @@ class MarketPanel(QFrame):
         header.setContentsMargins(10, 0, 10, 4)
         title = QLabel("Mercado hoje")
         title.setObjectName("panelTitle")
-        self.refresh_btn = QPushButton("⟳")
-        self.refresh_btn.setToolTip("Atualizar agora")
+        self.refresh_btn = QPushButton()
+        icons.decorate(
+            self.refresh_btn,
+            "refresh",
+            "Atualizar agora",
+            "As cotações já se atualizam sozinhas a cada minuto, em segundo plano. "
+            "Use para forçar uma atualização imediata.",
+        )
         self.refresh_btn.setFixedWidth(34)
         self.refresh_btn.clicked.connect(self.refresh)
         header.addWidget(title)
@@ -167,6 +184,7 @@ class MarketPanel(QFrame):
         self.rows: dict[str, QuoteRow] = {}
         for k in self._keys:
             row = QuoteRow(k)
+            row.clicked.connect(self.open_chart.emit)
             self.rows[k] = row
             rows.addWidget(row)
         rows.addStretch(1)
@@ -179,7 +197,12 @@ class MarketPanel(QFrame):
             "Ativar provedor opcional Yahoo\n(IBOV, S&&P 500, futuros; uso pessoal)"
         )
         self.yahoo_box.setToolTip(
-            "Fonte não oficial, com termos de uso restritivos. Desligada por padrão (decisão D-10)."
+            icons.tip(
+                "Provedor opcional Yahoo",
+                "Habilita Ibovespa, S&amp;P 500, Nasdaq, DXY, ouro, futuros e Treasury, além dos "
+                "candles completos no visualizador.",
+                "Fonte não oficial, com termos de uso restritivos: desligada por padrão (D-10).",
+            )
         )
         self.yahoo_box.setChecked(enable_yahoo)
         self.yahoo_box.toggled.connect(self._on_yahoo)

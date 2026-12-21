@@ -45,7 +45,12 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
 
 ### Andamento da F1 (etapas com entrega testável)
 - [x] **F1.1** (21/12/2026): infraestrutura da base (DuckDB + arquivos originais com SHA-256, downloads com nova tentativa e detecção de bloqueio HTML), 6 séries do Banco Central (CDI, Selic, Selic meta, IPCA, IGP-M, PTAX), validação automática, CLI `polinvest data update|status|show|retorno`, tela **Dados** com gráfico. Conferido com valores oficiais: IPCA 2023/2024 = 4,62%/4,83%; CDI 2023/2024 = 13,04%/10,88%.
-- [ ] **F1.2 Visualizador gráfico** (pedido do usuário, adiantado da F2): clicar num indicador do painel abre a série completa, com zoom e arraste, linha/candles, médias móveis, escala log, cursor com valores, períodos rápidos e comparação com referências (CDI, IPCA + X%, outras séries) normalizadas. Históricos OHLC guardados na base local.
+- [x] **F1.2 Visualizador gráfico** (21/12/2026; pedido do usuário, adiantado da F2), ver ADR 0004:
+  - clique num indicador do painel abre a série completa em janela própria: linha ou candles, intervalo diário/semanal/mensal, médias móveis (MMS/MME), tendência log-linear, drawdown, escala log, cursor com valores e OHLC;
+  - comparação com CDI, IPCA, IPCA + X% e outros indicadores; conversão USD→BRL pela PTAX;
+  - tela Dados: várias séries (Ctrl/Shift+clique), períodos 1M…Máx, base 100 no período ou na série, gráfico destacável em segunda janela;
+  - eixo com números comuns, sem expoente; ícones e dicas explicativas em todos os botões;
+  - série derivada **IPCA + 6% a.a.** (`IPCA_6`) na base local; históricos OHLC em cache (Yahoo opcional, Bitstamp).
 - [ ] **F1.3** Tesouro Direto + índices B3 (IBOV, IFIX) com tabela de divisões.
 - [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).

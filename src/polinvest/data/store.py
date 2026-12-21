@@ -44,6 +44,16 @@ CREATE TABLE IF NOT EXISTS observations (
     file_id    BIGINT,
     PRIMARY KEY (series_id, date)
 );
+CREATE TABLE IF NOT EXISTS ohlc (
+    key     VARCHAR NOT NULL,   -- indicador do painel (ex.: IBOV, BTCUSD)
+    date    DATE NOT NULL,
+    open    DOUBLE,
+    high    DOUBLE,
+    low     DOUBLE,
+    close   DOUBLE NOT NULL,
+    source  VARCHAR NOT NULL,
+    PRIMARY KEY (key, date)
+);
 CREATE TABLE IF NOT EXISTS quality_issues (
     series_id    VARCHAR NOT NULL,
     date         DATE,
@@ -158,6 +168,44 @@ class DataStore:
                 "INSERT INTO quality_issues VALUES (?, ?, ?, ?, ?, ?)",
                 [series_id, d, rule, severity, detail, now],
             )
+
+    def upsert_ohlc(self, key: str, frame: pd.DataFrame, source: str) -> int:
+        """`frame` com colunas date, open, high, low, close. Retorna linhas novas."""
+        if frame.empty:
+            return 0
+        data = pd.DataFrame(
+            {
+                "key": key,
+                "date": pd.to_datetime(frame["date"]).dt.date,
+                "open": frame.get("open"),
+                "high": frame.get("high"),
+                "low": frame.get("low"),
+                "close": frame["close"].astype(float),
+                "source": source,
+            }
+        ).dropna(subset=["close"])
+        before = self._ohlc_count(key)
+        self.con.register("incoming_ohlc", data)
+        try:
+            self._run("INSERT OR REPLACE INTO ohlc SELECT * FROM incoming_ohlc")
+        finally:
+            self.con.unregister("incoming_ohlc")
+        return self._ohlc_count(key) - before
+
+    def _ohlc_count(self, key: str) -> int:
+        return int(str(self._run("SELECT count(*) FROM ohlc WHERE key = ?", [key])[0][0]))
+
+    def get_ohlc(self, key: str) -> pd.DataFrame:
+        """DataFrame indexado por data com colunas open, high, low, close."""
+        df = self.con.execute(
+            "SELECT date, open, high, low, close FROM ohlc WHERE key = ? ORDER BY date", [key]
+        ).df()
+        df.index = pd.DatetimeIndex(df.pop("date"))
+        return df
+
+    def ohlc_last_date(self, key: str) -> date | None:
+        value = self._run("SELECT max(date) FROM ohlc WHERE key = ?", [key])[0][0]
+        return value if isinstance(value, date) else None
 
     # leitura --------------------------------------------------------------------------------
     def count(self, series_id: str) -> int:

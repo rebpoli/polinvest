@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from polinvest.data.catalog import SERIES, SeriesSpec
+from polinvest.data.derived import DERIVED
 from polinvest.data.download import Downloader
 from polinvest.data.sources import bcb
 from polinvest.data.store import DataStore
@@ -33,11 +34,16 @@ def update_series(
     store: DataStore, dl: Downloader, spec: SeriesSpec, today: date, *, full: bool = False
 ) -> UpdateResult:
     store.register_series(spec)
-    since = None if full else store.last_date(spec.series_id)
     new = 0
-    for raw, frame in FETCHERS[spec.source](dl, spec, since, today):
-        file_id = store.record_raw(raw)
-        new += store.upsert_observations(spec.series_id, frame, file_id)
+    if spec.source == "derivado":
+        # recalculada inteira a partir das séries de origem (pequena e determinística)
+        _deps, compute = DERIVED[spec.series_id]
+        new = store.upsert_observations(spec.series_id, compute(store), None)
+    else:
+        since = None if full else store.last_date(spec.series_id)
+        for raw, frame in FETCHERS[spec.source](dl, spec, since, today):
+            file_id = store.record_raw(raw)
+            new += store.upsert_observations(spec.series_id, frame, file_id)
     store.touch(spec.series_id)
 
     issues = validate(spec, store.get_series(spec.series_id), today)
@@ -63,6 +69,8 @@ def update_all(
     """Atualiza as séries pedidas (padrão: todas). Uma falha não interrompe as demais."""
     today = date.today()
     ids = list(series_ids) if series_ids else list(SERIES)
+    # derivadas sempre depois das séries de origem
+    ids.sort(key=lambda sid: SERIES[sid].source == "derivado")
     results: list[UpdateResult] = []
     dl = downloader or Downloader(store.raw_dir)
     try:

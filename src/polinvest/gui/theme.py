@@ -22,6 +22,10 @@ QLabel.muted, QLabel#muted {{ color: {MUTED}; font-size: 9pt; }}
 QPushButton, QComboBox {{ background: #242a31; border: 1px solid #333a42; border-radius: 4px; padding: 4px 10px; }}
 QPushButton:hover, QComboBox:hover {{ border-color: {ACCENT}; }}
 QPushButton:checked {{ background: #263244; border-color: {ACCENT}; }}
+QPushButton#periodButton {{ padding: 2px 8px; min-width: 30px; }}
+QPushButton#toggleButton {{ padding: 3px 9px; }}
+QPushButton#toggleButton:checked {{ background: #1f2f4a; border-color: {ACCENT}; color: white; }}
+QToolTip {{ background: #1f242b; color: #e6edf3; border: 1px solid #3d444d; padding: 6px; }}
 QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 3px 8px; }}
 QToolButton:checked {{ background: #263244; border-color: {ACCENT}; color: white; }}
 QToolButton:hover:!checked {{ border-color: #333a42; }}
