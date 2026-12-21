@@ -865,14 +865,14 @@ class OptimizerPage(QWidget):
         if fr is not None and len(fr):
             out = fr[~fr["in_band"]]
             inside = fr[fr["in_band"]]
-            p.addItem(pg.ScatterPlotItem(out["vol"] * 100, out["potential"] * 100, size=3,
+            p.addItem(pg.ScatterPlotItem(out["vol"].to_numpy(float) * 100, out["potential"].to_numpy(float) * 100, size=3,
                                          pen=None, brush=pg.mkBrush(139, 148, 158, 70),
                                          name="avaliadas (amostra)"))  # fmt: skip
-            p.addItem(pg.ScatterPlotItem(inside["vol"] * 100, inside["potential"] * 100, size=4,
+            p.addItem(pg.ScatterPlotItem(inside["vol"].to_numpy(float) * 100, inside["potential"].to_numpy(float) * 100, size=4,
                                          pen=None, brush=pg.mkBrush(76, 141, 255, 120),
                                          name="cumprem as faixas"))  # fmt: skip
             par = fr[fr["pareto"]].sort_values("vol")
-            p.addItem(pg.PlotDataItem(par["vol"] * 100, par["potential"] * 100,
+            p.addItem(pg.PlotDataItem(par["vol"].to_numpy(float) * 100, par["potential"].to_numpy(float) * 100,
                                       pen=pg.mkPen("#e3b341", width=1.5), name="fronteira"))  # fmt: skip
         box = QGraphicsRectItem(QRectF(bands.vol[0] * 100, bands.potential[0] * 100,
                                        (bands.vol[1] - bands.vol[0]) * 100,

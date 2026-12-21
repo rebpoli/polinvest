@@ -262,3 +262,19 @@ def test_optimizer_page_background_job(qtbot: QtBot, monkeypatch: pytest.MonkeyP
     assert page.result is not None and not page.result.cancelled
     assert page.heat.rowCount() == page.table_model.rowCount()
     assert page.run_button.isEnabled() and not page.stop_button.isEnabled()
+
+
+def test_scatter_accepts_frontier_without_index_zero(qtbot: QtBot) -> None:
+    """Regressão: a fronteira ordenada tinha índice sem o rótulo 0 e o pyqtgraph quebrava."""
+    from polinvest.gui import optimizer_page as page_mod
+
+    page = page_mod.OptimizerPage()
+    qtbot.addWidget(page)
+    fr = pd.DataFrame(
+        {"vol": [0.10, 0.05, 0.08], "potential": [0.07, 0.03, 0.05],
+         "max_dd": [0.2, 0.1, 0.15], "in_band": [True, False, True],
+         "pareto": [True, False, True]},
+        index=[7, 3, 9],
+    )  # fmt: skip
+    res = opt.OptimizeResult(candidates=pd.DataFrame(), tested=3, survivors=2, frontier=fr)
+    page._draw_scatter(res, Bands(vol=(0.0, 0.2), max_dd=0.3, potential=(0.0, 0.1)), [])
