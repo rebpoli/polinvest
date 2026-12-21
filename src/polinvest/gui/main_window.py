@@ -35,6 +35,7 @@ from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
 from polinvest.gui.status import StatusIndicator
+from polinvest.gui.status_page import StatusPage
 from polinvest.gui.workspace import ChartWorkspace, Preset
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
@@ -83,13 +84,27 @@ class MainWindow(QMainWindow):
         )
         self.overview = OverviewPage(db_path, enable_yahoo=lambda: self.settings.enable_yahoo)
         self.funds = FundsPage(db_path)
+        # provedor opcional Yahoo: o botão fica na sessão Status (e no painel Mercado hoje)
+        self.yahoo_action = QAction(icons.icon("refresh"), "Yahoo", self)
+        self.yahoo_action.setCheckable(True)
+        self.yahoo_action.setChecked(self.settings.enable_yahoo)
+        self.yahoo_action.setToolTip(
+            icons.tip(
+                "Provedor opcional Yahoo",
+                "Liga a fonte não oficial (uso pessoal) para EUA, commodities e preços de ETFs. "
+                "Desligada por padrão (decisão D-10).",
+            )
+        )
+        self.status_page = StatusPage(self.data_page, db_path, self.yahoo_action)
+        self.funds.reg_running.connect(self.status_page.set_reg_running)
+        self.status_page.reg_btn.clicked.connect(self.funds.toggle_regulations)
         pages = {p.key: p for p in PAGES}
         # sessões (barra superior): o que aparece na área principal
         self.sessions: list[tuple[str, str, QWidget]] = [
             ("overview", "Overview", self.overview),
             ("chart", "Gráfico", self.workspace),
             ("funds", "Fundos", self.funds),
-            ("data", "Dados", self.data_page),
+            ("status", "Status", self.status_page),
             *[
                 (k, pages[k].nav, InfoPage(pages[k]))
                 for k in ("simulator", "synthetic", "profile", "optimizer", "portfolio")
@@ -142,7 +157,7 @@ class MainWindow(QMainWindow):
         self.funds.message.connect(lambda m: self.statusBar().showMessage(m, 4000))
         self.indicator = StatusIndicator()
         self.statusBar().addPermanentWidget(self.indicator)
-        self.indicator.clicked.connect(lambda: self.activity_action.setChecked(True))
+        self.indicator.clicked.connect(self.show_status)
         self.data_page.update_running.connect(self.indicator.set_updating)
         self.data_page.store_busy.connect(self.indicator.set_store_busy)
         self.data_page.update_progress.connect(self.indicator.set_step)
@@ -151,6 +166,13 @@ class MainWindow(QMainWindow):
         )
         self.market.busy_changed.connect(
             lambda b: self.indicator.set_quotes(b, self.market.updated_at, self.market.available)
+        )
+        self.market.busy_changed.connect(
+            lambda b: (
+                None
+                if b
+                else self.status_page.set_quotes(self.market.updated_at, self.market.available)
+            )
         )
         self.data_page.update_running.connect(self.funds.set_updating)
         self.data_page.update_progress.connect(self.funds.show_progress)
@@ -168,6 +190,8 @@ class MainWindow(QMainWindow):
         self._on_data_changed()
         self.set_advanced(self.settings.advanced)
         known = {k for k, _l, _w in self.sessions}
+        if self.settings.session == "data":  # a antiga sessão Dados agora faz parte de Status
+            self.settings.session = "status"
         self.restore_view_state(self.settings.view_state)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
         if auto_refresh and self.settings.auto_update and self._needs_daily_update():
@@ -239,7 +263,7 @@ class MainWindow(QMainWindow):
             icons.tip(
                 "Modo avançado",
                 "Mostra séries técnicas, como as curvas de prazo constante (BR10Y_CM e similares), "
-                "nas abas do gráfico e na tela Dados.",
+                "nas abas do gráfico e em Status → Séries da base.",
             )
         )
         self.advanced_action.toggled.connect(self.set_advanced)
@@ -286,12 +310,6 @@ class MainWindow(QMainWindow):
             "Dicas", "average", "Dicas ao passar o mouse",
             "Liga ou desliga as explicações em pop-up dos botões e controles.",
             self.settings.show_tips,
-        )  # fmt: skip
-        self.yahoo_action = toggle(
-            "Yahoo", "refresh", "Provedor opcional Yahoo",
-            "Liga a fonte não oficial (uso pessoal) para EUA, commodities e preços de ETFs. "
-            "Desligada por padrão (decisão D-10).",
-            self.settings.enable_yahoo,
         )  # fmt: skip
         self.market_action.toggled.connect(self._on_show_market)
         self.info_action.toggled.connect(self._on_show_info)
@@ -414,7 +432,13 @@ class MainWindow(QMainWindow):
             )
 
     # sessões --------------------------------------------------------------------------------
+    def show_status(self) -> None:
+        """Clique no sinalizador da barra de status: sessão Status, aba Atividades."""
+        self.set_session("status")
+        self.status_page.tabs.setCurrentIndex(0)
+
     def set_session(self, key: str) -> None:
+        key = "status" if key == "data" else key  # nome antigo
         idx = next(i for i, (k, _l, _w) in enumerate(self.sessions) if k == key)
         self.stack.setCurrentIndex(idx)
         self.session_actions[key].setChecked(True)
@@ -440,7 +464,7 @@ class MainWindow(QMainWindow):
     def _scoped_update(self, ids: list[str]) -> None:
         if not self.data_page.start_update(ids):
             self.statusBar().showMessage(
-                "Já há uma atualização em andamento (veja a sessão Dados).", 5000
+                "Já há uma atualização em andamento (veja a sessão Status).", 5000
             )
 
     def _add_fund(self, key: str) -> None:

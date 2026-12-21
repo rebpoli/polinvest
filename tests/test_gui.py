@@ -40,10 +40,11 @@ def make(qtbot: QtBot) -> MainWindow:
 def test_sessions_in_top_bar(qtbot: QtBot) -> None:
     w = make(qtbot)
     assert w.session == "chart"  # sessão padrão
-    assert [k for k, _l, _w in w.sessions][:4] == ["overview", "chart", "funds", "data"]
-    w.set_session("data")
-    assert w.stack.currentWidget() is w.data_page
-    assert w.session_actions["data"].isChecked()
+    assert [k for k, _l, _w in w.sessions][:4] == ["overview", "chart", "funds", "status"]
+    w.set_session("status")
+    assert w.stack.currentWidget() is w.status_page
+    assert w.session_actions["status"].isChecked()
+    assert w.status_page.tabs.widget(1) is w.data_page  # séries da base dentro de Status
 
 
 def test_market_panel_refresh_shows_values(qtbot: QtBot) -> None:
@@ -205,3 +206,23 @@ def test_reload_reopens_same_view(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch)
     assert w2.session == "funds"
     assert w2.funds.search.text() == "trend xp" and w2.funds.min_pl.currentIndex() == 0
     assert w2.funds.quick.buttons[label][1].isChecked()
+
+
+def test_status_flags_stale_series() -> None:
+    from datetime import date
+
+    from polinvest.data.store import SeriesStatus
+    from polinvest.gui.status_page import stale_series
+
+    def st(sid: str, freq: str, last: date | None, errors: int = 0) -> SeriesStatus:
+        return SeriesStatus(sid, sid, "x", "", freq, None, last, 1, None, 0, errors)
+
+    today = date(2026, 12, 21)
+    out = stale_series([
+        st("CDI", "D", date(2026, 12, 18)),  # 3 dias: ok
+        st("BR1Y", "D", date(2026, 11, 30)),  # diária parada há 3 semanas
+        st("IPCA", "M", date(2026, 11, 1)),  # mensal: ok
+        st("IGPM", "M", None),
+        st("SMLL", "D", date(2026, 12, 18), errors=2),
+    ], today)  # fmt: skip
+    assert [o.split(":")[0] for o in out] == ["BR1Y", "IGPM", "SMLL"]

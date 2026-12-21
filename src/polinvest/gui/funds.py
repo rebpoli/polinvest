@@ -853,6 +853,7 @@ class FundsPage(QWidget):
     add_to_chart = Signal(str)
     remove_from_chart = Signal(str)
     update_requested = Signal(list)  # escopo da atualização: ["FUNDOS"]
+    reg_running = Signal(bool)  # robô de regulamentos ligado/desligado (sessão Status)
     message = Signal(str)  # aviso curto para a barra de status (ex.: "Copiado: …")
     fund_changed = Signal(str)  # classificação ajustada à mão → painel Sobre recarrega
 
@@ -1044,6 +1045,7 @@ class FundsPage(QWidget):
         db_path = self._db_path
         self._reg_stop, self._reg_running = False, True
         self.reg_btn.setText("Parar leitura")
+        self.reg_running.emit(True)
 
         def task(progress: Callable[[str], None]) -> dict[str, int]:
             from polinvest.data.update import run_regulation_robot
@@ -1079,6 +1081,7 @@ class FundsPage(QWidget):
 
     def _reg_done(self, stats: object) -> None:
         self._reg_running = False
+        self.reg_running.emit(False)
         self.reg_btn.setEnabled(True)
         self.reg_btn.setText("Ler regulamentos")
         n = sum(stats.values()) if isinstance(stats, dict) else 0

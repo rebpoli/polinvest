@@ -699,6 +699,37 @@ class DataStore:
             self.con.unregister("incoming_pf")
             self.con.unregister("incoming_top")
 
+    def system_summary(self) -> dict[str, object]:
+        """Números para a sessão Status: fundos, taxas, regulamentos e carteiras. Cada consulta
+        é independente (tabela vazia ou ausente não derruba as outras)."""
+        out: dict[str, object] = {}
+        queries = {
+            "funds_active": """SELECT count(DISTINCT split_part(fund_id, '-', 1)) FROM fund_stats
+                WHERE last_date >= (SELECT max(last_date) FROM fund_stats) - INTERVAL 20 DAY""",
+            "funds_last": "SELECT max(last_date) FROM fund_stats",
+            "funds_with_fee": """SELECT count(*) FROM fund_fee_total t WHERE t.taxa_total IS NOT NULL
+                AND t.fund_id IN (SELECT split_part(fund_id, '-', 1) FROM fund_stats
+                WHERE last_date >= (SELECT max(last_date) FROM fund_stats) - INTERVAL 20 DAY)""",
+            "funds_nested": "SELECT count(*) FROM fund_fee_total WHERE aviso <> ''",
+            "reg_checked": "SELECT count(*) FROM fund_regdoc",
+            "reg_ok": "SELECT count(*) FROM fund_regdoc WHERE status = 'ok'",
+            "reg_partial": "SELECT count(*) FROM fund_regdoc WHERE status = 'parcial'",
+            "reg_failed": "SELECT count(*) FROM fund_regdoc WHERE status IN ('falhou', 'não achado')",
+            "reg_last": "SELECT max(checked_at) FROM fund_regdoc",
+            "cda_last": "SELECT max(date) FROM cda_positions",
+        }
+        for key, sql in queries.items():
+            try:
+                row = self.con.execute(sql).fetchone()
+                out[key] = row[0] if row else None
+            except duckdb.Error:
+                out[key] = None
+        try:
+            out["db_bytes"] = self.path.stat().st_size
+        except OSError:
+            out["db_bytes"] = None
+        return out
+
     # --- robô de regulamentos e taxa consolidada -------------------------------------------------
     def regdoc_names(self, fund_id: str) -> set[str]:
         rows = self._run("SELECT docs FROM fund_regdoc WHERE fund_id = ?", [fund_id])

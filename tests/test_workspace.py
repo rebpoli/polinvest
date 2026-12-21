@@ -111,7 +111,7 @@ def test_main_window_plus_buttons_follow_chart_session(qtbot: QtBot, tmp_path) -
     assert row.plus.isVisibleTo(w.market)  # sessão Gráfico: + visível
     row.plus.click()
     assert "BOVA11" in w.workspace.keys
-    w.set_session("data")
+    w.set_session("status")
     assert not row.plus.isVisibleTo(w.market)
     w.add_to_chart("IBOV")  # de qualquer sessão: vai para o Gráfico
     assert w.session == "chart" and "IBOV" in w.workspace.keys

@@ -25,11 +25,12 @@ from PySide6.QtWidgets import (
 from polinvest.gui import workers
 
 
-class ActivityDock(QDockWidget):
+class ActivityView(QWidget):
+    """Tarefas em andamento + registro (usado na sessão Status e no painel acoplável)."""
+
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("Atividades", parent)
-        self.setObjectName("activity_dock")
-        body = QWidget()
+        super().__init__(parent)
+        body = self
         lay = QVBoxLayout(body)
         lay.setContentsMargins(6, 6, 6, 6)
         self.summary = QLabel("Nada rodando.")
@@ -65,7 +66,6 @@ class ActivityDock(QDockWidget):
         self.log.setFont(QFont("monospace", 9))
         self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         lay.addWidget(self.log, 1)
-        self.setWidget(body)
         act = workers.activity()
         for line in act.log:
             self.log.appendPlainText(line)
@@ -108,3 +108,16 @@ class ActivityDock(QDockWidget):
         self.summary.setText(
             f"{len(rows)} tarefa(s) em andamento." if rows else "Nada rodando agora."
         )
+
+
+class ActivityDock(QDockWidget):
+    """Painel acoplável "Atividades": acompanhar o que roda enquanto usa outra sessão."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Atividades", parent)
+        self.setObjectName("activity_dock")
+        self.view = ActivityView()
+        self.setWidget(self.view)
+
+    def refresh(self) -> None:
+        self.view.refresh()

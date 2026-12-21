@@ -22,7 +22,7 @@ from polinvest.quotes.catalog import INDICATORS
 
 WELCOME = (
     "<h2 style='margin:0'>Sobre</h2><p>Clique num indicador do painel <b>Mercado hoje</b>, "
-    "numa série da tela <b>Dados</b> ou abra um gráfico: aqui aparece o que ele é, como ler, "
+    "numa série em <b>Status → Séries da base</b> ou abra um gráfico: aqui aparece o que ele é, como ler, "
     "cuidados e números rápidos do histórico.</p><p style='color:#8b949e'>Este painel pode "
     "ser solto como janela à parte (botão no título) ou fechado; reabra pela barra "
     "<b>Exibir</b>.</p>"

@@ -231,7 +231,7 @@ class CurveWindow(QWidget):
                 "Tesouro Direto: taxas de compra dos títulos (base local; atualize em Dados)"
             )
         else:
-            notes.append("sem dados do Tesouro na base: use 'Atualizar dados' na tela Dados")
+            notes.append("sem dados do Tesouro na base: use 'Atualizar dados' na sessão Status")
         notes.append("passe o mouse sobre os pontos para ver contrato e taxa")
         self.footer.setText(" · ".join(notes))
         self.plot.enableAutoRange()

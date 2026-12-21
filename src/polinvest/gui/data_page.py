@@ -89,9 +89,9 @@ class DataPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 12)
 
-        title = QLabel("Base de dados local")
-        title.setObjectName("pageTitle")
-        lay.addWidget(title)
+        self.title = QLabel("Base de dados local")
+        self.title.setObjectName("pageTitle")
+        lay.addWidget(self.title)
 
         bar = QHBoxLayout()
         self.update_btn = icons.button(
@@ -389,7 +389,7 @@ class DataPage(QWidget):
                 self.detach_btn,
                 "attach",
                 "Recolocar o gráfico",
-                "Devolve o gráfico para a tela Dados e fecha a janela separada.",
+                "Devolve o gráfico para Status → Séries da base e fecha a janela separada.",
             )
             self.detached.show()
         else:
