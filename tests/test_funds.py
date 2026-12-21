@@ -180,3 +180,61 @@ def test_search_all_words_any_order_without_accents() -> None:
         len(filter_funds(df, "priv")) == 1 and len(filter_funds(df, "ixa")) == 0
     )  # início de palavra
     assert list(filter_funds(df, "22.222.222/0001")["fund_id"]) == ["22222222000122"]
+
+
+def test_quick_filters_brands_names_and_copy(qtbot: QtBot) -> None:
+    from PySide6.QtGui import QGuiApplication
+
+    from polinvest.gui.funds import FundsPage, brand_of, filter_funds, quick_tags, short_name
+
+    assert brand_of("ITAU UNIBANCO ASSET MANAGEMENT LTDA") == "Itaú"
+    assert brand_of("BANCO BRADESCO S.A.") == "Bradesco"
+    assert brand_of("BB GESTAO DE RECURSOS DTVM S.A") == "Banco do Brasil"
+    assert brand_of("SUL AMÉRICA INVESTIMENTOS") == "SulAmérica"
+    assert (
+        short_name("ITAÚ X RENDA FIXA FUNDO DE INVESTIMENTO FINANCEIRO RESPONSABILIDADE LIMITADA")
+        == "ITAÚ X RENDA FIXA FIF"
+    )
+
+    df = pd.DataFrame({
+        "fund_id": ["1", "2", "3", "4"],
+        "name": ["ITAÚ RENDA FIXA REFERENCIADO DI FIF", "XP AÇÕES FIA", "TREND PÓS II XP SEGUROS PREVIDENCIÁRIO",
+                 "BB RENDA FIXA IPCA"],
+        "gestor": ["ITAU UNIBANCO ASSET", "XP VISTA ASSET", "XP ALLOCATION", "BB GESTAO DE RECURSOS"],
+        "classe": ["Renda Fixa Duração Baixa Grau de Invest.", "Ações Livre", "Previdência Multimercado Livre",
+                   "Renda Fixa Indexados"],
+        "benchmark": ["DI de um dia", "Ibovespa", "DI de um dia", "IPCA"],
+        "publico": ["Público Geral", "Público Geral", "Previdência (via plano PGBL/VGBL)", "Público Geral"],
+        "vol_12m": [0.002, 0.2, 0.004, 0.05], "pl": 1e9, "has_lamina": True,
+        "first_date": [date(2015, 1, 2)] * 4, "last_date": [date(2026, 12, 18)] * 4,
+    })  # fmt: skip
+    tags = quick_tags(df)
+    assert list(tags["tag:DI / pós-fixado"]) == [True, False, False, False]
+    assert list(tags["tag:Ações"]) == [False, True, False, False]
+    assert list(tags["tag:Inflação (IPCA)"]) == [False, False, False, True]
+    assert list(tags["tag:Previdência"]) == [False, False, True, False]
+    assert list(tags["tag:Baixo"]) == [True, False, True, False]
+    assert set(filter_funds(df, quick={"Tipo": {"Ações", "Previdência"}})["fund_id"]) == {"2", "3"}
+    assert set(filter_funds(df, quick={"Gestor / banco": {"XP"}})["fund_id"]) == {"2", "3"}
+    assert set(
+        filter_funds(
+            df, quick={"Gestor / banco": {"XP"}, "Risco (oscilação em 12 meses)": {"Baixo"}}
+        )["fund_id"]
+    ) == {"3"}
+
+    page = FundsPage(loader=lambda: df.assign(ret_12m=0.1, ret_36m_aa=None, ret_60m_aa=None, max_dd_36m=-0.01,
+                                              holders=10, taxa_adm=None, risco=None, dias_resgate=None))  # fmt: skip
+    qtbot.addWidget(page)
+    focused: list[str] = []
+    page.focused.connect(focused.append)
+    page.ensure_loaded()
+    qtbot.waitUntil(lambda: page.model.rowCount() == 4, timeout=3000)
+    page.quick.set_brand_checked("XP")
+    assert page.model.rowCount() == 2
+    page.table.selectRow(1)
+    assert focused and focused[-1].startswith("FI:")  # seleção alimenta o painel Sobre
+    idx = page.model.index(1, 1)
+    page._double(idx)
+    assert QGuiApplication.clipboard().text() == page.model.df.iloc[1]["name"]
+    page.quick.clear()
+    assert page.model.rowCount() == 4

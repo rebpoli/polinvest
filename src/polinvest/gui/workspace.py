@@ -2,7 +2,7 @@
 
 À esquerda: abas Índices, Brasil, Mundo e Séries (base local), cada linha com um botão +/−,
 busca de qualquer ativo da B3 e o quadro de presets. No centro: os itens do gráfico, as
-ferramentas (período, base 100, log, candles, proventos) e o gráfico. "Sobre o ativo" fica no
+ferramentas (período, base 100, log, candles, proventos) e o gráfico. "Sobre" fica no
 painel da direita da janela principal (sinal ``focused``).
 """
 
@@ -315,7 +315,7 @@ class Chip(QFrame):
         self.name.setToolTip(
             icons.tip(
                 label,
-                f"{key} · clique: seleciona (e mostra 'Sobre o ativo') · duplo clique: configurar a curva",
+                f"{key} · clique: seleciona (e mostra 'Sobre') · duplo clique: configurar a curva",
                 "Com o item selecionado: tecla c troca a cor, Shift+C volta.",
             )
         )
@@ -427,7 +427,7 @@ def default_item_loader(db_path: Path | None, enable_yahoo: Callable[[], bool]) 
 
 
 class ChartWorkspace(QWidget):
-    focused = Signal(str)  # painel "Sobre o ativo"
+    focused = Signal(str)  # painel "Sobre"
     open_detail = Signal(str)  # janela de gráfico detalhado (candles, médias, drawdown…)
     presets_changed = Signal(list)  # lista de dicts para gravar nas preferências
     keys_changed = Signal(set)  # itens no gráfico (para os botões +/− de outras telas)

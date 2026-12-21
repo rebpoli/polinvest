@@ -260,7 +260,7 @@ def _b3_info(
 
 class InfoDock(QDockWidget):
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
-        super().__init__("Sobre o ativo", parent)
+        super().__init__("Sobre", parent)
         self.setObjectName("infoDock")
         self._db_path = db_path
         self.key = ""

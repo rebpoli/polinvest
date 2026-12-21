@@ -128,6 +128,7 @@ class MainWindow(QMainWindow):
         self.funds.add_to_chart.connect(self._add_fund)
         self.funds.remove_from_chart.connect(self.workspace.remove_key)
         self.funds.update_requested.connect(self._scoped_update)
+        self.funds.message.connect(lambda m: self.statusBar().showMessage(m, 4000))
         self.indicator = StatusIndicator()
         self.statusBar().addPermanentWidget(self.indicator)
         self.data_page.update_running.connect(self.indicator.set_updating)
@@ -243,7 +244,7 @@ class MainWindow(QMainWindow):
             self.settings.show_market,
         )  # fmt: skip
         self.info_action = toggle(
-            "Sobre o ativo", "flag", "Painel de descrição",
+            "Sobre", "flag", "Painel de descrição",
             "Explica o ticker ou a série em foco: o que é, como ler, cuidados e números do histórico. "
             "Pode ser solto como janela à parte.",
             self.settings.show_info,

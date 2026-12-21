@@ -584,7 +584,7 @@ class DataStore:
         return self.con.execute(
             """
             SELECT s.fund_id, coalesce(r.name, l.fantasy_name, s.fund_id) AS name,
-                   coalesce(r.classe_anbima, r.classe, '') AS classe, coalesce(r.gestor, '') AS gestor,
+                   coalesce(r.classe_anbima, r.classe, '') AS classe, coalesce(nullif(r.gestor, ''), r.administrador, '') AS gestor,
                    CASE WHEN prev THEN 'Previdência (via plano PGBL/VGBL)' ELSE coalesce(r.publico, '') END
                        AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
                    s.pl, s.holders, coalesce(l.taxa_adm, r.taxa_adm) AS taxa_adm, l.risco, l.aplic_min,
