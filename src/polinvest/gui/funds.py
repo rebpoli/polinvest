@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from polinvest import fmt
 from polinvest.data.store import DataStore
+from polinvest.data.update import REG_WORKERS
 from polinvest.gui import icons, multisort, theme, workers
 from polinvest.gui.flow import FlowLayout
 from polinvest.gui.managers import ManagersView
@@ -134,6 +136,8 @@ COLUMNS: list[tuple[str, str, str, str]] = [
 SORT_KEY = {"stars": "score", "liquidez": "liq_sort"}  # ordenação por coluna auxiliar
 DATA_COL_WIDTH = 70  # largura única das colunas de dados (depois de +, Fundo e Nota)
 # colunas em que o 1º clique ordena do menor para o maior (texto, custo, risco, prazo)
+REG_ROUND = 300  # fundos por lote do robô (a lista é atualizada ao fim de cada lote)
+REFRESH_MARK = "\x00refresh"
 RENAMED = {"taxa_adm": "taxa_total"}  # colunas renomeadas (ordem salva em versões anteriores)
 ASC_FIRST = {"name", "tipo", "credito", "risco", "liquidez", "taxa_total", "bench", "vol_12m"}
 
@@ -888,6 +892,8 @@ class FundsPage(QWidget):
         head.addWidget(title)
         self.status = QLabel(" ")
         self.status.setObjectName("muted")
+        # texto longo (progresso do robô) não alarga a janela: corta e mostra inteiro na dica
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         head.addWidget(self.status, 1)
         self.update_btn = icons.button(
             "Atualizar fundos",
@@ -899,6 +905,21 @@ class FundsPage(QWidget):
         )
         self.update_btn.clicked.connect(lambda: self.update_requested.emit(["FUNDOS"]))
         head.addWidget(self.update_btn)
+        self.reg_btn = icons.button(
+            "Ler regulamentos",
+            "doc",
+            "Robô de regulamentos (taxas)",
+            "Lê na CVM o anexo/regulamento vigente de cada fundo e extrai as taxas (adm., gestão, "
+            "global, máxima, performance, se já inclui a dos fundos investidos). Roda em segundo "
+            f"plano com {REG_WORKERS} leitores em paralelo, sem travar a tela; a lista se atualiza a "
+            "cada lote. Clique de novo para parar.",
+            "Começa pelos fundos sem taxa e pelos que investem em outros fundos. Os já lidos só "
+            "são revistos após 120 dias ou se o regulamento mudar.",
+        )
+        self.reg_btn.clicked.connect(self.toggle_regulations)
+        self._reg_stop = False
+        self._reg_running = False
+        head.addWidget(self.reg_btn)
         lay.addLayout(head)
 
         bar = QHBoxLayout()
@@ -1013,6 +1034,60 @@ class FundsPage(QWidget):
         job.signals.done.connect(self._loaded)
         job.signals.failed.connect(lambda m: self.status.setText(f"Falha: {m}"))
         workers.start(job)
+
+    def toggle_regulations(self) -> None:
+        if self._reg_running:
+            self._reg_stop = True
+            self.reg_btn.setText("Parando…")
+            self.reg_btn.setEnabled(False)
+            return
+        db_path = self._db_path
+        self._reg_stop, self._reg_running = False, True
+        self.reg_btn.setText("Parar leitura")
+
+        def task(progress: Callable[[str], None]) -> dict[str, int]:
+            from polinvest.data.update import run_regulation_robot
+
+            total: dict[str, int] = {}
+            while not self._reg_stop:
+                stats = run_regulation_robot(
+                    lambda: DataStore(db_path), progress, budget_s=3600, batch=REG_ROUND,
+                    stop=lambda: self._reg_stop,
+                )  # fmt: skip
+                for k, v in stats.items():
+                    total[k] = total.get(k, 0) + v
+                if not stats:
+                    break  # nada mais a ler
+                progress("Regulamentos: recalculando taxa total e notas…")
+                with DataStore(db_path) as store:
+                    store.compute_fee_total()
+                    store.rate_funds()
+                progress(REFRESH_MARK)
+            return total
+
+        job = workers.Job(task, "lendo regulamentos na CVM")
+        job.signals.progress.connect(self._reg_progress)
+        job.signals.done.connect(self._reg_done)
+        job.signals.failed.connect(lambda m: self._reg_done({"falha: " + m: 1}))
+        workers.start(job)
+
+    def _reg_progress(self, text: str) -> None:
+        if text == REFRESH_MARK:
+            self.refresh()
+        else:
+            self.status.setText(text)
+
+    def _reg_done(self, stats: object) -> None:
+        self._reg_running = False
+        self.reg_btn.setEnabled(True)
+        self.reg_btn.setText("Ler regulamentos")
+        n = sum(stats.values()) if isinstance(stats, dict) else 0
+        ok = stats.get("ok", 0) if isinstance(stats, dict) else 0
+        self.message.emit(
+            f"Regulamentos: {n} consultados, {ok} com taxa lida"
+            if n else "Regulamentos: nada novo para ler (todos lidos há menos de 120 dias)"
+        )  # fmt: skip
+        self.refresh()
 
     def set_updating(self, on: bool) -> None:
         self.update_btn.setEnabled(not on)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
@@ -15,24 +19,90 @@ class JobSignals(QObject):
 
 
 class Activity(QObject):
-    """Tarefas em segundo plano em andamento (para o sinalizador da barra de status)."""
+    """Tarefas em segundo plano: as que estão rodando (com a última mensagem de cada uma) e um
+    registro com hora do que elas informam, para o painel Atividades e a barra de status.
+    Tarefas rápidas e mudas (ex.: cotações a cada minuto) não poluem o registro."""
 
     changed = Signal()
+    logged = Signal(str)
+    QUIET_S = 3.0  # tarefa sem mensagens que termina antes disso não entra no registro
 
     def __init__(self) -> None:
         super().__init__()
         self.labels: dict[int, str] = {}
+        self.started: dict[int, float] = {}
+        self.last: dict[int, str] = {}
+        self.log: deque[str] = deque(maxlen=5000)
+        self._announced: set[int] = set()
+        self.log_file: Path | None = None
 
     def begin(self, token: int, label: str) -> None:
         self.labels[token] = label
+        self.started[token] = time.monotonic()
         self.changed.emit()
 
-    def end(self, token: int) -> None:
-        if self.labels.pop(token, None) is not None:
-            self.changed.emit()
+    def note(self, token: int, text: str) -> None:
+        if (
+            token not in self.labels
+            or not text
+            or text.startswith("\x00")
+            or text == self.last.get(token)
+        ):
+            return
+        self.last[token] = text
+        self._announce(token)
+        self._write(f"   {text}")
+        self.changed.emit()
+
+    def end(self, token: int, error: str = "") -> None:
+        label = self.labels.pop(token, None)
+        if label is None:
+            return
+        secs = time.monotonic() - self.started.pop(token, time.monotonic())
+        self.last.pop(token, None)
+        if token in self._announced or secs >= self.QUIET_S or error:
+            self._announce(token, label)
+            took = duration(secs)
+            self._write(f"✗ {label}: falhou após {took} — {error}" if error
+                        else f"✓ {label}: terminou em {took}")  # fmt: skip
+        self._announced.discard(token)
+        self.changed.emit()
 
     def running(self) -> list[str]:
         return list(self.labels.values())
+
+    def details(self) -> list[tuple[str, float, str]]:
+        """(tarefa, segundos rodando, última mensagem) das que estão em andamento."""
+        now = time.monotonic()
+        return [
+            (lb, now - self.started.get(t, now), self.last.get(t, ""))
+            for t, lb in self.labels.items()
+        ]
+
+    def _announce(self, token: int, label: str | None = None) -> None:
+        if token not in self._announced:
+            self._announced.add(token)
+            self._write(f"▶ {label or self.labels.get(token, '')}")
+
+    def _write(self, line: str) -> None:
+        stamped = f"{datetime.now():%d/%m %H:%M:%S}  {line}"
+        self.log.append(stamped)
+        self.logged.emit(stamped)
+        if self.log_file is not None:
+            try:
+                with self.log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(stamped + "\n")
+            except OSError:
+                self.log_file = None
+
+
+def duration(secs: float) -> str:
+    secs = int(secs)
+    if secs < 60:
+        return f"{secs} s"
+    if secs < 3600:
+        return f"{secs // 60} min {secs % 60:02d} s"
+    return f"{secs // 3600} h {secs % 3600 // 60:02d} min"
 
 
 _activity: Activity | None = None
@@ -84,7 +154,12 @@ def start(job: Job) -> Job:
         _alive.discard(job)
         act.end(token)
 
+    def failed(message: str) -> None:
+        _alive.discard(job)
+        act.end(token, message)
+
+    job.signals.progress.connect(lambda text: act.note(token, text))
     job.signals.done.connect(finished)
-    job.signals.failed.connect(finished)
+    job.signals.failed.connect(failed)
     QThreadPool.globalInstance().start(job)
     return job

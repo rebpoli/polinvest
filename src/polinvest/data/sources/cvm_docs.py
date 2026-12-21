@@ -31,7 +31,8 @@ from typing import Any
 import httpx
 
 BASE = "https://web.cvm.gov.br/app/fundosweb/"
-PAUSE = 1.0  # segundos entre pedidos: a CVM é um serviço público, sem pressa
+PAUSE = 1.0  # segundos entre pedidos de cada leitor: a CVM é um serviço público, sem pressa
+BACKOFF = 20.0  # espera (s) quando a CVM responde "ocupado" (429/5xx), crescente
 MAX_FEE = 10.0  # % a.a.; acima disso não é taxa anual sobre o PL
 
 
@@ -54,8 +55,12 @@ class CvmDocsClient:
         wait = self.pause - (time.monotonic() - self._last)
         if wait > 0:
             time.sleep(wait)
-        resp = self.http.post(BASE + path, json=body)
-        self._last = time.monotonic()
+        for attempt in range(4):
+            resp = self.http.post(BASE + path, json=body)
+            self._last = time.monotonic()
+            if resp.status_code not in (429, 502, 503, 504):
+                return resp
+            time.sleep(BACKOFF * (attempt + 1))  # a CVM pediu calma: espera mais a cada vez
         return resp
 
     def _json(self, path: str, body: dict[str, Any]) -> Any:

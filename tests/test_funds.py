@@ -549,3 +549,24 @@ def test_chart_browser_tabs_by_region_cover_all_series() -> None:
     where = {k: t for t, groups in tabs for _g, ids in groups for k in ids}
     assert where["IBOV"] == "Brasil" and where["IMAB"] == "Brasil" and where["SPX"] == "EUA"
     assert where["US10Y"] == "EUA" and where["GOLD"] == "Mundo"
+
+
+def test_activity_log_keeps_steps_and_skips_quiet_jobs(qtbot: QtBot) -> None:
+    from polinvest.gui.workers import Activity
+
+    act = Activity()
+    act.begin(1, "cotações")
+    act.end(1)  # rápida e muda: fora do registro
+    act.begin(2, "lendo regulamentos na CVM")
+    act.note(2, "fundo 1: ok")
+    act.note(2, "fundo 1: ok")  # repetida: uma vez só
+    act.note(2, "\x00refresh")  # marca interna: fora
+    assert act.details()[0][2] == "fundo 1: ok"
+    act.end(2, "")
+    act.begin(3, "atualizando a base local")
+    act.end(3, "HTTPError: 503")
+    lines = [ln.split("  ", 1)[1] for ln in act.log]
+    assert lines == [
+        "▶ lendo regulamentos na CVM", "   fundo 1: ok", "✓ lendo regulamentos na CVM: terminou em 0 s",
+        "▶ atualizando a base local", "✗ atualizando a base local: falhou após 0 s — HTTPError: 503",
+    ]  # fmt: skip

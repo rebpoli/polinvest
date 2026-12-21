@@ -196,7 +196,60 @@ def update_funds(
 
 
 REG_BUDGET_S = 600  # robô de regulamentos: até 10 min por atualização (continua na próxima)
-REG_BATCH = 400  # fundos considerados por vez (os que faltam vêm na próxima atualização)
+REG_BATCH = 1200  # fundos considerados por vez (os que faltam vêm na próxima atualização)
+REG_WORKERS = 3  # leitores em paralelo, cada um com 1 s de pausa: ~3 pedidos/s à CVM
+
+
+@dataclass
+class RegResult:
+    cnpj: str
+    docs: cvm_docs.FundDocs
+    fees: cvm_docs.Fees | None
+    status: str
+
+
+def read_regulation(client: cvm_docs.CvmDocsClient, cnpj: str, known: set[str]) -> RegResult:
+    """Parte sem banco (rede + leitura do PDF): pode rodar em paralelo."""
+    docs = cvm_docs.fetch_docs(client, cnpj, known)
+    names = {n for _k, n, _v in docs.docs}
+    if docs.docs and names <= known and not docs.texts:
+        return RegResult(cnpj, docs, None, "igual")
+    if not docs.found:
+        return RegResult(cnpj, docs, cvm_docs.Fees(status="não achado"), "não achado")
+    fees = cvm_docs.merge([cvm_docs.parse_fees(t) for t in docs.texts])
+    return RegResult(cnpj, docs, fees, fees.status)
+
+
+def _fmt_cnpj(c: str) -> str:
+    return f"{c[:2]}.{c[2:5]}.{c[5:8]}/{c[8:12]}-{c[12:14]}" if len(c) == 14 else c
+
+
+def _reg_outcome(r: RegResult) -> str:
+    """Resumo legível do que o robô achou num fundo (para o registro de atividades)."""
+    if r.status in ("igual", "não achado"):
+        return "documentos iguais aos já lidos" if r.status == "igual" else "não achado na CVM"
+    f = r.fees
+    if f is None or r.status == "falhou":
+        return "baixado, taxas não lidas (fica para revisão)"
+
+    def pc(v: float | None) -> str:
+        return f"{v:.2f}%".replace(".", ",")
+
+    parts = []
+    if f.total() is not None:
+        parts.append(f"taxa {pc(f.total())} a.a.")
+    if f.total_max() is not None and f.total_max() != f.total():
+        parts.append(f"máx. {pc(f.total_max())}")
+    if f.nested_included:
+        parts.append("inclui a dos fundos investidos")
+    if f.performance:
+        parts.append(f"performance: {f.performance}")
+    return f"{r.status} — " + (", ".join(parts) or "sem números")
+
+
+def save_regulation(store: DataStore, r: RegResult) -> None:
+    docs = r.docs.docs if r.docs.found else []
+    store.save_regdoc(r.cnpj, r.docs.found, docs, r.fees.as_row() if r.fees else None)
 
 
 def fetch_fund_regulation(
@@ -205,51 +258,101 @@ def fetch_fund_regulation(
     """Consulta a CVM para um fundo: baixa o anexo/regulamento vigente (se mudou), lê as taxas
     e grava. Devolve o status (ok, parcial, falhou, igual, não achado)."""
     cnpj = fund_id.split("-")[0]
-    client = client or cvm_docs.CvmDocsClient()
     known = store.regdoc_names(cnpj)
     with store.released():
-        docs = cvm_docs.fetch_docs(client, cnpj, known)
-    names = {n for _k, n, _v in docs.docs}
-    if docs.docs and names <= known and not docs.texts:
-        store.save_regdoc(cnpj, docs.found, docs.docs, None)
-        return "igual"
-    if not docs.found:
-        store.save_regdoc(cnpj, False, [], cvm_docs.Fees(status="não achado").as_row())
-        return "não achado"
-    fees = cvm_docs.merge([cvm_docs.parse_fees(t) for t in docs.texts])
-    store.save_regdoc(cnpj, True, docs.docs, fees.as_row())
-    return fees.status
+        r = read_regulation(client or cvm_docs.CvmDocsClient(), cnpj, known)
+    save_regulation(store, r)
+    return r.status
+
+
+def run_regulation_robot(
+    open_store: Callable[[], DataStore],
+    say: Callable[[str], None],
+    *,
+    budget_s: float,
+    batch: int,
+    workers: int = REG_WORKERS,
+    stop: Callable[[], bool] = lambda: False,
+) -> dict[str, int]:
+    """Robô dos regulamentos com ``workers`` leitores em paralelo (cada um com a sua pausa).
+    O banco só é aberto para escolher os fundos e para gravar (a cada poucos resultados), assim
+    o app continua usando a base enquanto o robô trabalha."""
+    import threading
+    import time
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    stats: dict[str, int] = {}
+    if not cvm_docs.pdftotext_available():
+        say("Regulamentos não lidos — instale poppler-utils (pdftotext)")
+        return stats
+    with open_store() as store:
+        todo = store.regdoc_candidates(batch)
+        known = {c: store.regdoc_names(c) for c in todo}
+    if not todo:
+        return stats
+    local = threading.local()
+
+    def job(cnpj: str) -> RegResult:
+        if not hasattr(local, "client"):
+            local.client = cvm_docs.CvmDocsClient()
+        return read_regulation(local.client, cnpj, known[cnpj])
+
+    owner: dict[Future[RegResult], str] = {}
+    start, queue = time.monotonic(), list(todo)
+    pending: list[RegResult] = []
+    running: set[Future[RegResult]] = set()
+
+    def flush() -> None:
+        if pending:
+            with open_store() as store:
+                for r in pending:
+                    save_regulation(store, r)
+            pending.clear()
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while queue or running:
+            while queue and len(running) < workers and not stop() \
+                    and time.monotonic() - start < budget_s:  # fmt: skip
+                cnpj = queue.pop(0)
+                fut = pool.submit(job, cnpj)
+                owner[fut] = cnpj
+                running.add(fut)
+            if not running:
+                break
+            finished, running = wait(running, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                done += 1
+                cnpj = owner.pop(fut)
+                head = f"Regulamentos na CVM {done}/{len(todo)} · {_fmt_cnpj(cnpj)}"
+                try:
+                    r = fut.result()
+                except Exception as exc:  # um fundo com problema não para o robô
+                    stats["erro"] = stats.get("erro", 0) + 1
+                    say(f"{head}: erro ({type(exc).__name__}: {exc})")
+                    continue
+                stats[r.status] = stats.get(r.status, 0) + 1
+                pending.append(r)
+                say(f"{head}: {_reg_outcome(r)}")
+            if len(pending) >= 10:
+                flush()
+    flush()
+    return stats
 
 
 def update_fund_regulations(
     store: DataStore, say: Callable[[str], None], *, budget_s: float, batch: int = REG_BATCH
 ) -> int:
-    """Robô dos regulamentos: consulta os fundos em ordem de prioridade até o tempo acabar."""
-    import time
-
-    if not cvm_docs.pdftotext_available():
-        say("Fundos: regulamentos não lidos — instale poppler-utils (pdftotext)")
-        return 0
-    todo = store.regdoc_candidates(batch)
-    if not todo:
-        return 0
-    client = cvm_docs.CvmDocsClient()
-    start, done, stats = time.monotonic(), 0, {"ok": 0, "parcial": 0}
-    for fid in todo:
-        if time.monotonic() - start > budget_s:
-            break
-        say(
-            f"Fundos: regulamentos na CVM {done + 1}/{len(todo)} (taxas; o resto na próxima atualização)…"
-        )
-        try:
-            status = fetch_fund_regulation(store, fid, client)
-        except Exception as exc:  # um fundo com problema não para o robô
-            say(f"Fundos: regulamento de {fid} indisponível ({exc})")
-            continue
-        stats[status] = stats.get(status, 0) + 1
-        done += 1
-    say(f"Fundos: {done} regulamentos consultados ({stats.get('ok', 0)} com taxa lida)")
-    return done
+    """Robô dos regulamentos dentro da atualização de fundos (a base é solta enquanto roda)."""
+    with store.released():
+        stats = run_regulation_robot(
+            lambda: DataStore(store.path), lambda m: say("Fundos: " + m[0].lower() + m[1:]),
+            budget_s=budget_s, batch=batch,
+        )  # fmt: skip
+    n = sum(stats.values())
+    if n:
+        say(f"Fundos: {n} regulamentos consultados ({stats.get('ok', 0)} com taxa lida)")
+    return n
 
 
 def update_fund_portfolios(

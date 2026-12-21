@@ -105,7 +105,10 @@ LAYOUT: list[tuple[str, str, tuple[str, ...]]] = [
     ("Mundo", "Cripto", ("BTCUSD", "BTCBRL")),
 ]  # fmt: skip
 TABS = ("Brasil", "EUA", "Mundo")
-BROWSER_LABEL = {"SELIC": "Selic diária", "CDI": "CDI diário"}  # o rótulo do "Mercado hoje" é a meta
+BROWSER_LABEL = {
+    "SELIC": "Selic diária",
+    "CDI": "CDI diário",
+}  # o rótulo do "Mercado hoje" é a meta
 _IND_TAB = {
     "EUA": "EUA",
     "Juros EUA": "EUA",
