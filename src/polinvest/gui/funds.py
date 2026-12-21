@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, theme, workers
+from polinvest.gui.flow import FlowLayout
 from polinvest.market.fund_rating import (
     BY_CODE,
     CLASSES,
@@ -359,6 +360,21 @@ QUICK_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ]),
 ]  # fmt: skip
 BRAND_GROUP = "Gestor / banco"
+GROUP_TITLES = {"Risco": "Risco (1 muito baixo … 5 muito alto)", "Nota": "Nota (estrelas)"}
+
+
+def chip_text(label: str) -> str:
+    """Texto curto do botão: sigla, nível, prazo ou estrelas."""
+    if " · " in label:
+        return label.split(" · ")[0]  # "RF-DI · pós/DI" → "RF-DI"; "1 · Muito baixo" → "1"
+    if "★" in label:
+        return f"★{label.count('★')}"
+    short = {
+        LIQUIDITY[0]: "≤D+1", LIQUIDITY[1]: "≤D+5", LIQUIDITY[2]: "≤D+30", LIQUIDITY[3]: "≤D+90",
+        LIQUIDITY[4]: ">D+90", LIQUIDITY[5]: "Fechado", LIQUIDITY[6]: "?",
+        "3 anos ou mais": "≥3 anos", "5 anos ou mais": "≥5 anos",
+    }  # fmt: skip
+    return short.get(label, label)
 
 
 def quick_tags(df: pd.DataFrame) -> pd.DataFrame:
@@ -491,20 +507,25 @@ class QuickFilters(QFrame):
         head.addWidget(self.clear_btn)
         lay.addLayout(head)
         self.buttons: dict[str, tuple[str, QPushButton]] = {}  # rótulo → (grupo, botão)
+        self._tips: dict[str, str] = {}
         for group, options in QUICK_GROUPS:
-            g = QLabel(group)
+            g = QLabel(GROUP_TITLES.get(group, group))
             g.setObjectName("muted")
-            lay.addSpacing(6)
+            lay.addSpacing(4)
             lay.addWidget(g)
+            box = QWidget()
+            flow = FlowLayout(box, spacing=4)  # botões lado a lado, quebrando linha
             for label, tip in options:
-                b = QPushButton(label)
+                b = QPushButton(chip_text(label))
                 b.setCheckable(True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet("padding:2px 7px; min-width:0px")
                 b.setToolTip(icons.tip(label, tip))
-                b.setStyleSheet("text-align:left; padding:4px 8px")
                 b.toggled.connect(lambda _on: self.changed.emit())
-                lay.addWidget(b)
+                flow.addWidget(b)
                 self.buttons[label] = (group, b)
+                self._tips[label] = tip
+            lay.addWidget(box)
         g = QLabel(BRAND_GROUP)
         g.setObjectName("muted")
         lay.addSpacing(6)
@@ -574,9 +595,12 @@ class QuickFilters(QFrame):
         return out
 
     def set_counts(self, counts: dict[str, int]) -> None:
+        """Contagem vai na dica (o botão fica só com a sigla); botões sem fundos ficam apagados."""
         for label, (_g, b) in self.buttons.items():
             n = counts.get(label)
-            b.setText(label if n is None else f"{label}  ({n:,})".replace(",", "."))
+            count = "" if n is None else f"<br><b>{n:,} fundos</b>".replace(",", ".")
+            b.setToolTip(icons.tip(label, self._tips.get(label, "") + count))
+            b.setEnabled(n is None or n > 0 or b.isChecked())
 
     def clear(self) -> None:
         for _g, b in self.buttons.values():
