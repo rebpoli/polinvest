@@ -548,6 +548,17 @@ class DataStore:
         finally:
             self.con.unregister("incoming_lam")
 
+    def fund_prev_ids(self) -> set[str]:
+        """CNPJs de fundos de previdência (mantidos mesmo sendo "exclusivos" da seguradora)."""
+        from polinvest.data.sources.cvm import PREV_PATTERN
+
+        rows = self._run(
+            "SELECT fund_id FROM fund_registry WHERE regexp_matches(upper(name), ?) "
+            "OR classe_anbima ILIKE 'previd%'",
+            [PREV_PATTERN],
+        )
+        return {str(r[0]) for r in rows}
+
     def get_fund_quota(self, fund_id: str) -> pd.Series:
         df = self.con.execute(
             "SELECT date, quota FROM fund_daily WHERE fund_id = ? ORDER BY date", [fund_id]
@@ -568,21 +579,28 @@ class DataStore:
 
     def funds_table(self) -> pd.DataFrame:
         """Fundos ativos com cadastro, lâmina e estatísticas (tela Fundos)."""
+        from polinvest.data.sources.cvm import PREV_PATTERN
+
         return self.con.execute(
             """
             SELECT s.fund_id, coalesce(r.name, l.fantasy_name, s.fund_id) AS name,
                    coalesce(r.classe_anbima, r.classe, '') AS classe, coalesce(r.gestor, '') AS gestor,
-                   coalesce(r.publico, '') AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
+                   CASE WHEN prev THEN 'Previdência (via plano PGBL/VGBL)' ELSE coalesce(r.publico, '') END
+                       AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
                    s.pl, s.holders, coalesce(l.taxa_adm, r.taxa_adm) AS taxa_adm, l.risco, l.aplic_min,
                    l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS dias_resgate,
                    s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
                    s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
             FROM fund_stats s
-            LEFT JOIN fund_registry r USING (fund_id)
+            LEFT JOIN (
+                SELECT *, (regexp_matches(upper(name), $prev) OR classe_anbima ILIKE 'previd%') AS prev
+                FROM fund_registry
+            ) r USING (fund_id)
             LEFT JOIN fund_lamina l USING (fund_id)
-            WHERE coalesce(r.exclusivo, false) = false
+            WHERE coalesce(r.exclusivo, false) = false OR prev
             ORDER BY s.pl DESC NULLS LAST
-            """
+            """,
+            {"prev": PREV_PATTERN},
         ).df()
 
     def compute_fund_stats(self) -> int:

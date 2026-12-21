@@ -40,6 +40,8 @@ def test_parse_daily_both_formats_and_drops_exclusive() -> None:
     df = cvm.parse_daily(_zip({"inf_diario_fi_202612.csv": new}))
     assert set(df["fund_id"]) == {"11111111000111", "11111111000111-SUB1"}
     old = "\n".join([OLD_HEAD, "FI;33.333.333/0001-33;2021-01-04;1;27.5;1095773.57;0;0;12"])
+    kept = cvm.parse_daily(_zip({"inf_diario_fi_202612.csv": new}), keep={"22222222000122"})
+    assert "22222222000122" in set(kept["fund_id"])  # previdência: seguradora é a única cotista
     df2 = cvm.parse_daily(_zip({"inf_diario_fi_202101.csv": old}))
     assert df2.iloc[0]["fund_id"] == "33333333000133" and df2.iloc[0]["quota"] == pytest.approx(
         27.5

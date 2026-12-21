@@ -56,7 +56,18 @@ def scopes() -> dict[str, list[str] | None]:
 
 REGISTRY_REFRESH_DAYS = 7
 LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
-RECENT_MONTHS = 2  # arquivos mensais recentes da CVM ainda mudam: baixa de novo
+RECENT_MONTHS = 2
+# muda quando o critério de leitura do informe diário muda: força reprocessar (da cópia local)
+DAILY_VERSION = "CVM_D2"
+
+
+def _archived(dl: Downloader, source: str, name: str) -> Path | None:
+    """Cópia mais recente de um arquivo já baixado (raw/<fonte>/<ano>/<nome>_<sha>)."""
+    stem = name.replace("/", "_")
+    found = sorted(dl.raw_dir.glob(f"{source}/*/{stem}_*"), key=lambda p: p.stat().st_mtime)
+    return (
+        found[-1] if found else None
+    )  # arquivos mensais recentes da CVM ainda mudam: baixa de novo
 
 
 def update_funds(
@@ -106,25 +117,28 @@ def update_funds(
     periods += [
         (y, m) for y, m in cvm.months_between(date(max(first_year, cvm.MONTHLY_SINCE), 1, 1), today)
     ]
+    keep = store.fund_prev_ids()
     for i, (yy, mm) in enumerate(periods):
-        name = f"CVM_D_{yy}" + (f"{mm:02d}" if mm else "")
+        tag = f"{yy}" + (f"{mm:02d}" if mm else "")
+        name = f"{DAILY_VERSION}_{tag}"
         recent = mm is not None and i >= len(periods) - RECENT_MONTHS
         if store.b3_file_done(name) and not recent:
             continue
         label = f"{mm:02d}/{yy}" if mm else f"{yy}"
-        say(f"Fundos: informe diário {label}…")
+        fname = f"inf_diario_fi_{tag}.zip"
+        cached = None if recent else _archived(dl, "cvm", fname)
+        say(f"Fundos: informe diário {label}" + (" (cópia local)…" if cached else "…"))
         try:
             with store.released():
-                raw = dl.get(
-                    "cvm",
-                    cvm.daily_url(yy, mm),
-                    name=f"inf_diario_fi_{name[6:]}.zip",
-                    check=cvm.expect_zip,
-                )
-                frame = cvm.parse_daily(raw.content)
+                if cached is not None:
+                    frame = cvm.parse_daily(cached.read_bytes(), keep)
+                else:
+                    raw = dl.get("cvm", cvm.daily_url(yy, mm), name=fname, check=cvm.expect_zip)
+                    frame = cvm.parse_daily(raw.content, keep)
         except NotFound:
             continue  # mês ainda não publicado
-        store.record_raw(raw)
+        if cached is None:
+            store.record_raw(raw)
         new += store.ingest_funds_daily(name, frame)
     say("Fundos: calculando retornos, volatilidade e pior queda…")
     n = store.compute_fund_stats()

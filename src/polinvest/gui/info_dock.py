@@ -126,6 +126,18 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
     parts = [
         f"<h2 style='margin:0'>{e(name)}</h2><div style='color:#8b949e'>Fundo · CNPJ {e(cnpj_fmt)}</div>"
     ]
+    import re
+
+    from polinvest.data.sources.cvm import PREV_PATTERN
+
+    if re.search(PREV_PATTERN, str(g("registry.name") or "").upper()) or str(
+        g("registry.classe_anbima") or ""
+    ).lower().startswith("previd"):
+        parts.append(
+            "<p style='color:#d29922'>Fundo de previdência: o único cotista é a seguradora. "
+            "Você investe por um plano PGBL ou VGBL dela, e a cota já reflete a taxa de "
+            "administração do fundo, mas não a taxa de carregamento nem o IR do plano.</p>"
+        )
     obj = g("lamina.objetivo")
     if obj:
         parts.append(f"<h4>Objetivo</h4><p>{e(str(obj))}</p>")

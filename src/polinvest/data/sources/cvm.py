@@ -11,7 +11,8 @@
   recente de cada fundo (objetivo, política, risco 1–5, taxas, aplicação mínima, prazos).
 
 Fundos exclusivos (no máximo 1 cotista no mês) ficam de fora do informe diário: não estão
-disponíveis ao público e ocupam metade do arquivo.
+disponíveis ao público e ocupam metade do arquivo. Exceção: fundos de **previdência** (FIE) têm
+a seguradora como cotista única, mas é neles que o público investe via PGBL/VGBL.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import io
 import tempfile
 import zipfile
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
@@ -28,6 +30,8 @@ import pandas as pd
 from polinvest.data.download import InvalidContent
 
 BASE = "https://dados.cvm.gov.br/dados/FI/"
+# nome ou classificação de fundo de previdência (aberto ao público via plano PGBL/VGBL)
+PREV_PATTERN = r"\bPREV|PREVID|\bFIE\b|\bVGBL|\bPGBL"
 FIRST_YEAR = 2000
 DEFAULT_FIRST_YEAR = 2015
 MONTHLY_SINCE = 2021  # antes disso, arquivos anuais em HIST/
@@ -90,7 +94,7 @@ WITH raw AS (
     FROM norm WHERE quota > 0
 )
 SELECT fund_id, date, quota, pl, holders, inflow, outflow
-FROM kept WHERE max_holders >= 2
+FROM kept WHERE max_holders >= 2 OR list_contains(?, split_part(fund_id, '-', 1))
 """
 
 
@@ -115,8 +119,9 @@ def _union_columns(paths: list[Path]) -> None:
             )
 
 
-def parse_daily(content: bytes) -> pd.DataFrame:
-    """ZIP do informe diário (mensal ou anual) → uma linha por fundo e dia."""
+def parse_daily(content: bytes, keep: Iterable[str] = ()) -> pd.DataFrame:
+    """ZIP do informe diário (mensal ou anual) → uma linha por fundo e dia.
+    `keep`: CNPJs mantidos mesmo com 1 cotista (fundos de previdência: o cotista é a seguradora)."""
     with tempfile.TemporaryDirectory() as tmp:
         paths = _extract(content, Path(tmp), "inf_diario")
         if not paths:
@@ -124,7 +129,7 @@ def parse_daily(content: bytes) -> pd.DataFrame:
         _union_columns(paths)
         con = duckdb.connect()
         try:
-            return con.execute(_DAILY_SQL, [[str(p) for p in paths]]).df()
+            return con.execute(_DAILY_SQL, [[str(p) for p in paths], sorted(set(keep))]).df()
         finally:
             con.close()
 

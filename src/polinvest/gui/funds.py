@@ -160,7 +160,14 @@ PL_OPTIONS = [
     ("PL ≥ R$ 100 mi", 1e8),
     ("PL ≥ R$ 1 bi", 1e9),
 ]
-PUBLIC_OPTIONS = ["Público: todos", "Público geral", "Qualificado", "Profissional"]
+PUBLIC_OPTIONS = ["Público: todos", "Público geral", "Previdência", "Qualificado", "Profissional"]
+# regex sobre a coluna "publico"; previdência conta como público geral (qualquer um entra pelo plano)
+PUBLIC_MATCH = {
+    "Público geral": "geral|previd",
+    "Previdência": "previd",
+    "Qualificado": "qualific",
+    "Profissional": "profission",
+}
 MAX_ROWS = 3000  # mostra os maiores; os filtros refinam
 
 
@@ -207,8 +214,10 @@ def filter_funds(
         out = out[search_mask(out, text)]
     if classe:
         out = out[out["classe"] == classe]
-    if publico and publico != PUBLIC_OPTIONS[0]:
-        out = out[out["publico"].str.contains(publico.split()[0], case=False, na=False)]
+    if publico in PUBLIC_MATCH:
+        out = out[
+            out["publico"].str.contains(PUBLIC_MATCH[publico], case=False, na=False, regex=True)
+        ]
     if min_pl:
         out = out[out["pl"].fillna(0) >= min_pl]
     if lamina_only:
