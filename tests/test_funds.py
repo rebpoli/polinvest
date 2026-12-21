@@ -246,7 +246,7 @@ def test_quick_filters_brands_names_and_copy(qtbot: QtBot) -> None:
     page._double(idx)
     assert QGuiApplication.clipboard().text() == page.model.df.iloc[1]["name"]
     assert re.fullmatch(
-        r"\d+,\d ★[1-5]", page.model.data(page.model.index(0, 2))
+        r"\d+,\d [★☆]{5}", page.model.data(page.model.index(0, 2))
     )  # nota 0–10 + estrelas
     page.quick.clear()
     assert page.model.rowCount() == 4

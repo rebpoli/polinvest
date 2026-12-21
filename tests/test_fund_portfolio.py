@@ -161,3 +161,26 @@ def test_fee_history_from_registry_archive() -> None:
     assert str(out.loc["11111111000111", "desde"]) == "2021-05-01"
     assert out.loc["22222222000122", "taxa_adm"] == 0.4 and out.loc["22222222000122", "taxa_texto"]
     assert "33333333000133" not in out.index
+
+
+def test_prefers_month_without_confidential_positions() -> None:
+    from datetime import date
+
+    from polinvest.market.fund_portfolio import latest_positions
+
+    def month(d: date, rows: list[tuple[str, str, str, float]]) -> pd.DataFrame:
+        return pd.DataFrame(
+            [{"fund_id": f, "date": d, "bucket": b, "label": lab, "child": "", "fidc_like": False, "value": v}
+             for f, b, lab, v in rows]
+        )  # fmt: skip
+
+    aug = month(date(2026, 8, 31), [("M", "SOB", "NTN-B 2050", 80.0), ("M", "SOB", "LFT 2029", 20.0),
+                                    ("A", "SOB", "LFT 2027", 10.0)])  # fmt: skip
+    nov = month(date(2026, 11, 30), [("M", "SOB", "Posição confidencial (Títulos Públicos)", 80.0),
+                                     ("M", "SOB", "LFT 2029", 20.0), ("A", "SOB", "LFT 2028", 10.0),
+                                     ("C", "CONF", "Posição confidencial (Ações)", 5.0)])  # fmt: skip
+    pos = latest_positions([aug, nov])
+    picked = pos.drop_duplicates("fund_id").set_index("fund_id")["date"]
+    assert picked["M"] == date(2026, 8, 31)  # novembro 80% sigiloso: usa agosto, já liberado
+    assert picked["A"] == date(2026, 11, 30)  # aberto: o mais recente
+    assert picked["C"] == date(2026, 11, 30)  # sem mês aberto: o mais recente mesmo assim

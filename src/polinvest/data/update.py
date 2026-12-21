@@ -57,8 +57,11 @@ def scopes() -> dict[str, list[str] | None]:
 REGISTRY_REFRESH_DAYS = 7
 LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
 RECENT_MONTHS = 2
-CDA_MONTHS = 3  # carteiras: os 3 meses mais recentes publicados (cada fundo fica com o mais novo)
-CDA_LOOKBACK = 7  # a CDA sai com 1–3 meses de atraso; procura até 7 meses para trás
+CDA_MONTHS = 6  # carteiras: 6 meses publicados (cada fundo fica com o mais novo sem sigilo)
+CDA_LOOKBACK = 10  # a CDA sai com 1–3 meses de atraso; procura até 10 meses para trás
+# a CVM republica o mês quando vence o sigilo das posições confidenciais (90 dias é o comum;
+# alguns fundos têm prazo maior): baixa de novo o mês depois desses marcos
+CDA_RELEASE_DAYS = (95, 185)
 EXTRATO_YEARS = 4  # cada fundo entrega o extrato uma vez por ano, em meses diferentes
 # muda quando o critério de leitura do informe diário muda: força reprocessar (da cópia local)
 DAILY_VERSION = "CVM_D2"
@@ -190,8 +193,8 @@ def update_funds(
 def update_fund_portfolios(
     store: DataStore, dl: Downloader, today: date, say: Callable[[str], None]
 ) -> int:
-    """Baixa os meses recentes da CDA (os 2 mais novos são revistos semanalmente: posições
-    confidenciais vão sendo liberadas) e recalcula as carteiras se algo mudou."""
+    """Baixa os meses recentes da CDA (os 2 mais novos são revistos semanalmente; os demais,
+    de novo quando vence o sigilo das posições confidenciais) e recalcula as carteiras."""
     from polinvest.market import fund_portfolio
 
     contents: list[bytes] = []
@@ -205,6 +208,11 @@ def update_fund_portfolios(
         fresh = len(contents) < 2 and not store.b3_file_recent(
             name, today - timedelta(days=REGISTRY_REFRESH_DAYS)
         )
+        month_end = (date(yy + mm // 12, mm % 12 + 1, 1)) - timedelta(days=1)
+        for days in CDA_RELEASE_DAYS:
+            release = month_end + timedelta(days=days)
+            if today >= release and not store.b3_file_recent(name, release):
+                fresh = True  # baixado antes de vencer o sigilo: a versão nova vem aberta
         cached = _archived(dl, "cvm", fname)
         if store.b3_file_done(name) and cached is not None and not fresh:
             contents.append(cached.read_bytes())

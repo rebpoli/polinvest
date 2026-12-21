@@ -180,7 +180,7 @@ def score_text(row: pd.Series) -> str:
     stars, score = row.get("stars"), row.get("score")
     if stars is None or pd.isna(stars) or score is None or pd.isna(score):
         return "—"
-    return f"{fmt.num(float(score) * 10, 1)} ★{int(stars)}"
+    return f"{fmt.num(float(score) * 10, 1)} {star_text(stars)}"
 
 
 def _fmt(kind: str, v: Any) -> str:
@@ -865,7 +865,7 @@ class FundsPage(QWidget):
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         widths = {
-            "stars": 64, "bench": 58, "excess_12m": 48, "tipo": 54, "credito": 44, "risco": 38,
+            "stars": 98, "bench": 58, "excess_12m": 48, "tipo": 54, "credito": 44, "risco": 38,
             "liquidez": 44, "pl": 66, "taxa_adm": 44, "ret_12m": 54,
         }  # fmt: skip
         for i, (col, *_rest) in enumerate(COLUMNS[2:], start=2):

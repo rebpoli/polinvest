@@ -383,6 +383,14 @@ _TPF_SHORT = {
 }  # fmt: skip
 
 
+def _tpf_key(name: str) -> str:
+    """'NOTAS DO TESOURO NACIONAL - SERIE B' e 'NOTAS DO TESOURO NACIONAL SERIE B' → mesma chave."""
+    return " ".join(re.sub(r"[^A-Z ]", " ", name.upper()).split())
+
+
+_TPF_KEYS = {_tpf_key(k): v for k, v in _TPF_SHORT.items()}
+
+
 def _bucket(block: int, aplic: str, ativo: str) -> str | None:
     """Grupo de exposição de uma posição (None = não entra: derivativos, a pagar/receber...)."""
     a = aplic.lower()
@@ -414,7 +422,8 @@ def _label(block: int, row: dict[str, str]) -> str:
     if block == 1:
         if "ompromissada" in (g("TP_APLIC") or ""):
             return "Compromissada (títulos públicos)"
-        name = _TPF_SHORT.get(g("TP_TITPUB") or "", g("TP_TITPUB") or "Título público")
+        raw = g("TP_TITPUB") or ""
+        name = _TPF_KEYS.get(_tpf_key(raw), raw or "Título público")
         venc = (g("DT_VENC") or "")[:4]
         return f"{name} {venc}".strip()
     if block == 2:

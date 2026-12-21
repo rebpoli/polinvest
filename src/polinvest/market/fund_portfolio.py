@@ -27,15 +27,36 @@ RF_MIN = 0.3  # só classifica crédito se renda fixa for ≥ 30% do que se conh
 UNKNOWN_MAX = 0.4  # com mais de 40% em fundos sem carteira ou confidencial, não decide
 
 
+CONF_MAX = 0.2  # acima disso o mês está "fechado": prefere um mês anterior já liberado
+
+
 def latest_positions(months: list[pd.DataFrame]) -> pd.DataFrame:
-    """Junta vários meses de ``cvm.parse_cda``: cada fundo fica com o mês mais recente que tem."""
+    """Junta vários meses de ``cvm.parse_cda``: cada fundo fica com o mês mais recente em que a
+    carteira está aberta (até 20% em posições confidenciais). A CVM deixa o gestor esconder
+    posições por 90 dias ou mais e, vencido o prazo, republica o mês com o detalhe; então um mês
+    anterior costuma mostrar o que o mais novo esconde. Sem mês aberto, fica o mais recente."""
     if not months:
         return pd.DataFrame(
             columns=["fund_id", "date", "bucket", "label", "child", "fidc_like", "value"]
         )
     allm = pd.concat(months, ignore_index=True)
-    last = allm.groupby("fund_id")["date"].transform("max")
-    return allm[allm["date"] == last].reset_index(drop=True)
+    by_month = allm.groupby(["fund_id", "date"])
+    conf = (
+        (
+            allm["value"]
+            .where(allm["label"].str.startswith("Posição confidencial"), 0.0)
+            .groupby([allm["fund_id"], allm["date"]])
+            .sum()
+            / by_month["value"].sum()
+        )
+        .rename("conf")
+        .reset_index()
+    )
+    conf["open"] = conf["conf"] <= CONF_MAX
+    # mês escolhido: o mais recente aberto; se nenhum, o mais recente
+    conf = conf.sort_values(["fund_id", "open", "date"])
+    pick = conf.drop_duplicates("fund_id", keep="last")[["fund_id", "date"]]
+    return allm.merge(pick, on=["fund_id", "date"]).reset_index(drop=True)
 
 
 def _weights(pos: pd.DataFrame) -> pd.DataFrame:
