@@ -197,6 +197,7 @@ def update_funds(
 
 REG_BUDGET_S = 600  # robô de regulamentos: até 10 min por atualização (continua na próxima)
 REG_BATCH = 1200  # fundos considerados por vez (os que faltam vêm na próxima atualização)
+SAVE_EVERY = 3  # grava a cada 3 fundos lidos (ao fechar o app, perde no máximo isso)
 REG_WORKERS = 3  # leitores em paralelo, cada um com 1 s de pausa: ~3 pedidos/s à CVM
 
 
@@ -288,6 +289,10 @@ def run_regulation_robot(
     with open_store() as store:
         todo = store.regdoc_candidates(batch)
         known = {c: store.regdoc_names(c) for c in todo}
+        summary = store.system_summary()
+    base = summary.get("reg_checked")
+    already = base if isinstance(base, int) else 0  # lidos antes desta rodada (continua daí)
+    active = summary.get("funds_active")
     if not todo:
         return stats
     local = threading.local()
@@ -324,7 +329,9 @@ def run_regulation_robot(
             for fut in finished:
                 done += 1
                 cnpj = owner.pop(fut)
-                head = f"Regulamentos na CVM {done}/{len(todo)} · {_fmt_cnpj(cnpj)}"
+                total = f" de ~{active:,}".replace(",", ".") if isinstance(active, int) else ""
+                head = (f"Regulamentos na CVM: {already + done:,}".replace(",", ".")
+                        + f"{total} fundos consultados · {_fmt_cnpj(cnpj)}")  # fmt: skip
                 try:
                     r = fut.result()
                 except Exception as exc:  # um fundo com problema não para o robô
@@ -334,7 +341,7 @@ def run_regulation_robot(
                 stats[r.status] = stats.get(r.status, 0) + 1
                 pending.append(r)
                 say(f"{head}: {_reg_outcome(r)}")
-            if len(pending) >= 10:
+            if len(pending) >= SAVE_EVERY:
                 flush()
     flush()
     return stats
