@@ -120,7 +120,8 @@ class MainWindow(QMainWindow):
         self.optimizer = OptimizerPage(db_path)
         self.profile.bands_changed.connect(self.optimizer.set_bands)
         self.optimizer.send_to_simulator.connect(self._to_simulator)
-        self.optimizer.save_portfolio.connect(self._save_portfolio)
+        self.optimizer.approved.connect(self._approve_portfolio)
+        self.optimizer.set_library(lambda: list(self.portfolios.library.items))
         for page in (self.portfolios, self.simulator, self.profile, self.optimizer):
             page.set_enable_yahoo(self.settings.enable_yahoo)
         self.optimizer.set_bands(self.profile.current_bands())
@@ -636,6 +637,10 @@ class MainWindow(QMainWindow):
         """Otimizador/Simulador → Carteiras: guarda e abre a carteira para editar."""
         self.portfolios.save_from(weights, name)
         self.set_session("portfolios")
+
+    def _approve_portfolio(self, weights: dict[str, float], name: str, notes: str) -> None:
+        """Otimizador → conjunto de carteiras, sem sair da revisão das candidatas."""
+        self.portfolios.add_approved(weights, name, notes)
 
     def _to_simulator(self, weights: dict[str, float], name: str) -> None:
         """Otimizador → Simulador: a carteira escolhida vai para a simulação com aportes."""

@@ -25,7 +25,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont, QPen, QShowEvent
+from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPen, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -155,6 +155,7 @@ def _load_panel(db_path: Path | None, keys: list[str], bands: Bands, enable_yaho
 # ------------------------------------------------------------------ tabela de candidatas
 
 COLUMNS = [  # chave, título, formato, dica
+    ("_decision", "Decisão", "decision", "Aprovada (vai para Carteiras) ou rejeitada por você"),
     ("name", "Carteira", "text", "Posição no ranking, ou a comparação obrigatória (1/N e modelo)"),
     ("weights", "Pesos", "text", "Pesos-alvo (múltiplos de 5%), rebalanceados conforme a premissa"),
     ("n_assets", "Nº", "int", "Número de ativos (simplicidade)"),
@@ -176,7 +177,11 @@ class CandidatesModel(QAbstractTableModel):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[dict[str, Any]] = []
+        self._library: Any = None
         self.bands: Bands | None = None
+
+    def refresh_row(self, i: int) -> None:
+        self.dataChanged.emit(self.index(i, 0), self.index(i, len(COLUMNS) - 1))
 
     def set_rows(self, rows: list[dict[str, Any]], bands: Bands | None) -> None:
         self.beginResetModel()
@@ -224,6 +229,19 @@ class CandidatesModel(QAbstractTableModel):
         key, _title, kind, _tip = COLUMNS[index.column()]
         v = row.get(key)
         compare = bool(row.get("_compare"))
+        rejected = row.get("_decision") == "rejected"
+        if kind == "decision":
+            if role == Qt.ItemDataRole.DisplayRole:
+                return {"approved": "✓ aprovada", "rejected": "✗ rejeitada"}.get(str(v or ""), "")
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QBrush(QColor(theme.UP if v == "approved" else theme.MUTED))
+            if role == Qt.ItemDataRole.ToolTipRole and v == "approved":
+                return f"Salva em Carteiras como “{row.get('_saved_as', '')}”"
+            if role == Qt.ItemDataRole.BackgroundRole and compare:
+                return QBrush(QColor(COMPARE_BG))
+            return None
+        if role == Qt.ItemDataRole.ForegroundRole and rejected:
+            return QBrush(QColor("#5c636b"))  # rejeitada: apagada, mas ainda legível
         if role == Qt.ItemDataRole.DisplayRole:
             if kind == "text":
                 return str(v or "")
@@ -285,7 +303,7 @@ class OptimizerPage(QWidget):
     """Otimizador em grade: universo, simplicidade (k), objetivo → candidatas e diagnósticos."""
 
     send_to_simulator = Signal(dict, str)  # pesos, nome
-    save_portfolio = Signal(dict, str)  # pesos, nome → sessão Carteiras
+    approved = Signal(dict, str, str)  # pesos, nome, anotações → conjunto de carteiras
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -355,6 +373,16 @@ class OptimizerPage(QWidget):
         none_b.clicked.connect(lambda: self._check_all(False))
         sel.addWidget(all_b)
         sel.addWidget(none_b)
+        self.from_button = QPushButton("De uma carteira")
+        self.from_button.setToolTip(icons.tip(
+            "Ativos de interesse de uma carteira",
+            "Marca como universo os ativos de uma das suas carteiras salvas (sessão Carteiras): "
+            "o otimizador procura os melhores pesos entre eles.",
+        ))  # fmt: skip
+        self.from_menu = QMenu(self.from_button)
+        self.from_menu.aboutToShow.connect(self._fill_from_menu)
+        self.from_button.setMenu(self.from_menu)
+        sel.addWidget(self.from_button)
         sel.addStretch(1)
         lay.addLayout(sel)
         add = QHBoxLayout()
@@ -458,13 +486,27 @@ class OptimizerPage(QWidget):
                                         "aportes, retiradas e crises.")  # fmt: skip
         self.send_button.setEnabled(False)
         self.send_button.clicked.connect(self._send)
-        self.save_button = icons.button("Salvar em Carteiras", "save", "Salvar em Carteiras",
-                                        "Guarda a carteira selecionada na sessão Carteiras, para "
-                                        "editar, comparar e simular depois.")  # fmt: skip
-        self.save_button.setEnabled(False)
-        self.save_button.clicked.connect(self._save)
-        bottom.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.approve_button = QPushButton("✓ Aprovar")
+        self.approve_button.setToolTip(icons.tip(
+            "Aprovar (tecla A)",
+            "A carteira entra no conjunto de carteiras do sistema (sessão Carteiras), com as "
+            "métricas e o perfil anotados. A seleção passa para a próxima ainda não decidida.",
+        ))  # fmt: skip
+        self.approve_button.setStyleSheet(f"color: {theme.UP}; font-weight: 600;")
+        self.approve_button.clicked.connect(self.approve_selected)
+        self.reject_button = QPushButton("✗ Rejeitar")
+        self.reject_button.setToolTip(icons.tip(
+            "Rejeitar (tecla R)",
+            "Marca a carteira como descartada (fica apagada na lista) e passa para a próxima.",
+            "Clicar de novo numa decisão desfaz.",
+        ))  # fmt: skip
+        self.reject_button.clicked.connect(self.reject_selected)
+        for b in (self.approve_button, self.reject_button):
+            b.setEnabled(False)
+            bottom.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         bottom.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignTop)
+        QShortcut(QKeySequence("A"), self.table, self.approve_selected)
+        QShortcut(QKeySequence("R"), self.table, self.reject_selected)
         lay.addLayout(bottom)
         return w
 
@@ -872,7 +914,12 @@ class OptimizerPage(QWidget):
     def _selection_changed(self) -> None:
         row = self._selected_row()
         self.send_button.setEnabled(row is not None)
-        self.save_button.setEnabled(row is not None)
+        self.approve_button.setEnabled(row is not None)
+        self.reject_button.setEnabled(row is not None)
+        if row is not None:
+            d = row.get("_decision")
+            self.approve_button.setText("Desfazer aprovação" if d == "approved" else "✓ Aprovar")
+            self.reject_button.setText("Desfazer rejeição" if d == "rejected" else "✗ Rejeitar")
         if row is not None and hasattr(self, "_sel_marker"):
             self._sel_marker.setData([row["vol"] * 100], [row["potential"] * 100])
         self._draw_spaghetti()
@@ -940,10 +987,116 @@ class OptimizerPage(QWidget):
         if picked is not None:
             self.send_to_simulator.emit(*picked)
 
-    def _save(self) -> None:
+    # ---------------------------------------------------------- aprovar / rejeitar
+    def approve_selected(self) -> None:
+        row = self._selected_row()
         picked = self._picked()
-        if picked is not None:
-            self.save_portfolio.emit(*picked)
+        if row is None or picked is None:
+            return
+        if row.get("_decision") == "approved":  # desfazer: a carteira salva continua em Carteiras
+            row["_decision"] = ""
+            self.progress_label.setText(
+                f"Aprovação desfeita; “{row.get('_saved_as', '')}” continua em Carteiras "
+                "(apague lá se quiser)."
+            )
+        else:
+            weights, _name = picked
+            name = self._approved_name(row)
+            row["_decision"] = "approved"
+            row["_saved_as"] = name
+            self.approved.emit(weights, name, self._approval_notes(row))
+            self.progress_label.setText(f"✓ “{name}” foi para Carteiras.")
+        self._decided(row)
+
+    def reject_selected(self) -> None:
+        row = self._selected_row()
+        if row is None:
+            return
+        row["_decision"] = "" if row.get("_decision") == "rejected" else "rejected"
+        self._decided(row)
+
+    def _decided(self, row: dict[str, Any]) -> None:
+        i = self.rows.index(row)
+        self.table_model.refresh_row(i)
+        if row.get("_decision"):  # vai para a próxima ainda sem decisão
+            nxt = next((j for j in range(i + 1, len(self.rows))
+                        if not self.rows[j].get("_decision")), None)  # fmt: skip
+            if nxt is not None:
+                self.table.selectRow(nxt)
+                return
+        self._selection_changed()
+
+    def _approved_name(self, row: dict[str, Any]) -> str:
+        bands = self._job_bands or self.bands
+        label = profile.nearest_label(bands)
+        if row.get("_compare"):
+            return f"{row['name']} ({label})"
+        return f"{label} {row['name']} — {row['weights']}"
+
+    def _approval_notes(self, row: dict[str, Any]) -> str:
+        bands = self._job_bands or self.bands
+        idx = self.panel.returns.index if self.panel is not None else None
+        period = f"{idx[0]:%m/%Y} a {idx[-1]:%m/%Y}" if idx is not None and len(idx) else "?"
+
+        def num(key: str, kind: str) -> str:
+            v = row.get(key)
+            if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                return "—"
+            v = float(v)
+            return {"pct": pct(v), "dd": pct(-v), "pct0": pct(v, 0),
+                    "months": f"{round(v)} meses"}.get(kind, fmt.num(v, 2))  # fmt: skip
+
+        adh = ", ".join(f"{y} anos {num(f'adh_{y}', 'pct0')}" for y in WINDOWS
+                        if isinstance(row.get(f"adh_{y}"), (int, float)))  # fmt: skip
+        universe_keys = ", ".join(self.selected_keys())
+        return (
+            f"Aprovada no Otimizador em {pd.Timestamp.now():%d/%m/%Y %H:%M}.\n"
+            f"Perfil ({profile.nearest_label(bands)}): {bands_summary(bands)}.\n"
+            f"No histórico {period}: potencial {num('potential', 'pct')} a.a., volatilidade "
+            f"{num('vol', 'pct')}, pior queda {num('max_dd', 'dd')}, pior 12 meses "
+            f"{num('worst_12m', 'pct')}, recuperação {num('recovery', 'months')}, robustez "
+            f"{num('neighbors_ok', 'pct0')}.\n"
+            f"Aderência ao cone: {adh or '—'}.\n"
+            f"Critério: {row.get('rank_reason') or row.get('name')}.\n"
+            f"Universo de interesse: {universe_keys}.\n"
+            "Resultado histórico não é promessa."
+        )
+
+    # ---------------------------------------------------------- ativos de interesse
+    def set_library(self, provider: Any) -> None:
+        """Carteiras salvas, para usar os ativos de uma delas como universo de interesse."""
+        self._library = provider
+
+    def _fill_from_menu(self) -> None:
+        menu = self.from_menu
+        menu.clear()
+        saved = self._library() if self._library is not None else []
+        if not saved:
+            menu.addAction("Nenhuma carteira salva ainda").setEnabled(False)
+            return
+        for sp in saved:
+            act = menu.addAction(f"{sp.name}  ·  {len(sp.holdings)} ativos")
+            act.triggered.connect(lambda _c=False, p=sp: self.use_assets_of(p))
+
+    def use_assets_of(self, portfolio: Any) -> None:
+        """Universo de interesse = os ativos da carteira (acrescenta os que faltam na lista)."""
+        from polinvest.market.universe import Asset
+
+        keys = [h.key for h in portfolio.holdings]
+        have = {a.key for a in self.assets}
+        for h in portfolio.holdings:
+            if h.key not in have:
+                asset = Asset(h.key, h.label or h.key, h.group or "Outros", "BRL")
+                self.assets.append(asset)
+                self._add_item(asset, False)
+        self.universe_list.blockSignals(True)
+        for i in range(self.universe_list.count()):
+            it = self.universe_list.item(i)
+            on = it.data(Qt.ItemDataRole.UserRole) in keys
+            it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.universe_list.blockSignals(False)
+        self._update_count()
+        self.progress_label.setText(f"Universo: os {len(keys)} ativos de “{portfolio.name}”.")
 
     def _picked(self) -> tuple[dict[str, float], str] | None:
         row = self._selected_row()

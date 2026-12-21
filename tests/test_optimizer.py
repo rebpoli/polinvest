@@ -229,6 +229,20 @@ def test_optimizer_page_runs_and_sends(qtbot: QtBot, monkeypatch: pytest.MonkeyP
     page.table.selectRow(0)
     page.send_button.click()
     assert sent and sum(sent[0][0].values()) == pytest.approx(1.0)
+    # aprovar: vai para o conjunto de carteiras com as métricas anotadas; seleção avança
+    approved: list[tuple[dict[str, float], str, str]] = []
+    page.approved.connect(lambda w, name, notes: approved.append((w, name, notes)))
+    first = sum(1 for r in page.rows if r["_compare"])
+    page.table.selectRow(first)
+    page.approve_selected()
+    assert approved and "#1" in approved[0][1] and "potencial" in approved[0][2]
+    assert page.rows[first]["_decision"] == "approved"
+    assert page._selected_row() is page.rows[first + 1]
+    page.reject_selected()
+    assert page.rows[first + 1]["_decision"] == "rejected"
+    page.table.selectRow(first + 1)
+    page.reject_selected()  # desfaz
+    assert page.rows[first + 1]["_decision"] == ""
 
 
 def test_optimizer_page_background_job(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> None:

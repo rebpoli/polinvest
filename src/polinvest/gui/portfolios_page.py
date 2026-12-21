@@ -729,6 +729,27 @@ class PortfoliosPage(QWidget):
         self.simulate.emit(p.weights(), p.name)
 
     # para outras telas ------------------------------------------------------------------------
+    def add_approved(self, weights: dict[str, float], name: str, notes: str = "") -> SavedPortfolio:
+        """Guarda sem trocar a carteira em edição (aprovação no Otimizador)."""
+        from polinvest.market.universe import asset_for
+
+        holdings = []
+        for k, w in weights.items():
+            item = self._catalog.get(k)
+            a = item.asset if item is not None else asset_for(k)
+            holdings.append(Holding(k, float(w), a.label, a.group))
+        p = SavedPortfolio(self.library.unique_name(name), holdings, notes)
+        try:
+            self.library.put(p)
+        except OSError as exc:
+            self.saved_label.setText(f"⚠ não salvou: {exc}")
+            return p
+        if self.current is None:
+            self._show_portfolio(p)
+        self._fill_list()
+        self.library_changed.emit()
+        return p
+
     def save_from(self, weights: dict[str, float], name: str) -> SavedPortfolio:
         """Guarda uma carteira vinda de fora (ex.: Otimizador) e a mostra."""
         return self.new_portfolio(name, weights)
