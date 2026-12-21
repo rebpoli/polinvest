@@ -195,6 +195,7 @@ class FundsPage(QWidget):
     focused = Signal(str)  # "FI:<id>" → Sobre o ativo
     add_to_chart = Signal(str)
     remove_from_chart = Signal(str)
+    update_requested = Signal(list)  # escopo da atualização: ["FUNDOS"]
 
     def __init__(
         self,
@@ -216,6 +217,16 @@ class FundsPage(QWidget):
         self.status = QLabel(" ")
         self.status.setObjectName("muted")
         head.addWidget(self.status, 1)
+        self.update_btn = icons.button(
+            "Atualizar fundos",
+            "refresh",
+            "Atualizar só os fundos",
+            "Baixa da CVM só o que falta: cotas diárias dos meses novos (e revisa os 2 últimos), "
+            "cadastro (semanal) e lâminas. Não mexe nas outras bases. Roda em segundo plano.",
+            "A 1ª carga (desde 2015) baixa ~1 GB e leva alguns minutos.",
+        )
+        self.update_btn.clicked.connect(lambda: self.update_requested.emit(["FUNDOS"]))
+        head.addWidget(self.update_btn)
         lay.addLayout(head)
 
         bar = QHBoxLayout()
@@ -292,6 +303,14 @@ class FundsPage(QWidget):
         job.signals.failed.connect(lambda m: self.status.setText(f"Falha: {m}"))
         workers.start(job)
 
+    def set_updating(self, on: bool) -> None:
+        self.update_btn.setEnabled(not on)
+        self.update_btn.setText("Atualizando…" if on else "Atualizar fundos")
+
+    def show_progress(self, text: str) -> None:
+        if not self.update_btn.isEnabled():
+            self.status.setText(text)
+
     def ensure_loaded(self) -> None:
         if not self._loaded_once:
             self._loaded_once = True
@@ -312,7 +331,7 @@ class FundsPage(QWidget):
         self.classe.blockSignals(False)
         if df.empty:
             self.status.setText(
-                'Nenhum fundo na base. Vá em Dados → "Atualizar dados" (a 1ª carga baixa ~1 GB da CVM).'
+                'Nenhum fundo na base. Clique em "Atualizar fundos" (a 1ª carga baixa ~1 GB da CVM).'
             )
         self.apply_filters()
 

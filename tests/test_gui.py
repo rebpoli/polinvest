@@ -106,7 +106,9 @@ def test_market_auto_refresh_interval_is_one_minute(qtbot: QtBot) -> None:
 
 
 # --- tela Dados ---------------------------------------------------------------------------------
-def fake_updater(store: DataStore, progress: Callable[[str], None]) -> list[UpdateResult]:
+def fake_updater(
+    store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
+) -> list[UpdateResult]:
     store.register_series(SERIES["CDI"])
     idx = pd.bdate_range("2020-01-01", periods=300)
     store.upsert_observations("CDI", pd.DataFrame({"date": idx, "value": 0.03}), None)

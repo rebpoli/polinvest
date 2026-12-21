@@ -40,6 +40,20 @@ DATASETS = {
     "PROVENTOS": "B3 proventos e eventos (desdobramentos, grupamentos, dividendos)",
     "FUNDOS": "CVM fundos de investimento (cotas diárias, cadastro, lâminas)",
 }
+
+
+def scopes() -> dict[str, list[str] | None]:
+    """Escopos do botão "Atualizar dados" (None = tudo)."""
+    return {
+        "Tudo": None,
+        "Juros, inflação e câmbio (BCB, ANBIMA, Tesouro)": [*SERIES, "TESOURO"],
+        "Ações e ETFs da B3 (cotações)": ["COTAHIST"],
+        "Proventos e desdobramentos da B3": ["PROVENTOS"],
+        "Indicadores do painel (cripto, Yahoo)": ["OHLC"],
+        "Fundos de investimento (CVM)": ["FUNDOS"],
+    }
+
+
 REGISTRY_REFRESH_DAYS = 7
 LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
 RECENT_MONTHS = 2  # arquivos mensais recentes da CVM ainda mudam: baixa de novo

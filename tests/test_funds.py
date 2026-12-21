@@ -132,3 +132,28 @@ def test_months_between() -> None:
     assert cvm.daily_url(2019).endswith("HIST/inf_diario_fi_2019.zip")
     assert cvm.daily_url(2026, 3).endswith("DADOS/inf_diario_fi_202603.zip")
     _ = timedelta
+
+
+def test_funds_page_requests_scoped_update(qtbot: QtBot, tmp_path: Path) -> None:
+    from polinvest.data.update import UpdateResult
+    from polinvest.gui.main_window import MainWindow
+    from polinvest.settings import Settings
+
+    calls: list[list[str] | None] = []
+
+    def updater(
+        store: DataStore, progress: object, ids: list[str] | None = None
+    ) -> list[UpdateResult]:
+        calls.append(ids)
+        return []
+
+    w = MainWindow(Settings(), persist=False, auto_refresh=False, fetcher=lambda k, y: [],
+                   db_path=tmp_path / "db.duckdb", updater=updater)  # fmt: skip
+    qtbot.addWidget(w)
+    w.funds.update_btn.click()
+    qtbot.waitUntil(lambda: w.funds.update_btn.isEnabled() and bool(calls), timeout=5000)
+    assert calls == [["FUNDOS"]]
+    w.data_page.scope.setCurrentIndex(w.data_page.scope.findText("Ações e ETFs da B3 (cotações)"))
+    w.data_page.update_btn.click()
+    qtbot.waitUntil(lambda: len(calls) == 2 and w.data_page.update_btn.isEnabled(), timeout=5000)
+    assert calls[1] == ["COTAHIST"]

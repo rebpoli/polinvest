@@ -126,6 +126,9 @@ class MainWindow(QMainWindow):
         self.funds.focused.connect(self.info.show_key)
         self.funds.add_to_chart.connect(self._add_fund)
         self.funds.remove_from_chart.connect(self.workspace.remove_key)
+        self.funds.update_requested.connect(self._scoped_update)
+        self.data_page.update_running.connect(self.funds.set_updating)
+        self.data_page.update_progress.connect(self.funds.show_progress)
         self.workspace.keys_changed.connect(self.funds.set_active)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -353,6 +356,12 @@ class MainWindow(QMainWindow):
         if self.session != "chart":
             self.set_session("chart")
         self.workspace.add_key(key)
+
+    def _scoped_update(self, ids: list[str]) -> None:
+        if not self.data_page.start_update(ids):
+            self.statusBar().showMessage(
+                "Já há uma atualização em andamento (veja a sessão Dados).", 5000
+            )
 
     def _add_fund(self, key: str) -> None:
         """+ na tela Fundos: adiciona ao gráfico sem sair da tela (dá para escolher vários)."""

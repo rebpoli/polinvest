@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,19 +26,21 @@ from polinvest.data.catalog import SERIES
 from polinvest.data.groups import is_advanced, ordered
 from polinvest.data.store import DataStore, DataStoreBusy, SeriesStatus
 from polinvest.data.transforms import accumulate, epoch_seconds
-from polinvest.data.update import UpdateResult, update_all
+from polinvest.data.update import UpdateResult, scopes, update_all
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.plotkit import series_color
 
 COLUMNS = ["Série", "Nome", "Fonte", "Unidade", "Início", "Fim", "Obs.", "Qualidade"]
 
-Updater = Callable[[DataStore, Callable[[str], None]], list[UpdateResult]]
+Updater = Callable[[DataStore, Callable[[str], None], list[str] | None], list[UpdateResult]]
 
 
-def default_updater(store: DataStore, progress: Callable[[str], None]) -> list[UpdateResult]:
+def default_updater(
+    store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
+) -> list[UpdateResult]:
     from polinvest.settings import Settings
 
-    return update_all(store, progress=progress, enable_yahoo=Settings.load().enable_yahoo)
+    return update_all(store, ids, progress=progress, enable_yahoo=Settings.load().enable_yahoo)
 
 
 def _chart_keys() -> dict[str, str]:
@@ -59,7 +62,12 @@ def _swatch(color: str) -> QIcon:
 
 
 class DataPage(QWidget):
+    """Base local. Também é quem roda as atualizações (uma por vez), inclusive as pedidas por
+    outras telas com escopo (ex.: só fundos, pela sessão Fundos)."""
+
     data_changed = Signal()
+    update_running = Signal(bool)
+    update_progress = Signal(str)
     open_chart = Signal(str)
     focused = Signal(str)  # série em foco (painel de descrição)
 
@@ -91,10 +99,20 @@ class DataPage(QWidget):
             "guarda uma cópia do arquivo original. Roda em segundo plano.",
             "O primeiro download completo leva alguns minutos.",
         )
-        self.update_btn.clicked.connect(self.start_update)
+        self.scope = QComboBox()
+        self.update_btn.clicked.connect(self._update_clicked)
+        for label, ids in scopes().items():
+            self.scope.addItem(label, ids)
+        self.scope.setToolTip(
+            icons.tip(
+                "Escopo da atualização", "Atualiza só um grupo de dados, mais rápido que tudo."
+            )
+        )
         self.progress = QLabel("")
         self.progress.setObjectName("muted")
+        self.update_progress.connect(self.progress.setText)
         bar.addWidget(self.update_btn)
+        bar.addWidget(self.scope)
         bar.addWidget(self.progress, 1)
         lay.addLayout(bar)
 
@@ -284,20 +302,33 @@ class DataPage(QWidget):
         return f"Base local: {len(filled)} séries · até {last:%d/%m/%Y}"
 
     # atualização ----------------------------------------------------------------------------
-    def start_update(self) -> None:
+    def _update_clicked(self) -> None:
+        ids = self.scope.currentData()
+        self.start_update(list(ids) if ids else None)
+
+    @property
+    def updating(self) -> bool:
+        return not self.update_btn.isEnabled()
+
+    def start_update(self, ids: list[str] | None = None) -> bool:
+        """Atualiza a base (ids = escopo; None = tudo). Falso se já há uma atualização rodando."""
+        if self.updating:
+            return False
         self.update_btn.setEnabled(False)
-        self.progress.setText("iniciando…")
-        db_path, updater = self._db_path, self._updater
+        self.update_running.emit(True)
+        self.update_progress.emit("iniciando…")
+        db_path, updater, scope = self._db_path, self._updater, list(ids) if ids else None
 
         def task(progress: Callable[[str], None]) -> list[UpdateResult]:
             with DataStore(db_path) as store:
-                return updater(store, progress)
+                return updater(store, progress, scope)
 
         job = workers.Job(task)
-        job.signals.progress.connect(self.progress.setText)
+        job.signals.progress.connect(self.update_progress.emit)
         job.signals.done.connect(self._update_done)
         job.signals.failed.connect(self._update_failed)
         workers.start(job)
+        return True
 
     def _update_done(self, results: object) -> None:
         assert isinstance(results, list)
@@ -308,13 +339,15 @@ class DataPage(QWidget):
         )
         if failed:
             msg += f"; falha em {', '.join(r.series_id for r in failed)}"
-        self.progress.setText(msg)
         self.update_btn.setEnabled(True)
+        self.update_running.emit(False)
+        self.update_progress.emit(msg)
         self.reload()
 
     def _update_failed(self, message: str) -> None:
-        self.progress.setText(f"Falha na atualização: {message}")
         self.update_btn.setEnabled(True)
+        self.update_running.emit(False)
+        self.update_progress.emit(f"Falha na atualização: {message}")
 
     def _on_double_click(self, row: int, _col: int) -> None:
         item = self.table.item(row, 0)
