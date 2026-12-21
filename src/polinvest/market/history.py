@@ -103,6 +103,32 @@ def _build() -> dict[str, HistorySpec]:
 HISTORY: dict[str, HistorySpec] = _build()
 
 
+# Índice da B3 → ETF que o replica (candles estimados quando a fonte oficial só tem fechamento)
+INDEX_PROXY_ETF = {"IBOV": "BOVA11", "SMLL": "SMAL11", "IDIV": "DIVO11", "IFIX": "XFIX11"}
+
+
+def candles_from_etf(index: pd.DataFrame, etf: pd.DataFrame) -> pd.DataFrame | None:
+    """Abertura/máxima/mínima do índice pela razão índice ÷ ETF de cada dia.
+
+    O fechamento continua o oficial do índice. Dias sem negócio no ETF ficam só com fechamento.
+    """
+    if etf.empty or index.empty:
+        return None
+    ratio = index["close"] / etf["close"].reindex(index.index)
+    out = index.copy()
+    for col in ("open", "high", "low"):
+        out[col] = etf[col].reindex(index.index) * ratio
+    if out["open"].notna().sum() < 20:
+        return None
+    # dias sem ETF (antes da criação dele, ou sem negócio): corpo do fechamento anterior ao atual
+    missing = out["open"].isna()
+    out.loc[missing, "open"] = out["close"].shift(1)[missing].fillna(out["close"][missing])
+    # garante máxima ≥ abertura/fechamento ≥ mínima
+    out["high"] = out[["high", "open", "close"]].max(axis=1)
+    out["low"] = out[["low", "open", "close"]].min(axis=1)
+    return out
+
+
 class ProviderDisabled(Exception):
     pass
 
@@ -246,7 +272,17 @@ def load_history(
         except Exception:
             pass
     if spec.provider == "local":
-        return History(spec, _from_local(store, spec), "base local (fonte oficial)", spec.note)
+        frame = _from_local(store, spec)
+        etf = INDEX_PROXY_ETF.get(key)
+        if etf:
+            with_ohlc = candles_from_etf(frame, store.get_b3_ohlc(etf))
+            if with_ohlc is not None:
+                note = (
+                    f"fechamento oficial do índice; abertura, máxima e mínima estimadas pelo "
+                    f"{etf} (ETF que replica o índice), na proporção de cada dia"
+                )
+                return History(replace(spec, ohlc=True), with_ohlc, "base local (B3)", note)
+        return History(spec, frame, "base local (fonte oficial)", spec.note)
     if spec.symbol.endswith(".SA"):
         # ativo da B3: OHLC oficial do COTAHIST, já pré-carregado (sem ir à web)
         b3 = store.get_b3_ohlc(key)

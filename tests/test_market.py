@@ -271,3 +271,27 @@ def test_quote_row_click_opens_chart(qtbot) -> None:  # type: ignore[no-untyped-
     with qtbot.waitSignal(panel.open_chart, timeout=1000) as sig:
         qtbot.mouseClick(panel.rows["IBOV"], Qt.MouseButton.LeftButton)
     assert sig.args == ["IBOV"]
+
+
+def test_index_candles_from_replicating_etf() -> None:
+    from polinvest.market.history import candles_from_etf
+
+    idx = pd.date_range("2024-01-01", periods=30, freq="B")
+    index = pd.DataFrame(
+        {"open": None, "high": None, "low": None, "close": np.linspace(100_000, 110_000, 30)},
+        index=idx,
+    )
+    etf_idx = idx[5:]
+    c = index["close"].iloc[5:].to_numpy() / 1000
+    etf = pd.DataFrame(
+        {"open": c * 0.99, "high": c * 1.02, "low": c * 0.97, "close": c}, index=etf_idx
+    )
+    out = candles_from_etf(index, etf)
+    assert out is not None
+    assert (out["close"] == index["close"]).all()  # fechamento oficial preservado
+    assert out["high"].iloc[10] == pytest.approx(index["close"].iloc[10] * 1.02)
+    assert out["open"].iloc[3] == pytest.approx(
+        index["close"].iloc[2]
+    )  # antes do ETF: fechamento anterior
+    assert (out["high"] >= out[["open", "close"]].max(axis=1)).all()
+    assert (out["low"] <= out[["open", "close"]].min(axis=1)).all()
