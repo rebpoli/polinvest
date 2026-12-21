@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -12,8 +13,9 @@ APP_NAME = "polinvest"
 
 
 def data_dir() -> Path:
-    """Onde fica a base histórica local (F1)."""
-    return user_data_path(APP_NAME, appauthor=False)
+    """Onde fica a base histórica local (F1). `POLINVEST_DATA_DIR` sobrescreve."""
+    override = os.environ.get("POLINVEST_DATA_DIR")
+    return Path(override) if override else user_data_path(APP_NAME, appauthor=False)
 
 
 def config_dir() -> Path:

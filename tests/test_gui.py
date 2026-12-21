@@ -1,10 +1,16 @@
 """Fumaça da GUI: janela monta, navegação funciona, painel exibe cotações (sem rede)."""
 
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 
+import pandas as pd
 from pytestqt.qtbot import QtBot
 
+from polinvest.data.catalog import SERIES
+from polinvest.data.store import DataStore
+from polinvest.data.update import UpdateResult
 from polinvest.gui.main_window import MainWindow
 from polinvest.gui.pages import PAGES
 from polinvest.quotes import Quote
@@ -64,3 +70,65 @@ def test_currency_and_real_toggles(qtbot: QtBot) -> None:
     assert w.settings.real_terms
     w.nominal_action.setChecked(True)
     assert not w.settings.real_terms
+
+
+# --- painel não bloqueia a interface -------------------------------------------------------------
+def slow_fetcher(keys: Sequence[str], enable_yahoo: bool) -> list[Quote]:
+    time.sleep(0.8)
+    return fake_fetcher(keys, enable_yahoo)
+
+
+def test_market_refresh_does_not_block_gui(qtbot: QtBot) -> None:
+    w = MainWindow(Settings(), fetcher=slow_fetcher, auto_refresh=False, persist=False)
+    qtbot.addWidget(w)
+    t0 = time.monotonic()
+    w.market.refresh()
+    assert time.monotonic() - t0 < 0.2  # retorna na hora; a busca segue em outra thread
+    assert w.market.status.text() == "atualizando…"
+    qtbot.waitUntil(lambda: w.market.rows["USDBRL"].value.text() == "100,0000", timeout=5000)
+
+
+def test_market_keeps_last_value_on_failure(qtbot: QtBot) -> None:
+    w = make(qtbot)
+    row = w.market.rows["USDBRL"]
+    w.market.apply_quotes(fake_fetcher(["USDBRL"], False))
+    w.market.apply_quotes([unavailable("USDBRL", "Dólar", "AwesomeAPI", "indisponível: timeout")])
+    assert row.value.text() == "100,0000"
+    assert "falha ao atualizar" in row.info.text()
+
+
+def test_market_auto_refresh_interval_is_one_minute(qtbot: QtBot) -> None:
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=True, persist=False)
+    qtbot.addWidget(w)
+    assert w.market.timer.isActive() and w.market.timer.interval() == 60_000
+    qtbot.waitUntil(lambda: "próxima em" in w.market.status.text(), timeout=3000)
+
+
+# --- tela Dados ---------------------------------------------------------------------------------
+def fake_updater(store: DataStore, progress: Callable[[str], None]) -> list[UpdateResult]:
+    store.register_series(SERIES["CDI"])
+    idx = pd.bdate_range("2020-01-01", periods=300)
+    store.upsert_observations("CDI", pd.DataFrame({"date": idx, "value": 0.03}), None)
+    progress("CDI ok")
+    return [UpdateResult("CDI", 300, 300, idx[-1].date(), 0, 0)]
+
+
+def test_data_page_update_and_plot(qtbot: QtBot, tmp_path: Path) -> None:
+    w = MainWindow(
+        Settings(),
+        fetcher=fake_fetcher,
+        auto_refresh=False,
+        persist=False,
+        db_path=tmp_path / "db.duckdb",
+        updater=fake_updater,
+    )
+    qtbot.addWidget(w)
+    page = w.data_page
+    assert page.table.rowCount() == 0
+    page.update_btn.click()
+    qtbot.waitUntil(lambda: page.table.rowCount() == 1, timeout=5000)
+    assert "Concluído" in page.progress.text()
+    assert "1 séries" in w.snapshot_label.text()
+    page.table.selectRow(0)
+    assert "CDI" in page.plot_title.text()
+    assert len(page.plot.listDataItems()) == 1

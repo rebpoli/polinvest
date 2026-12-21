@@ -62,6 +62,23 @@ Fontes **não** adotadas como base:
 
 Cada ETF do universo guarda: ticker, mercado, moeda, índice de referência, taxa de administração, data de início, política de proventos e regra de encadeamento.
 
+### 2.4 Fundos de investimento (CVM, verificado em 21/12/2026)
+
+A fonte oficial e aberta é a **CVM**. A ANBIMA mantém classificação e bases próprias (ANBIMA Data/Feed), mas com acesso mediante cadastro ou licença. A classificação ANBIMA de cada fundo, porém, **vem no cadastro da CVM**.
+
+| Conjunto | Endpoint | Conteúdo útil |
+|---|---|---|
+| Cadastro (pós-Res. CVM 175) | `dados.cvm.gov.br/dados/FI/CAD/DADOS/registro_fundo_classe.zip` (`registro_fundo.csv`, `registro_classe.csv`, `registro_subclasse.csv`) | CNPJ, nome, situação, data de início, **Classificação ANBIMA** (ex.: "Multimercados Livre"), classificação CVM, indicador de desempenho (benchmark), público-alvo, tributação de longo prazo, ESG, exclusivo, PL, administrador, gestor, custodiante. ~34 mil classes em funcionamento |
+| Lâmina de informações essenciais (mensal) | `…/FI/DOC/LAMINA/DADOS/lamina_fi_AAAAMM.zip` (4 CSVs) | **Taxa de administração** (e mín./máx.), **taxa de performance**, taxas de entrada/saída, **classe de risco 1–5** (declarada pelo administrador), público-alvo, objetivo, política de investimento, % no exterior, % crédito privado, alavancagem, aplicação mínima, **prazos de cotização e resgate**, carência, índice de referência; **rentabilidades mensais e anuais** vs. índice; composição da carteira por tipo de ativo. ~1.040 fundos por mês (só os que publicam lâmina, tipicamente os de varejo) |
+| Informe diário | `…/FI/DOC/INF_DIARIO/DADOS/inf_diario_fi_AAAAMM.zip` (histórico em `/HIST/`) | **Cota diária**, PL, captação, resgate, nº de cotistas. É daqui que sai o **desempenho histórico** |
+| Extrato | `…/FI/DOC/EXTRATO/DADOS/extrato_fi_AAAA.csv` | informações anuais complementares (a explorar) |
+
+Achados:
+- O campo de endereço eletrônico da lâmina vem **sem pontuação** (ex.: `wwwbradescocombr`): não serve como link. O link para o documento da lâmina deve apontar para a consulta pública da CVM pelo CNPJ (URL exata a confirmar na F1.4).
+- O CSV da lâmina tem textos com quebra de linha dentro de aspas: leitura serial (`parallel=false` no DuckDB).
+- "Perfil de investimento" individual (suitability) é feito por cada distribuidor e não é público. O dado público mais próximo é a **classe de risco 1–5 da lâmina** e o **público-alvo**.
+- Volume: o informe diário completo (todas as classes, ~20 anos) chega a ~100 milhões de linhas. A proposta é guardar só cota/PL/cotistas, com **filtro configurável** (ex.: fundos abertos ao varejo, em funcionamento, PL mínimo) e lista de interesse do usuário.
+
 ### 2.2 Política de provedores
 - Cada série declara um **provedor primário** e, opcionalmente, **provedores alternativos**. O conflito entre eles é registrado como `quality_issue` quando passa da tolerância.
 - Ordem de preferência: **oficial/aberta → acadêmica → comercial gratuita com termos claros → opcional ativada pelo usuário**.
@@ -93,6 +110,8 @@ Cada ETF do universo guarda: ticker, mercado, moeda, índice de referência, tax
 | C-7 | **Calendários diferentes** (B3, ANBIMA, BCB, EUA). | Calendário mestre de dias úteis brasileiros; séries de frequências diferentes só se juntam após reamostragem explícita (diária → mensal). |
 | C-8 | **Retorno total vs. preço.** Ibovespa e IFIX já são índices de retorno total; ETFs e ações no COTAHIST não incluem proventos. | Marcar o tipo `total_return` / `price_only` em cada série; o simulador só aceita retorno total, ou exige ajuste de proventos. |
 | C-9 | **Quebras de regime** (antes do Real e antes de 1999). | Período padrão desde 2000; séries anteriores ficam disponíveis com aviso. |
+| C-13 | **PTAX em moedas pré-Real**: os valores de 1984 a 06/1994 estão em cruzeiro, cruzado, cruzado novo e cruzeiro real (a validação detecta as 4 trocas: 1986, 1989, 1993, 1994). | Conversões de moeda só a partir de 01/07/1994; aviso `moeda_antiga`. |
+| C-14 | **BCB devolve HTML de "Requisição inválida!" com status 200** em parte das consultas. | O downloader valida o conteúdo (JSON) e tenta de novo com espera crescente. |
 | C-10 | **Mudanças de URL** (a CVM mudou o link do cadastro em 2026). | URLs ficam no registro de fontes (dados, não código); se o download falhar, o app mantém o último snapshot válido e avisa. |
 | C-11 | **Fusos e calendários BR × EUA × 24/7** (cripto). | Séries diárias de mercados diferentes são alinhadas por "último preço conhecido no fechamento de referência"; a frequência mensal é o padrão para comparar carteiras multimercado. |
 | C-12 | **Moeda** | Toda série guarda a moeda nativa; a conversão é feita na análise usando a PTAX do mesmo dia (sem olhar para frente: *look-ahead*). |

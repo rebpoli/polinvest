@@ -74,9 +74,22 @@ class QuoteRow(QFrame):
         grid.addWidget(self.spark, 0, 2, 2, 1)
         grid.setColumnStretch(0, 1)
 
+        self.last_ok: Quote | None = None
+
     def show_quote(self, q: Quote) -> None:
         ind = INDICATORS[q.key]
+        if (
+            (not q.ok or q.value is None)
+            and self.last_ok is not None
+            and "desativado" not in q.note
+        ):
+            # falha temporária: mantém o último valor válido e avisa
+            when = fmt.when(self.last_ok.timestamp, date_only=ind.provider == "bcb")
+            self.info.setText(f"falha ao atualizar; valor de {when}")
+            self.info.setToolTip(q.note)
+            return
         if not q.ok or q.value is None:
+            self.last_ok = None
             self.value.setText("—")
             self.change.setText("")
             self.info.setText(q.note)
@@ -99,6 +112,7 @@ class QuoteRow(QFrame):
             tip += "\nCotação com mais de 30 min (mercado fechado ou dado atrasado)."
         self.info.setToolTip(tip)
         self.spark.set_values(q.history[-30:])
+        self.last_ok = q
 
 
 class MarketPanel(QFrame):
@@ -174,11 +188,19 @@ class MarketPanel(QFrame):
         box_wrap.addWidget(self.yahoo_box)
         outer.addLayout(box_wrap)
 
+        self._interval = max(15, refresh_seconds)
+        self._updated_at = ""
+        self._ok = 0
+        self._total = 0
         self.timer = QTimer(self)
-        self.timer.setInterval(max(15, refresh_seconds) * 1000)
+        self.timer.setInterval(self._interval * 1000)
         self.timer.timeout.connect(self.refresh)
+        self.countdown = QTimer(self)  # atualiza o texto "próxima em Ns" a cada segundo
+        self.countdown.setInterval(1000)
+        self.countdown.timeout.connect(self._tick)
         if auto_refresh:
             self.timer.start()
+            self.countdown.start()
             QTimer.singleShot(0, self.refresh)
 
     def refresh(self) -> None:
@@ -196,12 +218,20 @@ class MarketPanel(QFrame):
         for q in quotes:
             if q.key in self.rows:
                 self.rows[q.key].show_quote(q)
-        ok = sum(q.ok for q in quotes)
-        self.status.setText(
-            f"{ok}/{len(quotes)} disponíveis · atualizado às {datetime.now():%H:%M:%S}"
-        )
+        self._ok = sum(q.ok for q in quotes)
+        self._total = len(quotes)
+        self._updated_at = f"{datetime.now():%H:%M:%S}"
         self._busy = False
+        self._tick()
         self.refresh_btn.setEnabled(True)
+
+    def _tick(self) -> None:
+        if self._busy or not self._updated_at:
+            return
+        text = f"{self._ok}/{self._total} disponíveis · {self._updated_at}"
+        if self.timer.isActive():
+            text += f" · próxima em {max(0, self.timer.remainingTime()) // 1000}s"
+        self.status.setText(text)
 
     def _on_yahoo(self, checked: bool) -> None:
         self._enable_yahoo = checked

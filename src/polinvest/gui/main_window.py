@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import (
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
+from polinvest.gui.data_page import DataPage, Updater, default_updater
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.pages import PAGES, InfoPage
 from polinvest.quotes import DEFAULT_PANEL
@@ -29,6 +32,8 @@ class MainWindow(QMainWindow):
         fetcher: Fetcher = default_fetcher,
         auto_refresh: bool = True,
         persist: bool = True,
+        db_path: Path | None = None,
+        updater: Updater = default_updater,
     ) -> None:
         super().__init__()
         self.settings = settings or Settings()
@@ -42,9 +47,11 @@ class MainWindow(QMainWindow):
         self.nav.setObjectName("nav")
         self.nav.setFixedWidth(190)
         self.stack = QStackedWidget()
+        self.data_page = DataPage(db_path, updater=updater)
+        self.data_page.data_changed.connect(self._on_data_changed)
         for spec in PAGES:
             self.nav.addItem(spec.nav)
-            self.stack.addWidget(InfoPage(spec))
+            self.stack.addWidget(self.data_page if spec.key == "data" else InfoPage(spec))
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
@@ -66,9 +73,7 @@ class MainWindow(QMainWindow):
         splitter.setCollapsible(1, False)
         self.setCentralWidget(splitter)
 
-        self.statusBar().showMessage(
-            "Período —  ·  Fontes —  ·  Snapshot —   (a base histórica chega na F1)"
-        )
+        self._on_data_changed()
 
     # barra superior ---------------------------------------------------------------------------
     def _build_toolbar(self) -> None:
@@ -100,9 +105,16 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         bar.addWidget(spacer)
-        self.snapshot_label = QLabel("Base local: vazia (F1)  ")
+        self.snapshot_label = QLabel("")
         self.snapshot_label.setObjectName("muted")
         bar.addWidget(self.snapshot_label)
+
+    def _on_data_changed(self) -> None:
+        summary = self.data_page.summary()
+        self.snapshot_label.setText(summary + "  ")
+        self.statusBar().showMessage(
+            f"{summary}  ·  Fontes: Banco Central (SGS)  ·  versões congeladas (snapshots) na F1.4"
+        )
 
     # preferências -----------------------------------------------------------------------------
     def _save(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import date
 
 from polinvest import __version__, fmt
 from polinvest.quotes import DEFAULT_PANEL, INDICATORS, fetch_quotes
@@ -31,6 +32,77 @@ def _cmd_quotes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_data_update(args: argparse.Namespace) -> int:
+    from polinvest.data.store import DataStore
+    from polinvest.data.update import update_all
+
+    with DataStore() as store:
+        print(f"Base: {store.path}")
+        results = update_all(store, args.series or None, progress=print, full=args.full)
+    failed = [r for r in results if r.failure]
+    print(f"\n{len(results) - len(failed)} séries atualizadas, {len(failed)} com falha.")
+    return 1 if failed else 0
+
+
+def _cmd_data_status(_: argparse.Namespace) -> int:
+    from polinvest.data.store import DataStore
+
+    with DataStore() as store:
+        rows = store.status()
+        print(f"Base: {store.path}\n")
+    if not rows:
+        print("Base vazia. Rode: polinvest data update")
+        return 0
+    print(
+        f"{'Série':<12} {'Nome':<20} {'Fonte':<6} {'Início':<11} {'Fim':<11} {'Obs.':>7}  Qualidade"
+    )
+    print("-" * 86)
+    for r in rows:
+        first = f"{r.first_date:%d/%m/%Y}" if r.first_date else "—"
+        last = f"{r.last_date:%d/%m/%Y}" if r.last_date else "—"
+        quality = "ok" if not (r.errors or r.warnings) else f"{r.errors} erros, {r.warnings} avisos"
+        print(
+            f"{r.series_id:<12} {r.name:<20} {r.source:<6} {first:<11} {last:<11} {r.n_obs:>7}  {quality}"
+        )
+    return 0
+
+
+def _cmd_data_show(args: argparse.Namespace) -> int:
+    from polinvest.data.store import DataStore
+
+    with DataStore() as store:
+        s = store.get_series(args.series)
+        issues = store.issues(args.series)
+    if s.empty:
+        print(f"Série {args.series} vazia ou inexistente.")
+        return 1
+    for d, v in s.tail(args.tail).items():
+        print(f"{d:%d/%m/%Y}  {fmt.num(v, 6)}")
+    if args.issues and not issues.empty:
+        print("\nProblemas de qualidade:")
+        for r in issues.itertuples():
+            when = f"{r.date:%d/%m/%Y}" if r.date is not None else ""
+            print(f"  [{r.severity}] {when} {r.rule}: {r.detail}")
+    return 0
+
+
+def _cmd_data_return(args: argparse.Namespace) -> int:
+    from polinvest.data.catalog import SERIES
+    from polinvest.data.store import DataStore
+    from polinvest.data.transforms import period_return
+
+    spec = SERIES[args.series]
+    with DataStore() as store:
+        s = store.get_series(args.series)
+    ret = period_return(spec.kind, s, args.start, args.end)
+    print(f"{spec.name}: {fmt.num(ret, 2)}% de {args.start:%d/%m/%Y} a {args.end:%d/%m/%Y}")
+    return 0
+
+
+def _iso(value: str) -> date:
+    return date.fromisoformat(value)
+
+
 def _cmd_paths(_: argparse.Namespace) -> int:
     print(f"dados:         {data_dir()}")
     print(f"configuração:  {config_dir()}")
@@ -52,6 +124,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--yahoo", action="store_true", help="ativa o provedor opcional Yahoo nesta execução"
     )
     q.set_defaults(func=_cmd_quotes)
+
+    from polinvest.data.catalog import SERIES
+
+    data = sub.add_parser("data", help="base de dados histórica local")
+    dsub = data.add_subparsers(dest="data_cmd", required=True)
+    up = dsub.add_parser("update", help="baixa/atualiza as séries (incremental)")
+    up.add_argument("series", nargs="*", help=f"séries (padrão: todas): {', '.join(SERIES)}")
+    up.add_argument("--full", action="store_true", help="rebaixa todo o histórico")
+    up.set_defaults(func=_cmd_data_update)
+    st = dsub.add_parser("status", help="cobertura e qualidade de cada série")
+    st.set_defaults(func=_cmd_data_status)
+    sh = dsub.add_parser("show", help="últimas observações de uma série")
+    sh.add_argument("series", choices=list(SERIES))
+    sh.add_argument("--tail", type=int, default=10)
+    sh.add_argument("--issues", action="store_true", help="lista os problemas de qualidade")
+    sh.set_defaults(func=_cmd_data_show)
+    rt = dsub.add_parser("retorno", help="retorno acumulado de uma série num período")
+    rt.add_argument("series", choices=list(SERIES))
+    rt.add_argument("start", type=_iso, help="AAAA-MM-DD")
+    rt.add_argument("end", type=_iso, help="AAAA-MM-DD")
+    rt.set_defaults(func=_cmd_data_return)
 
     paths = sub.add_parser("paths", help="mostra onde o app guarda dados e configuração")
     paths.set_defaults(func=_cmd_paths)
