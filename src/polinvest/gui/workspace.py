@@ -50,6 +50,7 @@ from polinvest.data.groups import is_advanced, ordered
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.chart import CandlestickItem
+from polinvest.gui.flow import FlowLayout
 from polinvest.market.history import HISTORY
 from polinvest.market.items import Item, load_item
 from polinvest.quotes.catalog import INDICATORS
@@ -511,7 +512,6 @@ class ChartWorkspace(QWidget):
         cv.addLayout(chips_row)
 
         # ferramentas
-        tools = QHBoxLayout()
         self.periods = plotkit.PeriodBar(default="5A")
         self.periods.changed.connect(self.redraw)
         self.base = plotkit.BaseSelector(default=plotkit.BASE_PERIOD)
@@ -535,12 +535,19 @@ class ChartWorkspace(QWidget):
         self.detail_btn.clicked.connect(self._detail_focused)
         for box in (self.log_box, self.candle_box, self.tr_box):
             box.toggled.connect(self.redraw)
-        tools.addWidget(self.base)
-        for w in (self.log_box, self.candle_box, self.tr_box, self.detail_btn):
-            tools.addWidget(w)
-        tools.addStretch(1)
-        tools.addWidget(self.periods)
-        cv.addLayout(tools)
+        # quebra linha quando falta largura (não impõe largura mínima à janela)
+        tools_box = QWidget()
+        flow = FlowLayout(tools_box)
+        for w in (
+            self.base,
+            self.log_box,
+            self.candle_box,
+            self.tr_box,
+            self.detail_btn,
+            self.periods,
+        ):
+            flow.addWidget(w)
+        cv.addWidget(tools_box)
 
         # gráfico com eixo extra à direita para taxas (% a.a.)
         self.plot = pg.PlotWidget(

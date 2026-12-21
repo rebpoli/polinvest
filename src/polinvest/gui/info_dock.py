@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDockWidget, QTextBrowser, QWidget
 
 from polinvest import describe, fmt
@@ -268,9 +267,10 @@ class InfoDock(QDockWidget):
         self.view.setOpenExternalLinks(True)
         self.view.setHtml(WELCOME)
         self.setWidget(self.view)
-        self.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea
-                             | Qt.DockWidgetArea.BottomDockWidgetArea)  # fmt: skip
-        self.setMinimumWidth(280)
+        # fica na coluna da direita, embaixo do "Mercado hoje": só fecha (o botão da barra reabre)
+        self.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.setMinimumWidth(320)
+        self.setMinimumHeight(160)
 
     def show_key(self, key: str) -> None:
         if not key or key == self.key:

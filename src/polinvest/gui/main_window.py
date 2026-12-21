@@ -95,6 +95,8 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         for _key, _label, widget in self.sessions:
             self.stack.addWidget(widget)
+        # a largura mínima vale só para a sessão visível (senão a mais larga trava a janela toda)
+        self.stack.currentChanged.connect(self._fit_stack)
         self._build_toolbar()
 
         self.market = MarketPanel(
@@ -111,8 +113,7 @@ class MainWindow(QMainWindow):
         self.charts: list[QWidget] = []
         self._b3_tickers: set[str] = set()
 
-        self.info = InfoDock(db_path, self)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
+        self.info = InfoDock(db_path)
         self.data_page.focused.connect(self.info.show_key)
         self._tip_filter = TipFilter(self)
         app = QApplication.instance()
@@ -144,11 +145,17 @@ class MainWindow(QMainWindow):
         self.data_page.update_progress.connect(self.funds.show_progress)
         self.workspace.keys_changed.connect(self.funds.set_active)
 
+        # coluna da direita: Mercado hoje em cima, Sobre embaixo (mais largo e menos alto)
+        self.right = QSplitter(Qt.Orientation.Vertical)
+        self.right.addWidget(self.market)
+        self.right.addWidget(self.info)
+        self.right.setSizes([520, 420])
+        self.right.setChildrenCollapsible(False)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.stack)
-        splitter.addWidget(self.market)
+        splitter.addWidget(self.right)
         splitter.setStretchFactor(0, 1)
-        splitter.setSizes([1000, 320])
+        splitter.setSizes([1000, 430])
         splitter.setCollapsible(0, False)
         self.setCentralWidget(splitter)
 
@@ -295,12 +302,31 @@ class MainWindow(QMainWindow):
     def _on_show_market(self, shown: bool) -> None:
         self.market.setVisible(shown)
         self.settings.show_market = shown
+        self._sync_right()
         self._save()
 
     def _on_show_info(self, shown: bool) -> None:
         self.info.setVisible(shown)
         self.settings.show_info = shown
+        self._sync_right()
         self._save()
+
+    def _fit_stack(self, index: int) -> None:
+        ignored = QSizePolicy.Policy.Ignored
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            if page is None:
+                continue
+            if i == index:
+                page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            else:
+                page.setSizePolicy(ignored, ignored)
+        self.stack.adjustSize()
+
+    def _sync_right(self) -> None:
+        """A coluna da direita some quando os dois painéis estão fechados."""
+        if hasattr(self, "right"):
+            self.right.setVisible(self.settings.show_market or self.settings.show_info)
 
     def _info_visibility(self, visible: bool) -> None:
         # fechado pelo "x" do próprio painel (sem minimizar a janela): reflete na barra
