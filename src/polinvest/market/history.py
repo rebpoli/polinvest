@@ -9,6 +9,7 @@ Fontes por indicador (docs/adr/0004):
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -285,6 +286,48 @@ def b3_history(key: str, spec: HistorySpec, store: DataStore) -> History | None:
     return History(b3spec, split_adj[cols], "B3 COTAHIST (base local)", note, tr)
 
 
+def b3_live_symbol(key: str, hist: History) -> str | None:
+    """Código para a cotação ao vivo da B3, se o histórico for de um ativo/índice da B3."""
+    from polinvest.quotes.catalog import INDICATORS
+
+    ind = INDICATORS.get(key)
+    if ind is not None and ind.provider == "b3":
+        return ind.symbol
+    if hist.spec.provider == "b3":
+        return key
+    return None
+
+
+LiveFetch = Callable[[str], "pd.DataFrame | None"]
+
+
+def with_live_today(key: str, hist: History, fetch: LiveFetch | None = None) -> History:
+    """Acrescenta o candle provisório de hoje (B3 ao vivo) se a base ainda não tem o dia.
+
+    Não grava na base: o dado oficial chega no COTAHIST depois do fechamento.
+    """
+    symbol = b3_live_symbol(key, hist)
+    if symbol is None or hist.frame.empty:
+        return hist
+    if fetch is None:
+        from polinvest.quotes.service import fetch_b3_today
+
+        fetch = fetch_b3_today
+    today = fetch(symbol)
+    if today is None or today.empty or today.index[-1] <= hist.frame.index[-1]:
+        return hist
+    frame = pd.concat([hist.frame, today[hist.frame.columns.intersection(today.columns)]])
+    tr = hist.total_return
+    if tr is not None:
+        tr = pd.concat([tr, today[tr.columns.intersection(today.columns)]])
+    note = (hist.note + "; " if hist.note else "") + (
+        f"{today.index[-1]:%d/%m}: candle provisório (B3 ao vivo, atualiza ao reabrir)"
+    )
+    return replace(
+        hist, frame=frame, total_return=tr, note=note, spec=replace(hist.spec, ohlc=True)
+    )
+
+
 def load_history(
     key: str,
     store: DataStore,
@@ -292,8 +335,23 @@ def load_history(
     enable_yahoo: bool = False,
     refresh: bool = True,
     downloader: Downloader | None = None,
+    live: bool = False,
 ) -> History:
-    """Histórico completo de um indicador. Usa o cache local e baixa só o que falta."""
+    """Histórico completo; com ``live``, inclui o pregão de hoje (B3 ao vivo, provisório)."""
+    hist = _load_history(
+        key, store, enable_yahoo=enable_yahoo, refresh=refresh, downloader=downloader
+    )
+    return with_live_today(key, hist) if live else hist
+
+
+def _load_history(
+    key: str,
+    store: DataStore,
+    *,
+    enable_yahoo: bool = False,
+    refresh: bool = True,
+    downloader: Downloader | None = None,
+) -> History:
     spec = spec_for(key)
     if spec.provider == "local" and spec.yahoo and enable_yahoo:
         # com Yahoo ativo, prefere a série com candles; cai para a oficial se falhar

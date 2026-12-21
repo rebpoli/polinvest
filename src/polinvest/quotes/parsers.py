@@ -220,3 +220,21 @@ def quote_from_di(ind: Indicator, curve: DiCurve) -> Quote:
         change_abs=rate - prev,
         timestamp=curve.timestamp,
     )
+
+
+def parse_b3_today(payload: dict[str, Any]) -> tuple[date, float, float, float, float] | None:
+    """instrumentQuotation → candle do pregão em andamento (data, abertura, máxima, mínima, último).
+
+    Provisório: o oficial chega no COTAHIST do dia, publicado depois do fechamento.
+    """
+    try:
+        if (payload.get("BizSts") or {}).get("cd") != "OK" or not payload.get("Trad"):
+            return None
+        q = payload["Trad"][0]["scty"]["SctyQtn"]
+        day = datetime.strptime(payload["Msg"]["dtTm"][:10], "%Y-%m-%d").date()
+        o, h, low, c = (float(q[k]) for k in ("opngPric", "maxPric", "minPric", "curPrc"))
+    except (KeyError, ValueError, TypeError, IndexError):
+        return None
+    if min(o, h, low, c) <= 0:
+        return None
+    return day, o, max(h, o, c), min(low, o, c), c

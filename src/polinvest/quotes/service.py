@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 import httpx
+import pandas as pd
 
 from polinvest import __version__
 from polinvest.quotes import parsers
@@ -98,6 +99,28 @@ def _fetch_one(client: httpx.Client, ind: Indicator) -> Quote:
         return replace(quote, history=history)
 
     raise ValueError(f"provedor desconhecido: {ind.provider}")
+
+
+def fetch_b3_today(symbol: str, client: httpx.Client | None = None) -> pd.DataFrame | None:
+    """Candle provisório de hoje (B3 ao vivo) para ações, FIIs, ETFs e índices da B3."""
+    own = client is None
+    cli = client or httpx.Client(timeout=10.0, headers={"User-Agent": USER_AGENT})
+    try:
+        resp = cli.get(f"{B3_MDS}/instrumentQuotation/{symbol}")
+        resp.raise_for_status()
+        today = parsers.parse_b3_today(resp.json())
+    except (httpx.HTTPError, ValueError):
+        return None
+    finally:
+        if own:
+            cli.close()
+    if today is None:
+        return None
+    day, o, h, low, c = today
+    return pd.DataFrame(
+        {"open": [o], "high": [h], "low": [low], "close": [c]},
+        index=pd.DatetimeIndex([pd.Timestamp(day)]),
+    )
 
 
 def fetch_di_curve(client: httpx.Client) -> parsers.DiCurve:

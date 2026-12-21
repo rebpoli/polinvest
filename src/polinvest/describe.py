@@ -85,14 +85,20 @@ TEXTS: dict[str, Text] = {
         "Contrato futuro: preço cotado em taxa, com ajuste diário. Os vencimentos mais curtos são os mais líquidos.",
     ),
     "BR_PRE": Text(
-        "Juro prefixado do governo brasileiro no prazo indicado. Histórico montado com os títulos "
-        "prefixados do Tesouro Direto (LTN/NTN-F), como o TVC:BR10Y; o painel mostra o DI futuro.",
-        "Compare com a inflação implícita para separar juro real e expectativa de inflação.",
-        "Tesouro Direto e DI futuro diferem por poucos centésimos; trocas de título causam pequenos saltos.",
+        "Juro prefixado do governo brasileiro no prazo indicado. Histórico com a taxa de UM título "
+        "real: o prefixado do Tesouro (LTN/NTN-F) com vencimento mais próximo do prazo, como o "
+        "TVC:BR10Y. O painel mostra o DI futuro.",
+        "Taxa efetivamente negociada; o prazo real oscila em torno do nominal. Para análises "
+        "históricas suaves, prefira a versão _CM (prazo constante, interpolada). Compare com a "
+        "inflação implícita para separar juro real e expectativa de inflação.",
+        "Quando o título de referência troca, a série dá pequenos saltos.",
     ),
     "BR_PRE_CM": Text(
-        "Juro prefixado interpolado exatamente no prazo, entre os títulos do Tesouro do dia (prazo constante).",
-        "Sem saltos de troca de título, mas só existe quando há títulos dos dois lados do prazo.",
+        "Juro prefixado estimado EXATAMENTE no prazo (prazo constante, 'constant maturity'): "
+        "interpolação entre os dois títulos do Tesouro vizinhos do dia, um antes e um depois.",
+        "Sem saltos de troca de título: melhor para comparar épocas, correlações e otimização. "
+        "A versão sem _CM é a taxa de um título real (estilo TradingView); diferem por centésimos.",
+        "Estimada, não negociada. Só existe quando há títulos dos dois lados do prazo (nunca extrapola).",
     ),
     "BR_REAL": Text(
         "Juro real (acima do IPCA) pago pelos títulos Tesouro IPCA+ no prazo indicado, interpolado.",

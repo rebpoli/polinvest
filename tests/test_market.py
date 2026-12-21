@@ -295,3 +295,28 @@ def test_index_candles_from_replicating_etf() -> None:
     )  # antes do ETF: fechamento anterior
     assert (out["high"] >= out[["open", "close"]].max(axis=1)).all()
     assert (out["low"] <= out[["open", "close"]].min(axis=1)).all()
+
+
+def test_live_today_candle_appended_without_storing() -> None:
+    import json
+    from pathlib import Path
+
+    from polinvest.market.history import History, HistorySpec, with_live_today
+    from polinvest.quotes.parsers import parse_b3_today
+
+    payload = json.loads((Path(__file__).parent / "fixtures" / "b3_ibov_live.json").read_text())
+    day, o, h, low, c = parse_b3_today(payload)  # type: ignore[misc]
+    assert low <= o <= h and low <= c <= h
+    idx = pd.DatetimeIndex([pd.Timestamp(day) - pd.Timedelta(days=3)])
+    base = pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]}, index=idx)
+    hist = History(HistorySpec("PETR4", "PETR4", "b3", "PETR4.SA", "BRL", True), base, "x")
+    today = pd.DataFrame(
+        {"open": [o], "high": [h], "low": [low], "close": [c]}, index=pd.DatetimeIndex([day])
+    )
+    out = with_live_today("PETR4", hist, fetch=lambda _s: today)
+    assert len(out.frame) == 2 and out.frame["close"].iloc[-1] == c and "provisório" in out.note
+    # base já tem o dia: nada muda
+    assert len(with_live_today("PETR4", out, fetch=lambda _s: today).frame) == 2
+    # fora da B3 (ex.: Bitstamp): não consulta
+    btc = History(HistorySpec("BTCUSD", "BTC", "bitstamp", "btcusd", "USD", True), base, "x")
+    assert with_live_today("BTCUSD", btc, fetch=lambda _s: 1 / 0).frame is base  # type: ignore[arg-type,return-value]

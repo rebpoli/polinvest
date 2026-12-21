@@ -39,6 +39,7 @@ from polinvest.market.history import (
     ProviderDisabled,
     load_history,
     spec_for,
+    with_live_today,
 )
 
 MA_COLORS = ["#f0b429", "#c678dd", "#56b6c2", "#e5c07b"]
@@ -94,7 +95,9 @@ Loader = Callable[[str, bool], History]
 def default_loader(db_path: Path | None) -> Loader:
     def load(key: str, enable_yahoo: bool) -> History:
         with DataStore(db_path) as store:
-            return load_history(key, store, enable_yahoo=enable_yahoo)
+            hist = load_history(key, store, enable_yahoo=enable_yahoo)
+        # pregão de hoje ao vivo (fora do bloco: não segura a base durante a rede)
+        return with_live_today(key, hist)
 
     return load
 
