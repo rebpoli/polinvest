@@ -366,3 +366,27 @@ def test_view_peers_lists_the_comparison_group(qtbot: QtBot) -> None:
     page.search.setText("")
     page.exit_peers()
     assert page.model.rowCount() == 14 and not page.peer_bar.isVisibleTo(page)
+
+
+def test_suspicious_quota_gets_no_stars() -> None:
+    from polinvest.market.fund_rating import suspicion
+
+    base = {
+        "vol_robust": 0.002,
+        "frac_flat": 0.0,
+        "max_gap_days": 4,
+        "ret_12m": 0.14,
+        "cdi_12m": 0.141,
+    }
+    assert suspicion(base, "RF-DI") == ""
+    spike = suspicion(
+        {**base, "max_jump": 0.06, "has_spike": True, "max_jump_date": date(2025, 12, 15)}, "RF-DI"
+    )
+    assert "pico de 6,0%" in spike and "15/12/2025" in spike
+    assert (
+        suspicion({**base, "max_jump": 0.03, "has_spike": False}, "RF-DI") == ""
+    )  # salto que fica: só ≥5%
+    assert "sem o mercado" in suspicion({**base, "max_jump": 0.08}, "RF-DI")
+    assert "dias sem cota" in suspicion({**base, "max_gap_days": 120}, "RF-DI")
+    assert "CDI" in suspicion({**base, "ret_12m": 0.25}, "RF-DI")
+    assert suspicion({**base, "max_jump": 0.3, "frac_flat": 0.8}, "MM-EXT") == ""  # cota esparsa

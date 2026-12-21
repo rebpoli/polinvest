@@ -125,7 +125,8 @@ CREATE TABLE IF NOT EXISTS fund_lamina (   -- lâmina mais recente de cada fundo
 CREATE TABLE IF NOT EXISTS fund_stats (    -- recalculada a cada atualização (tela Fundos)
     fund_id VARCHAR PRIMARY KEY, last_date DATE, first_date DATE, quota DOUBLE, pl DOUBLE,
     holders INTEGER, ret_12m DOUBLE, ret_36m_aa DOUBLE, ret_60m_aa DOUBLE, vol_12m DOUBLE,
-    max_dd_36m DOUBLE, cdi_12m DOUBLE
+    max_dd_36m DOUBLE, cdi_12m DOUBLE, pct_cdi_12m DOUBLE, vol_robust DOUBLE, vol_quiet DOUBLE, has_spike BOOLEAN, frac_flat DOUBLE,
+    max_jump DOUBLE, max_jump_date DATE, max_gap_days INTEGER
 );
 CREATE TABLE IF NOT EXISTS fund_extrato (  -- extrato anual CVM: regras do fundo (o mais recente)
     fund_id VARCHAR PRIMARY KEY, date DATE, condominio VARCHAR, dias_resgate DOUBLE,
@@ -152,8 +153,13 @@ CREATE TABLE IF NOT EXISTS quality_issues (
 """
 
 
+# Estatísticas por fundo. Proteções contra dados ruins da CVM:
+# - lacunas: a cota de referência de 12/36/60 meses precisa estar a no máximo GAP_TOL dias da data
+#   exata; retornos através de buracos de mais de 7 dias ficam fora da volatilidade;
+# - saltos: guarda o maior retorno diário (3 anos) e a mediana dos |retornos| para a checagem
+#   de "dados suspeitos" (fund_rating.suspicion); vol_robust (MAD) não é afetada por um salto isolado.
 FUND_STATS_SQL = """
-INSERT INTO fund_stats
+CREATE OR REPLACE TABLE fund_stats AS
 WITH last AS (
     SELECT max(date) AS d FROM fund_daily
 ), active AS (   -- fundos com cota no último mês da base
@@ -163,36 +169,65 @@ WITH last AS (
 ), recent AS (
     SELECT f.fund_id, f.date, f.quota, f.pl, f.holders, a.last_date, a.first_date
     FROM fund_daily f JOIN active a USING (fund_id)
-    WHERE f.date >= a.last_date - INTERVAL 1830 DAY
+    WHERE f.date >= a.last_date - INTERVAL 1840 DAY
 ), ref AS (
     SELECT fund_id,
         arg_max(quota, date) AS q_last, arg_max(pl, date) AS pl, arg_max(holders, date) AS holders,
         any_value(last_date) AS last_date, any_value(first_date) AS first_date,
-        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 365 DAY) AS q12,
-        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1095 DAY) AS q36,
-        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1825 DAY) AS q60,
-        min(date) FILTER (WHERE date > last_date - INTERVAL 1830 DAY) AS d_first
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 365 DAY
+                                       AND date >= last_date - INTERVAL 375 DAY) AS q12,
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1095 DAY
+                                       AND date >= last_date - INTERVAL 1105 DAY) AS q36,
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1825 DAY
+                                       AND date >= last_date - INTERVAL 1835 DAY) AS q60
     FROM recent GROUP BY fund_id
-), rets AS (
-    SELECT fund_id, date, ln(quota / lag(quota) OVER w) AS r,
+), steps AS (
+    SELECT fund_id, date, last_date, ln(quota / lag(quota) OVER w) AS r,
+           ln(lead(quota) OVER w / quota) AS r_next,
+           date - lag(date) OVER w AS gap,
            quota / max(quota) OVER (PARTITION BY fund_id ORDER BY date ROWS UNBOUNDED PRECEDING) - 1 AS dd
     FROM recent WHERE date >= last_date - INTERVAL 1095 DAY
     WINDOW w AS (PARTITION BY fund_id ORDER BY date)
+), market AS (  -- dias em que muitos fundos mexeram forte juntos (crise, eleição): movimento real
+    SELECT date, frac_big, lag(frac_big) OVER (ORDER BY date) AS prev_big FROM (
+        SELECT date, avg(CASE WHEN abs(r) > 0.02 THEN 1.0 ELSE 0.0 END) AS frac_big
+        FROM steps WHERE gap <= 7 GROUP BY date HAVING count(*) > 100
+    )
+), flagged AS (
+    SELECT s.*, coalesce(m.frac_big, 0) < 0.03 AND coalesce(m.prev_big, 0) < 0.03 AS quiet,  -- e na véspera (FICs repassam D+1)
+        -- pico que volta no dia seguinte (cota digitada errada, corrigida depois)
+        abs(s.r) > 0.02 AND abs(s.r_next) > 0.02 AND sign(s.r) <> sign(s.r_next)
+            AND abs(s.r + s.r_next) < 0.5 * abs(s.r) AS spike
+    FROM steps s LEFT JOIN market m USING (date)
 ), risk AS (
-    SELECT r.fund_id,
-        stddev_samp(r.r) FILTER (WHERE r.date >= a.last_date - INTERVAL 365 DAY) * sqrt(252) AS vol,
-        min(r.dd) AS max_dd
-    FROM rets r JOIN active a USING (fund_id) GROUP BY r.fund_id
+    SELECT fund_id,
+        stddev_samp(r) FILTER (WHERE date >= last_date - INTERVAL 365 DAY AND gap <= 7) * sqrt(252) AS vol,
+        stddev_samp(r) FILTER (WHERE date >= last_date - INTERVAL 365 DAY AND gap <= 7 AND quiet)
+            * sqrt(252) AS vol_quiet,
+        mad(r) FILTER (WHERE date >= last_date - INTERVAL 365 DAY AND gap <= 7) * 1.4826 * sqrt(252) AS vol_robust,
+        max(abs(r)) FILTER (WHERE gap <= 7 AND (quiet OR spike)) AS max_jump,
+        arg_max(date, abs(r)) FILTER (WHERE gap <= 7 AND (quiet OR spike)) AS max_jump_date,
+        avg(CASE WHEN r = 0 THEN 1.0 ELSE 0.0 END) FILTER (WHERE date >= last_date - INTERVAL 365 DAY)
+            AS frac_flat,
+        bool_or(spike) FILTER (WHERE gap <= 7 AND abs(r) > 0.02) AS has_spike,
+        max(gap) FILTER (WHERE date >= last_date - INTERVAL 365 DAY) AS max_gap_days,
+        min(dd) AS max_dd
+    FROM flagged GROUP BY fund_id
 ), cdi AS (     -- CDI acumulado nos últimos 12 meses da base (série SGS 12, % ao dia)
     SELECT exp(sum(ln(1 + value / 100))) - 1 AS c12 FROM observations
     WHERE series_id = 'CDI' AND date > (SELECT d FROM last) - INTERVAL 365 DAY AND date <= (SELECT d FROM last)
 )
-SELECT ref.fund_id, ref.last_date, ref.first_date, ref.q_last, ref.pl, ref.holders,
-    ref.q_last / ref.q12 - 1,
-    pow(ref.q_last / ref.q36, 1.0 / 3) - 1,
-    pow(ref.q_last / ref.q60, 1.0 / 5) - 1,
-    risk.vol, risk.max_dd,
+SELECT ref.fund_id, ref.last_date, ref.first_date, ref.q_last AS quota, ref.pl, ref.holders,
+    ref.q_last / ref.q12 - 1 AS ret_12m,
+    pow(ref.q_last / ref.q36, 1.0 / 3) - 1 AS ret_36m_aa,
+    pow(ref.q_last / ref.q60, 1.0 / 5) - 1 AS ret_60m_aa,
+    risk.vol AS vol_12m, risk.max_dd AS max_dd_36m,
+    (SELECT c12 FROM cdi) AS cdi_12m,                       -- retorno do CDI em 12 meses
     CASE WHEN (SELECT c12 FROM cdi) > 0 THEN (ref.q_last / ref.q12 - 1) / (SELECT c12 FROM cdi) END
+        AS pct_cdi_12m,
+    risk.vol_robust, risk.vol_quiet, coalesce(risk.has_spike, false) AS has_spike, risk.frac_flat,
+    exp(risk.max_jump) - 1 AS max_jump, risk.max_jump_date,
+    CAST(risk.max_gap_days AS INTEGER) AS max_gap_days
 FROM ref LEFT JOIN risk USING (fund_id)
 """
 
@@ -632,6 +667,7 @@ class DataStore:
                    e.dias_resgate AS ext_dias, e.tipo_dia AS ext_tipo_dia, e.date AS ext_date,
                    e.carencia, l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS lam_dias,
                    s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
+                   s.vol_robust, s.vol_quiet, s.has_spike, s.frac_flat, s.max_jump, s.max_jump_date, s.max_gap_days,
                    s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
             FROM fund_stats s
             LEFT JOIN (
@@ -680,8 +716,19 @@ class DataStore:
             self.con.unregister("incoming_rating")
         return len(rating)
 
+    def _columns(self, table: str) -> set[str]:
+        rows = self._run(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+        )
+        return {str(r[0]) for r in rows}
+
     def funds_table(self) -> pd.DataFrame:
         """Fundos ativos + classificação efetiva e estrelas (tela Fundos)."""
+        if "frac_flat" not in self._columns("fund_stats"):  # base de versão anterior
+            self.compute_fund_stats()
+            self._run("DROP TABLE IF EXISTS fund_rating")
+        if self._columns("fund_rating") and "suspeito" not in self._columns("fund_rating"):
+            self._run("DROP TABLE fund_rating")
         base = self._funds_base()
         if base.empty:
             return base
@@ -695,7 +742,6 @@ class DataStore:
 
     def compute_fund_stats(self) -> int:
         """Retornos (12/36/60 meses), volatilidade, pior queda e % do CDI de cada fundo ativo."""
-        self._run("DELETE FROM fund_stats")
         self._run(FUND_STATS_SQL)
         return int(str(self._run("SELECT count(*) FROM fund_stats")[0][0]))
 

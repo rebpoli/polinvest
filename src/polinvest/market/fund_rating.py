@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -178,7 +180,7 @@ def classify(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["classe_auto", "classe_auto_why"], index=df.index)
 
 
-def rate(df: pd.DataFrame) -> pd.DataFrame:
+def rate(df: pd.DataFrame, exclude: pd.Series | None = None) -> pd.DataFrame:
     """Nota e estrelas por classe efetiva. Espera colunas: classe_ef, ret_12m, ret_36m_aa,
     vol_12m, max_dd_36m, taxa_adm, cdi_12m. Devolve score, stars, peers e p_<critério>."""
     d = df.copy()
@@ -187,6 +189,8 @@ def rate(df: pd.DataFrame) -> pd.DataFrame:
         vol > 1e-4
     )
     eligible = d["ret_12m"].notna() & vol.notna()
+    if exclude is not None:  # dados suspeitos: sem nota e fora dos pares
+        eligible &= ~exclude.reindex(d.index, fill_value=False).astype(bool)
     out = pd.DataFrame(index=d.index)
     out["peers"] = 0
     out["score"] = np.nan
@@ -303,6 +307,57 @@ def guess_liquidity(
 # --- montagem ---------------------------------------------------------------------------------
 FIELDS = ("tipo", "risco", "liquidez")
 
+# --- Dados suspeitos --------------------------------------------------------------------------
+# A CVM publica o que o administrador envia: há cotas com saltos (erro de digitação, troca de
+# unidade, eventos não ajustados) e meses faltando. Um fundo com dados suspeitos fica sem nota
+# e fora da comparação dos pares, para não distorcer os percentis dos outros.
+JUMP_MIN = 0.02  # pico que se desfaz no dia seguinte: a partir de 2%
+JUMP_ISOLATED = 0.05  # salto que fica (num dia calmo): a partir de 5%
+JUMP_SIGMAS = 15.0  # ... e acima de 15 desvios "normais" (robustos) do próprio fundo
+VOL_RATIO = 4.0  # risco: volatilidade em dias calmos > 4x a robusta = erro, usa a robusta
+FLAT_MAX = 0.3  # mais de 30% dos dias com cota parada: precificação esparsa, não erro
+GAP_DAYS = 30  # buraco na série de cotas nos últimos 12 meses
+RF_STABLE = ("RF-DI",)  # tipos em que a cota deve andar colada no CDI
+CDI_BAND = 0.04  # |retorno 12m − CDI| acima disso num RF-DI é incoerente
+
+
+def suspicion(row: Mapping[str, Any], tipo: str) -> str:
+    """Motivo para desconfiar da série de cotas ("" quando parece boa).
+    Só contam saltos em dias calmos do mercado (num dia de crise todos caem juntos: é real)."""
+    why = []
+    jump, robust, flat = (
+        _f(row.get("max_jump")),
+        _f(row.get("vol_robust")),
+        _f(row.get("frac_flat")),
+    )
+    sparse = flat == flat and flat > FLAT_MAX  # cota que só anda de tempos em tempos
+    daily = robust / np.sqrt(252) if robust == robust and not sparse else float("nan")
+    spike = bool(row.get("has_spike"))
+    if jump == jump and daily == daily and jump > JUMP_SIGMAS * max(daily, 1e-4):
+        when = row.get("max_jump_date")
+        quando = f" em {when:%d/%m/%Y}" if hasattr(when, "strftime") and pd.notna(when) else ""
+        if spike and jump >= JUMP_MIN:
+            why.append(f"pico de {_pt(jump * 100)}% na cota{quando} que se desfaz no dia seguinte")
+        elif jump >= JUMP_ISOLATED:
+            why.append(
+                f"salto isolado de {_pt(jump * 100)}% na cota{quando}, sem o mercado acompanhar"
+            )
+    gap = _f(row.get("max_gap_days"))
+    if gap == gap and gap > GAP_DAYS:
+        why.append(f"{int(gap)} dias sem cota nos últimos 12 meses")
+    ret, cdi = _f(row.get("ret_12m")), _f(row.get("cdi_12m"))
+    if tipo in RF_STABLE and ret == ret and cdi == cdi and abs(ret - cdi) > CDI_BAND:
+        why.append(f"{tipo} rendeu {_pt(ret * 100)}% em 12 meses com o CDI em {_pt(cdi * 100)}%")
+    return "; ".join(why)
+
+
+def _f(v: object) -> float:
+    try:
+        x = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return float("nan")
+    return x
+
 
 def build(df: pd.DataFrame, overrides: dict[tuple[str, str], str]) -> pd.DataFrame:
     """Classificação efetiva (tipo, risco, liquidez) + estrelas de todos os fundos.
@@ -313,8 +368,21 @@ def build(df: pd.DataFrame, overrides: dict[tuple[str, str], str]) -> pd.DataFra
     out["tipo"] = [
         overrides.get((f, "tipo"), a) for f, a in zip(df["fund_id"], out["tipo_auto"], strict=True)
     ]
-    risk = [guess_risk(t, v, d) for t, v, d in zip(out["tipo"], df["vol_12m"].astype(float),
-                                                    df["max_dd_36m"].astype(float), strict=True)]  # fmt: skip
+    auto = [suspicion(r, t) for r, t in zip(df.to_dict("records"), out["tipo"], strict=True)]
+    out["suspeito_why"] = [
+        "" if overrides.get((f, "dados")) == "ok" else w
+        for f, w in zip(df["fund_id"], auto, strict=True)
+    ]
+    out["suspeito"] = out["suspeito_why"] != ""
+    out["dados_manual"] = [(f, "dados") in overrides for f in df["fund_id"]]
+    vol, dd = df["vol_12m"].astype(float), df["max_dd_36m"].astype(float)
+    if "vol_robust" in df and "vol_quiet" in df:  # erro isolado não pode jogar um DI para risco 4
+        robust, quiet = df["vol_robust"].astype(float), df["vol_quiet"].astype(float)
+        jumpy = pd.Series([("pico" in w or "salto" in w) for w in auto], index=df.index)
+        bad = ((quiet > 0.01) & (quiet > VOL_RATIO * robust.clip(lower=1e-4))) | jumpy
+        vol = vol.where(~bad | robust.isna(), robust)
+        dd = dd.where(~jumpy)  # a pior queda do pico não é real
+    risk = [guess_risk(t, v, d) for t, v, d in zip(out["tipo"], vol, dd, strict=True)]
     out["risco_auto"] = [r[0] for r in risk]
     out["risco_why"] = [r[1] for r in risk]
     out["risco"] = [
@@ -337,5 +405,5 @@ def build(df: pd.DataFrame, overrides: dict[tuple[str, str], str]) -> pd.DataFra
     ]
     for field in FIELDS:
         out[f"{field}_manual"] = [(f, field) in overrides for f in df["fund_id"]]
-    rated = rate(df.assign(classe_ef=out["tipo"]))
+    rated = rate(df.assign(classe_ef=out["tipo"]), exclude=out["suspeito"])
     return out.join(rated)

@@ -200,7 +200,11 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
                 f"<td><b>{e(shown)}</b>{e(manual)}<br><span style='color:#8b949e'>{why}</span></td></tr>"
             )
         stars = g("rating.stars")
-        if stars is not None:
+        if g("rating.suspeito"):
+            nota = ("<b style='color:#f0883e'>⚠ sem nota: dados suspeitos</b><br>"
+                    f"<span style='color:#8b949e'>{e(str(g('rating.suspeito_why') or ''))}. "
+                    "Fica fora da comparação dos pares; se conferiu, clique direito → Dados da cota.</span>")  # fmt: skip
+        elif stars is not None and not pd.isna(stars):
             detail = []
             for crit, (col, _hi, _w) in WEIGHTS.items():
                 pv = g(f"rating.p_{col}")

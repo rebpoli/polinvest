@@ -132,7 +132,8 @@ def liquidity_text(row: pd.Series) -> str:
     return f"D+{int(days)}"
 
 
-AXIS_NAMES = {"tipo": "Tipo efetivo", "risco": "Risco efetivo", "liquidez": "Liquidez efetiva"}
+AXIS_NAMES = {"tipo": "Tipo efetivo", "risco": "Risco efetivo", "liquidez": "Liquidez efetiva",
+              "dados": "Dados da cota"}  # fmt: skip
 
 
 def axis_tooltip(row: pd.Series, col: str) -> str:
@@ -161,6 +162,13 @@ def axis_tooltip(row: pd.Series, col: str) -> str:
 
 def stars_tooltip(row: pd.Series) -> str:
     stars = row.get("stars")
+    if bool(row.get("suspeito")):
+        return (
+            "<b>Sem nota: dados suspeitos</b><br>"
+            f"{html.escape(str(row.get('suspeito_why') or ''))}.<br>"
+            "<span style='color:#8b949e'>O fundo fica fora da comparação para não distorcer os "
+            "pares. Se conferiu e está tudo certo, clique direito → Dados da cota → Conferidos.</span>"
+        )
     if stars is None or pd.isna(stars):  # aceita int do numpy/pandas (Int64), não só int do Python
         n = row.get("peers")
         why = (
@@ -246,6 +254,8 @@ class FundsModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if col == "name":
                 return short_name(str(v))
+            if kind == "stars" and bool(row.get("suspeito")):
+                return "⚠ dados"
             if kind == "liq":
                 return liquidity_text(row) + (" ✎" if row.get("liquidez_manual") else "")
             if kind in ("tipo", "risk"):
@@ -267,7 +277,7 @@ class FundsModel(QAbstractTableModel):
         ):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ForegroundRole and kind == "stars":
-            return QColor("#e3b341")
+            return QColor("#f0883e" if bool(row.get("suspeito")) else "#e3b341")
         if (
             role == Qt.ItemDataRole.ForegroundRole
             and kind == "pct"
@@ -378,6 +388,10 @@ QUICK_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
         ("3 anos ou mais", "Cota na base há pelo menos 3 anos."),
         ("5 anos ou mais", "Cota na base há pelo menos 5 anos."),
     ]),
+    ("Qualidade", [
+        ("Dados suspeitos", "Cota com pico que se desfaz, salto isolado sem o mercado acompanhar, "
+                            "meses sem cota ou RF-DI longe do CDI. Ficam sem nota."),
+    ]),
 ]  # fmt: skip
 BRAND_GROUP = "Gestor / banco"
 GROUP_TITLES = {"Risco": "Risco (1 muito baixo … 5 muito alto)", "Nota": "Nota (estrelas)"}
@@ -392,7 +406,7 @@ def chip_text(label: str) -> str:
     short = {
         LIQUIDITY[0]: "≤D+1", LIQUIDITY[1]: "≤D+5", LIQUIDITY[2]: "≤D+30", LIQUIDITY[3]: "≤D+90",
         LIQUIDITY[4]: ">D+90", LIQUIDITY[5]: "Fechado", LIQUIDITY[6]: "?",
-        "3 anos ou mais": "≥3 anos", "5 anos ou mais": "≥5 anos",
+        "3 anos ou mais": "≥3 anos", "5 anos ou mais": "≥5 anos", "Dados suspeitos": "⚠ dados",
     }  # fmt: skip
     return short.get(label, label)
 
@@ -416,6 +430,9 @@ def quick_tags(df: pd.DataFrame) -> pd.DataFrame:
     years = (pd.to_datetime(df["last_date"]) - pd.to_datetime(df["first_date"])).dt.days / 365.25
     tags["3 anos ou mais"] = years >= 3
     tags["5 anos ou mais"] = years >= 5
+    tags["Dados suspeitos"] = (
+        df.get("suspeito", pd.Series(False, index=df.index)).fillna(False).astype(bool)
+    )
     return pd.DataFrame(
         {f"tag:{k}": v.fillna(False).astype(bool) for k, v in tags.items()}, index=df.index
     )
@@ -975,6 +992,16 @@ class FundsPage(QWidget):
                 a.setCheckable(True)
                 a.setChecked(manual and value == current)
                 a.triggered.connect(lambda _c=False, f=field, v=value: self.set_override(fid, f, v))
+        sub = menu.addMenu("Dados da cota")
+        auto_ok = not bool(row.get("dados_manual"))
+        a = sub.addAction("Checagem automática de saltos e lacunas")
+        a.setCheckable(True)
+        a.setChecked(auto_ok)
+        a.triggered.connect(lambda _c=False: self.set_override(fid, "dados", None))
+        a = sub.addAction("Conferidos: dar nota mesmo com alerta")
+        a.setCheckable(True)
+        a.setChecked(not auto_ok)
+        a.triggered.connect(lambda _c=False: self.set_override(fid, "dados", "ok"))
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def set_override(self, fund_id: str, field: str, value: str | None) -> None:
