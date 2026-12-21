@@ -1,6 +1,7 @@
 """Sessão Gráfico: navegador de ativos (abas com +), gráfico de comparação amplo e presets.
 
-À esquerda: abas Índices, Brasil, Mundo e Séries (base local), cada linha com um botão +/−,
+À esquerda: abas Brasil, EUA e Mundo (índices, ETFs e séries da base local por país e tipo), cada
+linha com um botão +/−,
 busca de qualquer ativo da B3 e o quadro de presets. No centro: os itens do gráfico, as
 ferramentas (período, base 100, log, candles, proventos) e o gráfico. "Sobre" fica no
 painel da direita da janela principal (sinal ``focused``).
@@ -46,7 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest.data.catalog import SERIES
-from polinvest.data.groups import is_advanced, ordered
+from polinvest.data.groups import is_advanced
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.chart import CandlestickItem
@@ -77,36 +78,64 @@ def _group_keys(group: str) -> list[str]:
     return [k for k, i in INDICATORS.items() if i.group == group and k in HISTORY]
 
 
+# (aba, grupo, chaves em ordem). Cada ativo aparece uma vez; o que existe na base local (séries) e
+# nas cotações (indicadores) é mostrado pelo grupo de que é natural. Séries novas que não estão
+# aqui caem em "Outras séries" da aba do país (Brasil, por padrão: as fontes locais são brasileiras).
+LAYOUT: list[tuple[str, str, tuple[str, ...]]] = [
+    ("Brasil", "Bolsa (índices B3)", ("IBOV", "IBXX", "IDIV", "SMLL", "IFIX")),
+    ("Brasil", "ETFs B3", ("BOVA11", "SMAL11", "DIVO11", "IVVB11", "B5P211", "IMAB11", "IRFM11",
+                           "LFTB11", "FIXA11", "GOLD11", "HASH11")),
+    ("Brasil", "Juros e inflação (Banco Central)", ("CDI", "SELIC", "SELIC_META", "IPCA", "IPCA12",
+                                                    "IGPM", "IPCA_6")),
+    ("Brasil", "Curva pré (juro nominal)", ("BR1Y", "BR2Y", "BR5Y", "BR10Y", "BR1Y_CM", "BR2Y_CM",
+                                           "BR5Y_CM", "BR10Y_CM", "DI1F27", "DI1F28", "DI1F29",
+                                           "DI1F30", "DI1F31", "DI1F33", "DI1F35")),
+    ("Brasil", "Juro real (IPCA+) e inflação implícita", ("BR5Y_REAL", "BR10Y_REAL", "BR20Y_REAL",
+                                                          "BR30Y_REAL", "BEI5Y", "BEI10Y")),
+    ("Brasil", "Renda fixa ANBIMA (por prazo)", ("IMAS", "IRFM1", "IDKAPRE1A", "IMAB5", "IDKAIPCA2A",
+                                                 "IRFM", "IMAGERALEXC", "IMAGERAL", "IMAB",
+                                                 "IRFM1MAIS", "IMAB5MAIS")),
+    ("Brasil", "Fundos (índice ANBIMA)", ("IHFA",)),
+    ("Brasil", "Câmbio", ("USDBRL", "PTAX_USD", "EURBRL")),
+    ("EUA", "Bolsa", ("SPX", "NDX", "ES", "VIX")),
+    ("EUA", "ETFs", ("VTI", "VNQ", "VXUS", "BND", "VGIT", "TLT", "TIP", "SGOV", "GLD")),
+    ("EUA", "Juros (Tesouro americano)", ("US3M", "US5Y", "US10Y", "US30Y")),
+    ("EUA", "Dólar", ("DXY",)),
+    ("Mundo", "Commodities", ("UKOIL", "USOIL", "TIO", "GOLD", "COPPER")),
+    ("Mundo", "Cripto", ("BTCUSD", "BTCBRL")),
+]  # fmt: skip
+TABS = ("Brasil", "EUA", "Mundo")
+BROWSER_LABEL = {"SELIC": "Selic diária", "CDI": "CDI diário"}  # o rótulo do "Mercado hoje" é a meta
+_IND_TAB = {
+    "EUA": "EUA",
+    "Juros EUA": "EUA",
+    "ETFs EUA": "EUA",
+    "Commodities": "Mundo",
+    "Moedas e cripto": "Mundo",
+}  # fmt: skip  (grupos de indicadores novos sem lugar acima)
+
+
 def browser_tabs() -> list[tuple[str, list[tuple[str, list[str]]]]]:
-    """Abas do navegador: (aba, [(grupo, [chaves])])."""
-    br_index: list[str] = [k for k in ("IBOV", "IFIX", "SMLL", "IDIV") if k in HISTORY]
-    anbima: list[str] = [
-        k
-        for k in ("IMAB", "IMAB5", "IMAB5MAIS", "IRFM", "IRFM1", "IMAGERAL", "IMAS", "IHFA")
-        if k in SERIES
-    ]
-    br_etfs = [k for k in INDICATORS if INDICATORS[k].group in ("Brasil", "ETFs B3")
-               and k.endswith("11") and k in HISTORY]  # fmt: skip
-    juros = [
-        "CDI",
-        "SELIC_META",
-        "IPCA",
-        "IPCA_6",
-        "BR1Y",
-        "BR2Y",
-        "BR5Y",
-        "BR10Y",
-        "BR10Y_REAL",
-        "BEI10Y",
-    ]
-    series_tab = [(g.name, ids) for g, ids in ordered(list(SERIES))]
-    return [
-        ("Índices", [("Bolsa Brasil", br_index), ("Renda fixa (ANBIMA)", anbima), ("EUA", _group_keys("EUA"))]),
-        ("Brasil", [("ETFs B3", br_etfs), ("Juros e inflação", [k for k in juros if k in SERIES]),
-                    ("Câmbio", [k for k in ("USDBRL", "EURBRL") if k in HISTORY])]),
-        ("Mundo", [(g, _group_keys(g)) for g in ("ETFs EUA", "Juros EUA", "Commodities", "Moedas e cripto")]),
-        ("Séries", series_tab),
-    ]  # fmt: skip
+    """Abas do navegador: (aba, [(grupo, [chaves])]) — Brasil, EUA e Mundo, com índices, ETFs e as
+    séries da base local juntos, por país e tipo."""
+    available = set(HISTORY) | set(SERIES)
+    placed: set[str] = set()
+    tabs: dict[str, list[tuple[str, list[str]]]] = {t: [] for t in TABS}
+    for tab, group, keys in LAYOUT:
+        ids = [k for k in keys if k in available and k not in placed]
+        placed.update(ids)
+        tabs[tab].append((group, ids))
+    extra: dict[str, list[str]] = {t: [] for t in TABS}
+    for k, info in INDICATORS.items():
+        if k in HISTORY and k not in placed:
+            extra[_IND_TAB.get(info.group, "Brasil")].append(k)
+            placed.add(k)
+    _datasets = {"TESOURO", "COTAHIST", "OHLC"}  # conjuntos de dados, não curvas
+    extra["Brasil"] += sorted(k for k in SERIES if k not in placed and k not in _datasets)
+    for t in TABS:
+        if extra[t]:
+            tabs[t].append(("Outras séries", extra[t]))
+    return [(t, [(g, ids) for g, ids in tabs[t] if ids]) for t in TABS]
 
 
 def _swatch(color: str) -> QIcon:
@@ -154,7 +183,7 @@ class AssetBrowser(QWidget):
                 head.setForeground(0, QColor(theme.MUTED))
                 head.setFirstColumnSpanned(True)
                 for key in keys:
-                    row = QTreeWidgetItem(tree, [label_of(key)])
+                    row = QTreeWidgetItem(tree, [BROWSER_LABEL.get(key, label_of(key))])
                     row.setData(0, Qt.ItemDataRole.UserRole, key)
                     row.setToolTip(0, key)
                     btn = QToolButton()

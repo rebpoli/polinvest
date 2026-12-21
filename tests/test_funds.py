@@ -535,3 +535,17 @@ def test_managers_multi_sort_and_brand_counts(qtbot: QtBot) -> None:
     )  # Fundos é a 2ª coluna
     assert COLUMNS[1][0] == "fundos"
     assert int(Qt.ItemDataRole.UserRole) < COUNT_ROLE
+
+
+def test_chart_browser_tabs_by_region_cover_all_series() -> None:
+    from polinvest.data.catalog import SERIES
+    from polinvest.gui.workspace import browser_tabs
+
+    tabs = browser_tabs()
+    assert [t for t, _g in tabs] == ["Brasil", "EUA", "Mundo"]
+    keys = [k for _t, groups in tabs for _g, ids in groups for k in ids]
+    assert len(keys) == len(set(keys))  # cada ativo uma vez
+    assert set(SERIES) - {"TESOURO", "COTAHIST", "OHLC"} <= set(keys)  # séries da base nas abas
+    where = {k: t for t, groups in tabs for _g, ids in groups for k in ids}
+    assert where["IBOV"] == "Brasil" and where["IMAB"] == "Brasil" and where["SPX"] == "EUA"
+    assert where["US10Y"] == "EUA" and where["GOLD"] == "Mundo"
