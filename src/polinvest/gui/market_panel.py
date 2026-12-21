@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import fmt
-from polinvest.gui import icons, theme
+from polinvest.gui import icons, theme, workers
 from polinvest.gui.sparkline import Sparkline
 from polinvest.quotes import INDICATORS, Quote, fetch_quotes
 
@@ -395,6 +395,7 @@ class MarketPanel(QFrame):
         job = _FetchJob(self._fetcher, self._keys, self._enable_yahoo)
         job.signals.done.connect(self.apply_quotes)
         self._job = job  # mantém referência até terminar
+        workers.collect_garbage_in_gui_thread()
         self._pool.start(job)
 
     def apply_quotes(self, quotes: list[Quote]) -> None:

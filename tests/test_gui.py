@@ -250,3 +250,18 @@ def test_market_favorites_on_top_and_filter(qtbot: QtBot) -> None:
     assert not panel.rows["IBOV"].isVisible() and panel.fav_rows["CDI"].isVisible()
     panel.set_only_favorites(False)
     assert panel.rows["IBOV"].isVisible()
+
+
+def test_background_jobs_keep_garbage_collection_in_gui_thread(qtbot: QtBot) -> None:
+    """O coletor cíclico rodando numa thread do pool destruiria objetos do Qt fora da thread
+    da interface (impasse GIL × mutex do Qt): com tarefa em segundo plano, só a GUI coleta."""
+    import gc
+
+    from polinvest.gui import workers
+
+    job = workers.Job(lambda _p: 42, "teste")
+    with qtbot.waitSignal(job.signals.done, timeout=3000) as blocker:
+        workers.start(job)
+    assert blocker.args == [42]
+    assert not gc.isenabled()
+    assert workers._collector is not None and workers._collector.timer.isActive()

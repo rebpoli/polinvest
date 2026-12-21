@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -9,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, QTimer, Signal
 
 
 class JobSignals(QObject):
@@ -149,6 +151,7 @@ _alive: set[Job] = set()
 
 def start(job: Job) -> Job:
     """Inicia o job mantendo uma referência até ele terminar."""
+    collect_garbage_in_gui_thread()
     _alive.add(job)
     token = id(job)
     act = activity()
@@ -167,3 +170,55 @@ def start(job: Job) -> Job:
     job.signals.failed.connect(failed)
     QThreadPool.globalInstance().start(job)
     return job
+
+
+def wait_all(timeout_ms: int = 5000) -> bool:
+    """Espera as tarefas em segundo plano terminarem (até ``timeout_ms``); True se terminaram.
+    Usado ao fechar o app e entre testes, para nenhuma tarefa sobreviver à tela que a pediu."""
+    return QThreadPool.globalInstance().waitForDone(timeout_ms)
+
+
+class _GuiGarbageCollector(QObject):
+    """Coleta de lixo cíclica só na thread da interface.
+
+    O coletor automático do Python roda na thread que estiver alocando quando o limiar estoura,
+    e isso inclui as threads do pool. Se ali ele recolhe um ciclo com objetos do Qt (janela
+    fechada, itens do pyqtgraph…), o PySide destrói o QObject fora da thread da interface:
+    o destrutor trava um mutex de sinais do Qt e pede o GIL, enquanto a thread da interface,
+    com o GIL, espera o mesmo mutex — impasse, o app congela. Por isso o coletor automático
+    é desligado e a coleta é feita aqui, num timer da thread da interface, com os mesmos
+    limiares por geração (a mesma solução do ``GarbageCollector`` do pyqtgraph)."""
+
+    def __init__(self, app: QCoreApplication, interval_ms: int = 1000) -> None:
+        super().__init__(app)
+        self.threshold = gc.get_threshold()
+        gc.disable()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check)
+        self.timer.start(interval_ms)
+
+    def check(self) -> None:
+        if not self.threshold[0]:
+            return
+        g0, g1, g2 = gc.get_count()
+        if g0 > self.threshold[0]:
+            gc.collect(0)
+            if g1 > self.threshold[1]:
+                gc.collect(1)
+                if g2 > self.threshold[2]:
+                    gc.collect(2)
+
+
+_collector: _GuiGarbageCollector | None = None
+_collector_app: QCoreApplication | None = None
+
+
+def collect_garbage_in_gui_thread() -> None:
+    """Liga (uma vez) a coleta de lixo só na thread da interface; chame da thread da interface
+    antes de pôr código Python para rodar em outras threads (ver ``_GuiGarbageCollector``)."""
+    global _collector, _collector_app
+    app = QCoreApplication.instance()
+    if app is None or threading.current_thread() is not threading.main_thread():
+        return
+    if _collector is None or _collector_app is not app:
+        _collector, _collector_app = _GuiGarbageCollector(app), app

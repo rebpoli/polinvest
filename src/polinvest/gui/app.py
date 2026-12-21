@@ -7,9 +7,9 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 
+from polinvest.gui import workers
 from polinvest.gui.main_window import MainWindow
 from polinvest.gui.theme import STYLESHEET
 from polinvest.settings import Settings
@@ -55,6 +55,8 @@ def main() -> int:
     window = MainWindow(Settings.load())
     window.show()
     code = app.exec()
+    # tarefa ainda rodando quando o interpretador finaliza pode travar a saída
+    workers.wait_all(5000)
     if window.restart_requested:
         restart()
     return code
@@ -62,7 +64,6 @@ def main() -> int:
 
 def restart() -> None:
     """Reabre o app no mesmo processo (exec): conexões com a base já foram fechadas pelo Qt."""
-    QThreadPool.globalInstance().waitForDone(5000)  # deixa tarefas em segundo plano terminarem
     args = [sys.executable, "-m", "polinvest.gui.app", *sys.argv[1:]]
     os.execv(sys.executable, args)
 
