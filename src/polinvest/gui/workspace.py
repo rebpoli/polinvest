@@ -60,6 +60,8 @@ PALETTE = ["#58a6ff", "#f0883e", "#3fb950", "#d2a8ff", "#ff7b72", "#e3b341", "#3
 
 
 def label_of(key: str) -> str:
+    if key.startswith("FI:"):
+        return "Fundo " + key[3:]
     if key in INDICATORS:
         return INDICATORS[key].label
     if key in SERIES:
@@ -418,6 +420,7 @@ class ChartWorkspace(QWidget):
     focused = Signal(str)  # painel "Sobre o ativo"
     open_detail = Signal(str)  # janela de gráfico detalhado (candles, médias, drawdown…)
     presets_changed = Signal(list)  # lista de dicts para gravar nas preferências
+    keys_changed = Signal(set)  # itens no gráfico (para os botões +/− de outras telas)
 
     def __init__(
         self,
@@ -636,6 +639,7 @@ class ChartWorkspace(QWidget):
             chip.detail.connect(self.configure_curve)
             self.chips_lay.insertWidget(self.chips_lay.count() - 1, chip)
         self.empty_hint.setVisible(not self.keys)
+        self.keys_changed.emit(set(self.keys))
         self.clear_btn.setEnabled(bool(self.keys))
 
     def _focus(self, key: str) -> None:

@@ -47,6 +47,7 @@ def _cmd_data_update(args: argparse.Namespace) -> int:
             full=args.full,
             enable_yahoo=args.yahoo or Settings.load().enable_yahoo,
             cotahist_from=args.cotahist_desde,
+            funds_from=args.fundos_desde,
         )
     failed = [r for r in results if r.failure]
     print(f"\n{len(results) - len(failed)} séries atualizadas, {len(failed)} com falha.")
@@ -161,10 +162,17 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument(
         "series",
         nargs="*",
-        help=f"séries ou conjuntos (padrão: todos): {', '.join([*SERIES, 'TESOURO', 'COTAHIST', 'OHLC'])}",
+        help=f"séries ou conjuntos (padrão: todos): {', '.join([*SERIES, 'TESOURO', 'COTAHIST', 'OHLC', 'PROVENTOS', 'FUNDOS'])}",
     )
     up.add_argument("--full", action="store_true", help="rebaixa todo o histórico")
     up.add_argument("--yahoo", action="store_true", help="inclui o OHLC do provedor opcional Yahoo")
+    up.add_argument(
+        "--fundos-desde",
+        type=int,
+        default=2015,
+        metavar="ANO",
+        help="primeiro ano das cotas diárias de fundos da CVM (padrão 2015; mínimo 2000; ~80 MB por ano)",
+    )
     up.add_argument(
         "--cotahist-desde",
         type=int,

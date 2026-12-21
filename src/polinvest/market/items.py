@@ -49,10 +49,30 @@ def _from_series(key: str, store: DataStore) -> Item:
     return Item(key, spec.name, s.astype(float), None, is_rate, spec.unit, spec.description)
 
 
+FUND_PREFIX = "FI:"
+
+
+def fund_label(info: dict[str, object], fund_id: str) -> str:
+    name = str(info.get("lamina.fantasy_name") or info.get("registry.name") or fund_id)
+    return name if len(name) <= 48 else name[:46] + "…"
+
+
+def _from_fund(key: str, store: DataStore) -> Item:
+    fund_id = key.removeprefix(FUND_PREFIX)
+    q = store.get_fund_quota(fund_id)
+    if q.empty:
+        raise LookupError(f"fundo {fund_id} sem cotas na base (rode a atualização de FUNDOS)")
+    info = store.fund_info(fund_id)
+    note = "cota diária informada à CVM (já líquida de taxas de administração e performance)"
+    return Item(key, fund_label(info, fund_id), q.astype(float), None, False, "cota", note)
+
+
 def load_item(key: str, store: DataStore, *, enable_yahoo: bool = False) -> Item:
     """Carrega o item pelo código (série da base, indicador do painel ou ticker da B3)."""
     if key in SERIES:
         return _from_series(key, store)
+    if key.startswith(FUND_PREFIX):
+        return _from_fund(key, store)
     h = HISTORY.get(key)
     if (
         h is not None

@@ -77,7 +77,10 @@ Achados:
 - O campo de endereço eletrônico da lâmina vem **sem pontuação** (ex.: `wwwbradescocombr`): não serve como link. O link para o documento da lâmina deve apontar para a consulta pública da CVM pelo CNPJ (URL exata a confirmar na F1.4).
 - O CSV da lâmina tem textos com quebra de linha dentro de aspas: leitura serial (`parallel=false` no DuckDB).
 - "Perfil de investimento" individual (suitability) é feito por cada distribuidor e não é público. O dado público mais próximo é a **classe de risco 1–5 da lâmina** e o **público-alvo**.
-- Volume: o informe diário completo (todas as classes, ~20 anos) chega a ~100 milhões de linhas. A proposta é guardar só cota/PL/cotistas, com **filtro configurável** (ex.: fundos abertos ao varejo, em funcionamento, PL mínimo) e lista de interesse do usuário.
+- Volume: o informe diário completo (todas as classes, ~20 anos) chega a ~100 milhões de linhas. **Implementado (F1.4):** guarda cota, PL, cotistas, captação e resgate; descarta fundos **exclusivos** (no máximo 1 cotista no mês), que são metade das linhas; padrão desde **2015** (`polinvest data update FUNDOS --fundos-desde 2000` para tudo). São ~3,5 milhões de linhas por ano; 2025–2026 baixam e entram em ~1 minuto.
+- Dois formatos no informe diário: até 2024 `CNPJ_FUNDO`; depois da Res. 175 `CNPJ_FUNDO_CLASSE` + `ID_SUBCLASSE`. O id local é o CNPJ só com dígitos (`FI:<cnpj>` no gráfico), com `-<subclasse>` quando houver.
+- A taxa de administração vem da lâmina (só fundos de varejo, ~1.100) ou, para fundos antigos, do `cad_fi.csv`. Fundos *master* e de previdência em geral não têm lâmina.
+- Tabelas: `fund_daily`, `fund_registry` (substituída semanalmente), `fund_lamina` (a mais recente de cada fundo, varrendo 24 meses), `fund_stats` (recalculada a cada atualização: retorno 12m, 3 e 5 anos a.a., volatilidade 12m, pior queda 3 anos, % do CDI).
 
 ### 2.2 Política de provedores
 - Cada série declara um **provedor primário** e, opcionalmente, **provedores alternativos**. O conflito entre eles é registrado como `quality_issue` quando passa da tolerância.
@@ -118,6 +121,7 @@ Achados:
 | C-18 | **COTAHIST sem ajuste de proventos**: preços reais de cada pregão; desdobramentos e dividendos aparecem como quedas. Arquivos recentes têm bytes fora do latin-1. | Retorno total exige ajuste (F1.3c). ETFs que reinvestem (DIVO11, BOVA11…) já refletem o retorno total na cota. Leitura filtra o mercado à vista e converte para UTF-8. |
 | C-19 | **Proventos da B3 só cobrem ~12 meses** na fonte pública; eventos de ações (desdobramentos etc.) têm histórico completo. | Tabela `b3_events` acumulativa e atualização semanal; retorno total anterior à 1ª coleta fica incompleto e é informado na nota do gráfico. |
 | C-20 | **ETFs de renda fixa (B5P211, LFTB11, IMAB11…) não constam do COTAHIST.** | Histórico mostrado pelo índice que replicam (aviso na nota); o preço ao vivo do ETF não é emendado nessa série. Pendente: fonte própria ou gravação diária do fechamento. |
+| C-21 | **Cotas de fundos são líquidas de taxas, mas não de impostos**; fundos com "come-cotas" têm a cota reduzida em maio e novembro só para quem é tributado (a cota publicada não sofre o come-cotas). | Retornos comparáveis entre fundos e com o CDI bruto; a nota da tela avisa que não há IR. |
 | C-10 | **Mudanças de URL** (a CVM mudou o link do cadastro em 2026). | URLs ficam no registro de fontes (dados, não código); se o download falhar, o app mantém o último snapshot válido e avisa. |
 | C-11 | **Fusos e calendários BR × EUA × 24/7** (cripto). | Séries diárias de mercados diferentes são alinhadas por "último preço conhecido no fechamento de referência"; a frequência mensal é o padrão para comparar carteiras multimercado. |
 | C-12 | **Moeda** | Toda série guarda a moeda nativa; a conversão é feita na análise usando a PTAX do mesmo dia (sem olhar para frente: *look-ahead*). |

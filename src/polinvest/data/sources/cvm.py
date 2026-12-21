@@ -1,0 +1,241 @@
+"""CVM (dados abertos): fundos de investimento.
+
+- Informe diário: cota, patrimônio líquido e cotistas de cada fundo/classe, por dia útil.
+  ``DADOS/inf_diario_fi_AAAAMM.zip`` (desde 2021, mensal, ~10 MB) e
+  ``DADOS/HIST/inf_diario_fi_AAAA.zip`` (2000–2020, anual, 70–90 MB).
+  Dois formatos: antes da Resolução CVM 175 (``CNPJ_FUNDO``) e depois (``CNPJ_FUNDO_CLASSE``,
+  ``ID_SUBCLASSE``). O identificador local é o CNPJ só com dígitos, mais ``-subclasse`` quando há.
+- Cadastro: ``registro_fundo_classe.zip`` (CVM 175: classe ANBIMA, benchmark, público, gestor) e
+  ``cad_fi.csv`` (formato antigo, inclusive fundos cancelados e taxa de administração).
+- Lâmina: ``lamina_fi_AAAAMM.zip`` traz só as lâminas enviadas no mês; a base guarda a mais
+  recente de cada fundo (objetivo, política, risco 1–5, taxas, aplicação mínima, prazos).
+
+Fundos exclusivos (no máximo 1 cotista no mês) ficam de fora do informe diário: não estão
+disponíveis ao público e ocupam metade do arquivo.
+"""
+
+from __future__ import annotations
+
+import io
+import tempfile
+import zipfile
+from datetime import date
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+
+from polinvest.data.download import InvalidContent
+
+BASE = "https://dados.cvm.gov.br/dados/FI/"
+FIRST_YEAR = 2000
+DEFAULT_FIRST_YEAR = 2015
+MONTHLY_SINCE = 2021  # antes disso, arquivos anuais em HIST/
+REGISTRY_URL = BASE + "CAD/DADOS/registro_fundo_classe.zip"
+LEGACY_URL = BASE + "CAD/DADOS/cad_fi.csv"
+
+
+def daily_url(year: int, month: int | None = None) -> str:
+    if month is None:
+        return f"{BASE}DOC/INF_DIARIO/DADOS/HIST/inf_diario_fi_{year}.zip"
+    return f"{BASE}DOC/INF_DIARIO/DADOS/inf_diario_fi_{year}{month:02d}.zip"
+
+
+def lamina_url(year: int, month: int) -> str:
+    return f"{BASE}DOC/LAMINA/DADOS/lamina_fi_{year}{month:02d}.zip"
+
+
+def expect_zip(content: bytes) -> None:
+    if not content.startswith(b"PK"):
+        raise InvalidContent(f"não é ZIP: {content[:60]!r}")
+
+
+def expect_csv(content: bytes) -> None:
+    if b";" not in content[:400] or content.lstrip().startswith(b"<"):
+        raise InvalidContent(f"não é CSV: {content[:60]!r}")
+
+
+def _extract(content: bytes, tmp: Path, prefix: str) -> list[Path]:
+    """Extrai os CSV do zip (convertendo para UTF-8) e devolve os caminhos."""
+    out = []
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        for name in zf.namelist():
+            if not name.lower().endswith(".csv") or not Path(name).name.startswith(prefix):
+                continue
+            path = tmp / Path(name).name
+            with zf.open(name) as src, path.open("w", encoding="utf-8") as dst:
+                for raw in io.TextIOWrapper(src, encoding="latin-1", newline=""):
+                    dst.write(raw)
+            out.append(path)
+    return out
+
+
+_DAILY_SQL = """
+WITH raw AS (
+    SELECT * FROM read_csv(?, delim=';', header=true, all_varchar=true, union_by_name=true,
+                           quote='"', ignore_errors=true)
+), norm AS (
+    SELECT
+        regexp_replace(coalesce(CNPJ_FUNDO_CLASSE, CNPJ_FUNDO), '[^0-9]', '', 'g')
+            || CASE WHEN coalesce(ID_SUBCLASSE, '') <> '' THEN '-' || ID_SUBCLASSE ELSE '' END AS fund_id,
+        CAST(DT_COMPTC AS DATE)                AS date,
+        TRY_CAST(VL_QUOTA AS DOUBLE)           AS quota,
+        TRY_CAST(VL_PATRIM_LIQ AS DOUBLE)      AS pl,
+        TRY_CAST(NR_COTST AS INTEGER)          AS holders,
+        TRY_CAST(CAPTC_DIA AS DOUBLE)          AS inflow,
+        TRY_CAST(RESG_DIA AS DOUBLE)           AS outflow
+    FROM raw
+), kept AS (
+    SELECT *, max(holders) OVER (PARTITION BY fund_id, date_trunc('month', date)) AS max_holders
+    FROM norm WHERE quota > 0
+)
+SELECT fund_id, date, quota, pl, holders, inflow, outflow
+FROM kept WHERE max_holders >= 2
+"""
+
+
+def _union_columns(paths: list[Path]) -> None:
+    """Arquivos antigos não têm CNPJ_FUNDO_CLASSE/ID_SUBCLASSE e vice-versa: o SQL usa as
+    duas; acrescenta as colunas ausentes como vazias no cabeçalho de cada arquivo."""
+    wanted = ["CNPJ_FUNDO", "CNPJ_FUNDO_CLASSE", "ID_SUBCLASSE"]
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        head, _, body = text.partition("\n")
+        cols = head.strip().split(";")
+        missing = [c for c in wanted if c not in cols]
+        if missing:
+            pad = ";" * len(missing)
+            lines = body.splitlines()
+            path.write_text(
+                ";".join(cols + missing)
+                + "\n"
+                + "\n".join(line + pad for line in lines if line)
+                + "\n",
+                encoding="utf-8",
+            )
+
+
+def parse_daily(content: bytes) -> pd.DataFrame:
+    """ZIP do informe diário (mensal ou anual) → uma linha por fundo e dia."""
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = _extract(content, Path(tmp), "inf_diario")
+        if not paths:
+            raise InvalidContent("ZIP sem CSV de informe diário")
+        _union_columns(paths)
+        con = duckdb.connect()
+        try:
+            return con.execute(_DAILY_SQL, [[str(p) for p in paths]]).df()
+        finally:
+            con.close()
+
+
+def _digits(s: pd.Series) -> pd.Series:
+    return s.fillna("").astype(str).str.replace(r"[^0-9]", "", regex=True)
+
+
+def parse_registry(registry_zip: bytes, legacy_csv: bytes | None = None) -> pd.DataFrame:
+    """Cadastro unificado: classes (CVM 175) + cadastro antigo para o que faltar."""
+    with zipfile.ZipFile(io.BytesIO(registry_zip)) as zf:
+
+        def read(name: str) -> pd.DataFrame:
+            return pd.read_csv(
+                zf.open(name), sep=";", encoding="latin-1", dtype=str, on_bad_lines="skip"
+            )
+
+        classes = read("registro_classe.csv")
+        funds = read("registro_fundo.csv")
+    funds = funds[["ID_Registro_Fundo", "Gestor", "Administrador", "Tipo_Fundo"]]
+    df = classes.merge(funds, on="ID_Registro_Fundo", how="left")
+    out = pd.DataFrame({
+        "fund_id": _digits(df["CNPJ_Classe"]),
+        "name": df["Denominacao_Social"].str.strip(),
+        "kind": df["Tipo_Classe"],
+        "classe": df["Classificacao"],
+        "classe_anbima": df["Classificacao_Anbima"],
+        "benchmark": df["Indicador_Desempenho"],
+        "publico": df["Publico_Alvo"],
+        "exclusivo": df["Exclusivo"].eq("S"),
+        "condominio": df["Forma_Condominio"],
+        "situacao": df["Situacao"],
+        "gestor": df["Gestor"],
+        "administrador": df["Administrador"],
+        "inicio": pd.to_datetime(df["Data_Inicio"], errors="coerce").dt.date,
+        "pl": pd.to_numeric(df["Patrimonio_Liquido"], errors="coerce"),
+        "taxa_adm": float("nan"),
+        "taxa_perf": None,
+        "source": "registro CVM 175",
+    })  # fmt: skip
+    if legacy_csv:
+        old = pd.read_csv(
+            io.BytesIO(legacy_csv), sep=";", encoding="latin-1", dtype=str, on_bad_lines="skip"
+        )
+        legacy = pd.DataFrame({
+            "fund_id": _digits(old["CNPJ_FUNDO"]),
+            "name": old["DENOM_SOCIAL"].str.strip(),
+            "kind": old["TP_FUNDO"],
+            "classe": old["CLASSE"],
+            "classe_anbima": old.get("CLASSE_ANBIMA"),
+            "benchmark": old["RENTAB_FUNDO"],
+            "publico": old["PUBLICO_ALVO"],
+            "exclusivo": old["FUNDO_EXCLUSIVO"].eq("S"),
+            "condominio": old["CONDOM"],
+            "situacao": old["SIT"],
+            "gestor": old["GESTOR"],
+            "administrador": old["ADMIN"],
+            "inicio": pd.to_datetime(old["DT_INI_ATIV"], errors="coerce").dt.date,
+            "pl": pd.to_numeric(old["VL_PATRIM_LIQ"], errors="coerce"),
+            "taxa_adm": pd.to_numeric(old["TAXA_ADM"], errors="coerce"),
+            "taxa_perf": old["TAXA_PERFM"],
+            "source": "cadastro antigo",
+        })  # fmt: skip
+        fees = legacy.drop_duplicates("fund_id", keep="last").set_index("fund_id")["taxa_adm"]
+        out["taxa_adm"] = out["fund_id"].map(fees)
+        legacy = legacy[~legacy["fund_id"].isin(out["fund_id"])]
+        out = pd.concat([out, legacy], ignore_index=True)
+    out = out[out["fund_id"].str.len() > 0]
+    return out.drop_duplicates("fund_id", keep="first").reset_index(drop=True)
+
+
+LAMINA_COLUMNS = {
+    "NM_FANTASIA": "fantasy_name", "ENDER_ELETRONICO": "site", "PUBLICO_ALVO": "publico",
+    "OBJETIVO": "objetivo", "POLIT_INVEST": "politica", "CLASSE_RISCO_ADMIN": "risco",
+    "TAXA_ADM": "taxa_adm", "TAXA_ADM_MAX": "taxa_adm_max", "TAXA_PERFM": "taxa_perf",
+    "TAXA_ENTR": "taxa_entrada", "TAXA_SAIDA": "taxa_saida", "INVEST_INICIAL_MIN": "aplic_min",
+    "QT_DIA_CONVERSAO_COTA_RESGATE": "dias_cotizacao", "QT_DIA_PAGTO_RESGATE": "dias_pagamento",
+    "QT_DIA_CAREN": "carencia", "PR_PL_ATIVO_CRED_PRIV": "pct_credito_privado",
+    "PR_PL_ATIVO_EXTERIOR": "pct_exterior", "PR_PL_ALAVANC": "pct_alavancagem",
+    "INDICE_REFER": "indice_ref", "PR_RENTAB_FUNDO_5ANO": "rent_5anos",
+    "PR_VARIACAO_INDICE_REFER_5ANO": "ref_5anos", "QT_ANO_PERDA": "anos_perda",
+    "REMUN_DISTRIB": "remun_distribuidor", "CONFLITO_VENDA": "conflito_venda",
+}  # fmt: skip
+
+
+def parse_lamina(content: bytes) -> pd.DataFrame:
+    """ZIP da lâmina mensal → uma linha por fundo (as lâminas enviadas naquele mês)."""
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        name = next((n for n in zf.namelist() if Path(n).name.startswith("lamina_fi_2")), None)
+        if name is None:
+            raise InvalidContent("ZIP sem lamina_fi_AAAAMM.csv")
+        df = pd.read_csv(zf.open(name), sep=";", encoding="latin-1", dtype=str, on_bad_lines="skip")
+    sub = df.get("ID_SUBCLASSE", pd.Series("", index=df.index)).fillna("")
+    out = pd.DataFrame({
+        "fund_id": _digits(df.get("CNPJ_FUNDO_CLASSE", df.get("CNPJ_FUNDO"))) + sub.map(lambda s: f"-{s}" if s else ""),
+        "date": pd.to_datetime(df["DT_COMPTC"], errors="coerce").dt.date,
+    })  # fmt: skip
+    for src, dst in LAMINA_COLUMNS.items():
+        out[dst] = df.get(src)
+    for col in ("risco", "taxa_adm", "taxa_adm_max", "taxa_entrada", "taxa_saida", "aplic_min",
+                "dias_cotizacao", "dias_pagamento", "carencia", "pct_credito_privado", "pct_exterior",
+                "pct_alavancagem", "rent_5anos", "ref_5anos", "anos_perda"):  # fmt: skip
+        out[col] = pd.to_numeric(out[col].astype(str).str.replace(",", "."), errors="coerce")
+    return (
+        out.dropna(subset=["date"]).drop_duplicates("fund_id", keep="last").reset_index(drop=True)
+    )
+
+
+def months_between(first: date, last: date) -> list[tuple[int, int]]:
+    out, y, m = [], first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        out.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out

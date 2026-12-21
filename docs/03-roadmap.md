@@ -78,7 +78,7 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   - Eixo de pregões (como TradingView): sem fins de semana e feriados vazios.
   - **Overview**: quadros dos índices, retornos por horizonte (dia a 5 anos) como mapa de calor e mapa das 40 ações mais negociadas.
   - Pregão de hoje ao vivo (B3) nos gráficos e na Overview, provisório e sem gravar na base.
-- [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
+- [x] **F1.4 Fundos de investimento (CVM)** ✅: sessão **Fundos** (busca por nome/gestor/CNPJ, filtros de classe ANBIMA, público e PL, tabela ordenável com PL, cotistas, taxa, risco, retornos 12m/3a/5a, % do CDI, volatilidade, pior queda e prazo de resgate; + ou duplo clique leva ao gráfico) e "Sobre o ativo" com lâmina e cadastro. Base: cotas diárias desde 2015 (`--fundos-desde`), sem exclusivos. Escopo original: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).
 - [ ] **F1.6** Séries derivadas por classe de ativo + snapshots.
 

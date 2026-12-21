@@ -26,6 +26,7 @@ from polinvest.gui import icons
 from polinvest.gui.chart import ChartWindow
 from polinvest.gui.curve import CurveWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
+from polinvest.gui.funds import FundsPage
 from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.overview import OverviewPage
@@ -77,11 +78,13 @@ class MainWindow(QMainWindow):
             enable_yahoo=lambda: self.settings.enable_yahoo,
         )
         self.overview = OverviewPage(db_path, enable_yahoo=lambda: self.settings.enable_yahoo)
+        self.funds = FundsPage(db_path)
         pages = {p.key: p for p in PAGES}
         # sessões (barra superior): o que aparece na área principal
         self.sessions: list[tuple[str, str, QWidget]] = [
             ("overview", "Overview", self.overview),
             ("chart", "Gráfico", self.workspace),
+            ("funds", "Fundos", self.funds),
             ("data", "Dados", self.data_page),
             *[
                 (k, pages[k].nav, InfoPage(pages[k]))
@@ -120,6 +123,10 @@ class MainWindow(QMainWindow):
         self.workspace.open_detail.connect(self.open_chart)
         self.workspace.presets_changed.connect(self._on_presets)
         self.overview.open_in_chart.connect(self.add_to_chart)
+        self.funds.focused.connect(self.info.show_key)
+        self.funds.add_to_chart.connect(self._add_fund)
+        self.funds.remove_from_chart.connect(self.workspace.remove_key)
+        self.workspace.keys_changed.connect(self.funds.set_active)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.stack)
@@ -331,6 +338,8 @@ class MainWindow(QMainWindow):
         self.market.set_add_mode(key == "chart", set(HISTORY) | self._b3_tickers)
         if key == "overview" and self.overview.data is None:
             self.overview.refresh()
+        if key == "funds":
+            self.funds.ensure_loaded()
         if self.settings.session != key:
             self.settings.session = key
             self._save()
@@ -344,6 +353,15 @@ class MainWindow(QMainWindow):
         if self.session != "chart":
             self.set_session("chart")
         self.workspace.add_key(key)
+
+    def _add_fund(self, key: str) -> None:
+        """+ na tela Fundos: adiciona ao gráfico sem sair da tela (dá para escolher vários)."""
+        self.workspace.add_key(key)
+        self.statusBar().showMessage(
+            f"Adicionado ao gráfico: {self.workspace.items[key].label if key in self.workspace.items else key}"
+            " (sessão Gráfico)",
+            4000,
+        )
 
     def set_advanced(self, on: bool) -> None:
         if self.advanced_action.isChecked() != on:

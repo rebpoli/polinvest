@@ -98,6 +98,35 @@ CREATE TABLE IF NOT EXISTS b3_events (   -- acumulativa: a B3 só mostra ~12 mes
     first_seen   TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (isin, date_prior, kind, label, value)
 );
+CREATE TABLE IF NOT EXISTS fund_daily (   -- CVM informe diário (sem fundos exclusivos)
+    fund_id  VARCHAR NOT NULL,           -- CNPJ (dígitos) [+ '-' subclasse]
+    date     DATE NOT NULL,
+    quota    DOUBLE NOT NULL,
+    pl       DOUBLE,
+    holders  INTEGER,
+    inflow   DOUBLE,
+    outflow  DOUBLE,
+    PRIMARY KEY (fund_id, date)
+);
+CREATE TABLE IF NOT EXISTS fund_registry (
+    fund_id VARCHAR PRIMARY KEY, name VARCHAR, kind VARCHAR, classe VARCHAR, classe_anbima VARCHAR,
+    benchmark VARCHAR, publico VARCHAR, exclusivo BOOLEAN, condominio VARCHAR, situacao VARCHAR,
+    gestor VARCHAR, administrador VARCHAR, inicio DATE, pl DOUBLE, taxa_adm DOUBLE,
+    taxa_perf VARCHAR, source VARCHAR
+);
+CREATE TABLE IF NOT EXISTS fund_lamina (   -- lâmina mais recente de cada fundo
+    fund_id VARCHAR PRIMARY KEY, date DATE, fantasy_name VARCHAR, site VARCHAR, publico VARCHAR,
+    objetivo VARCHAR, politica VARCHAR, risco DOUBLE, taxa_adm DOUBLE, taxa_adm_max DOUBLE,
+    taxa_perf VARCHAR, taxa_entrada DOUBLE, taxa_saida DOUBLE, aplic_min DOUBLE,
+    dias_cotizacao DOUBLE, dias_pagamento DOUBLE, carencia DOUBLE, pct_credito_privado DOUBLE,
+    pct_exterior DOUBLE, pct_alavancagem DOUBLE, indice_ref VARCHAR, rent_5anos DOUBLE,
+    ref_5anos DOUBLE, anos_perda DOUBLE, remun_distribuidor VARCHAR, conflito_venda VARCHAR
+);
+CREATE TABLE IF NOT EXISTS fund_stats (    -- recalculada a cada atualização (tela Fundos)
+    fund_id VARCHAR PRIMARY KEY, last_date DATE, first_date DATE, quota DOUBLE, pl DOUBLE,
+    holders INTEGER, ret_12m DOUBLE, ret_36m_aa DOUBLE, ret_60m_aa DOUBLE, vol_12m DOUBLE,
+    max_dd_36m DOUBLE, cdi_12m DOUBLE
+);
 CREATE TABLE IF NOT EXISTS b3_files (
     name         VARCHAR PRIMARY KEY,   -- ex.: A2024, D18122026
     rows         BIGINT NOT NULL,
@@ -111,6 +140,51 @@ CREATE TABLE IF NOT EXISTS quality_issues (
     detail       VARCHAR NOT NULL,
     detected_at  TIMESTAMPTZ NOT NULL
 );
+"""
+
+
+FUND_STATS_SQL = """
+INSERT INTO fund_stats
+WITH last AS (
+    SELECT max(date) AS d FROM fund_daily
+), active AS (   -- fundos com cota no último mês da base
+    SELECT fund_id, max(date) AS last_date, min(date) AS first_date
+    FROM fund_daily GROUP BY fund_id
+    HAVING max(date) >= (SELECT d FROM last) - INTERVAL 31 DAY
+), recent AS (
+    SELECT f.fund_id, f.date, f.quota, f.pl, f.holders, a.last_date, a.first_date
+    FROM fund_daily f JOIN active a USING (fund_id)
+    WHERE f.date >= a.last_date - INTERVAL 1830 DAY
+), ref AS (
+    SELECT fund_id,
+        arg_max(quota, date) AS q_last, arg_max(pl, date) AS pl, arg_max(holders, date) AS holders,
+        any_value(last_date) AS last_date, any_value(first_date) AS first_date,
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 365 DAY) AS q12,
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1095 DAY) AS q36,
+        arg_max(quota, date) FILTER (WHERE date <= last_date - INTERVAL 1825 DAY) AS q60,
+        min(date) FILTER (WHERE date > last_date - INTERVAL 1830 DAY) AS d_first
+    FROM recent GROUP BY fund_id
+), rets AS (
+    SELECT fund_id, date, ln(quota / lag(quota) OVER w) AS r,
+           quota / max(quota) OVER (PARTITION BY fund_id ORDER BY date ROWS UNBOUNDED PRECEDING) - 1 AS dd
+    FROM recent WHERE date >= last_date - INTERVAL 1095 DAY
+    WINDOW w AS (PARTITION BY fund_id ORDER BY date)
+), risk AS (
+    SELECT r.fund_id,
+        stddev_samp(r.r) FILTER (WHERE r.date >= a.last_date - INTERVAL 365 DAY) * sqrt(252) AS vol,
+        min(r.dd) AS max_dd
+    FROM rets r JOIN active a USING (fund_id) GROUP BY r.fund_id
+), cdi AS (     -- CDI acumulado nos últimos 12 meses da base (série SGS 12, % ao dia)
+    SELECT exp(sum(ln(1 + value / 100))) - 1 AS c12 FROM observations
+    WHERE series_id = 'CDI' AND date > (SELECT d FROM last) - INTERVAL 365 DAY AND date <= (SELECT d FROM last)
+)
+SELECT ref.fund_id, ref.last_date, ref.first_date, ref.q_last, ref.pl, ref.holders,
+    ref.q_last / ref.q12 - 1,
+    pow(ref.q_last / ref.q36, 1.0 / 3) - 1,
+    pow(ref.q_last / ref.q60, 1.0 / 5) - 1,
+    risk.vol, risk.max_dd,
+    CASE WHEN (SELECT c12 FROM cdi) > 0 THEN (ref.q_last / ref.q12 - 1) / (SELECT c12 FROM cdi) END
+FROM ref LEFT JOIN risk USING (fund_id)
 """
 
 
@@ -421,6 +495,102 @@ class DataStore:
             self.get_b3_ohlc(ticker), self.get_b3_events(ticker), total_return=total_return
         )
 
+    # --- fundos (CVM) ---
+    def ingest_funds_daily(self, name: str, frame: pd.DataFrame) -> int:
+        before = self.fund_rows()
+        self.con.register("incoming_fd", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run(
+                "INSERT OR REPLACE INTO fund_daily SELECT fund_id, date, quota, pl, holders, inflow, "
+                "outflow FROM incoming_fd"
+            )
+            self._run(
+                "INSERT OR REPLACE INTO b3_files VALUES (?, ?, ?)",
+                [name, len(frame), datetime.now(UTC)],
+            )
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_fd")
+        return self.fund_rows() - before
+
+    def fund_rows(self) -> int:
+        return int(str(self._run("SELECT count(*) FROM fund_daily")[0][0]))
+
+    def fund_last_date(self) -> date | None:
+        d = self._run("SELECT max(date) FROM fund_daily")[0][0]
+        return d if isinstance(d, date) else None
+
+    def replace_fund_registry(self, frame: pd.DataFrame) -> None:
+        self.con.register("incoming_reg", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run("DELETE FROM fund_registry")
+            self._run("INSERT INTO fund_registry SELECT * FROM incoming_reg")
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_reg")
+
+    def upsert_fund_lamina(self, frame: pd.DataFrame) -> None:
+        """Mantém a lâmina mais recente de cada fundo."""
+        self.con.register("incoming_lam", frame)
+        try:
+            self._run(
+                "INSERT OR REPLACE INTO fund_lamina SELECT i.* FROM incoming_lam i "
+                "LEFT JOIN fund_lamina l USING (fund_id) WHERE l.date IS NULL OR i.date >= l.date"
+            )
+        finally:
+            self.con.unregister("incoming_lam")
+
+    def get_fund_quota(self, fund_id: str) -> pd.Series:
+        df = self.con.execute(
+            "SELECT date, quota FROM fund_daily WHERE fund_id = ? ORDER BY date", [fund_id]
+        ).df()
+        return pd.Series(df["quota"].to_numpy(), index=pd.DatetimeIndex(df["date"]), name=fund_id)
+
+    def fund_info(self, fund_id: str) -> dict[str, object]:
+        """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
+        out: dict[str, object] = {}
+        for table in ("fund_registry", "fund_lamina", "fund_stats"):
+            cur = self.con.execute(f"SELECT * FROM {table} WHERE fund_id = ?", [fund_id])
+            row = cur.fetchone()
+            if row is not None:
+                cols = [d[0] for d in cur.description or []]
+                for c, v in zip(cols, row, strict=True):
+                    out[f"{table.removeprefix('fund_')}.{c}"] = v
+        return out
+
+    def funds_table(self) -> pd.DataFrame:
+        """Fundos ativos com cadastro, lâmina e estatísticas (tela Fundos)."""
+        return self.con.execute(
+            """
+            SELECT s.fund_id, coalesce(r.name, l.fantasy_name, s.fund_id) AS name,
+                   coalesce(r.classe_anbima, r.classe, '') AS classe, coalesce(r.gestor, '') AS gestor,
+                   coalesce(r.publico, '') AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
+                   s.pl, s.holders, coalesce(l.taxa_adm, r.taxa_adm) AS taxa_adm, l.risco, l.aplic_min,
+                   l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS dias_resgate,
+                   s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
+                   s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
+            FROM fund_stats s
+            LEFT JOIN fund_registry r USING (fund_id)
+            LEFT JOIN fund_lamina l USING (fund_id)
+            WHERE coalesce(r.exclusivo, false) = false
+            ORDER BY s.pl DESC NULLS LAST
+            """
+        ).df()
+
+    def compute_fund_stats(self) -> int:
+        """Retornos (12/36/60 meses), volatilidade, pior queda e % do CDI de cada fundo ativo."""
+        self._run("DELETE FROM fund_stats")
+        self._run(FUND_STATS_SQL)
+        return int(str(self._run("SELECT count(*) FROM fund_stats")[0][0]))
+
     def dataset_status(self) -> list[SeriesStatus]:
         """Conjuntos que não são séries únicas (Tesouro, COTAHIST, OHLC) para a tela Dados."""
         out = []
@@ -445,6 +615,13 @@ class DataStore:
                 "vários",
                 "OHLC",
                 "SELECT min(date), max(date), count(*) FROM ohlc",
+            ),
+            (
+                "FUNDOS",
+                "CVM: cotas diárias dos fundos (sem exclusivos)",
+                "cvm",
+                "cota, PL",
+                "SELECT min(date), max(date), count(*) FROM fund_daily",
             ),
             (
                 "PROVENTOS",

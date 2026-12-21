@@ -39,7 +39,7 @@ def make(qtbot: QtBot) -> MainWindow:
 def test_sessions_in_top_bar(qtbot: QtBot) -> None:
     w = make(qtbot)
     assert w.session == "chart"  # sessão padrão
-    assert [k for k, _l, _w in w.sessions][:3] == ["overview", "chart", "data"]
+    assert [k for k, _l, _w in w.sessions][:4] == ["overview", "chart", "funds", "data"]
     w.set_session("data")
     assert w.stack.currentWidget() is w.data_page
     assert w.session_actions["data"].isChecked()

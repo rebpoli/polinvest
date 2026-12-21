@@ -7,6 +7,7 @@ destacar no título), e pode ser fechado e reaberto pela barra "Exibir".
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from PySide6.QtCore import Qt
@@ -44,6 +45,8 @@ def describe_key(key: str, db_path: Path | None = None) -> str:
 
     if key == "CURVA":
         return describe.render("CURVA", "Curva de juros")
+    if key.startswith("FI:"):
+        return describe_fund(key.removeprefix("FI:"), db_path)
     title, meta, series_id = key, [], None
     if key in INDICATORS:
         ind = INDICATORS[key]
@@ -90,6 +93,105 @@ def describe_key(key: str, db_path: Path | None = None) -> str:
     elif key in INDICATORS and not describe._text_for(key):
         extra = INDICATORS[key].tip
     return describe.render(key, title, meta=meta, stats=stats, extra=extra)
+
+
+def _pct(v: object, digits: int = 2, *, signed: bool = False) -> str:
+    if not isinstance(v, (int, float)) or v != v:
+        return "—"
+    return (
+        fmt.signed_pct(float(v) * 100, digits) if signed else fmt.num(float(v) * 100, digits) + " %"
+    )
+
+
+def describe_fund(fund_id: str, db_path: Path | None) -> str:
+    """Cadastro, lâmina e números de um fundo (CVM)."""
+    import html
+
+    try:
+        with DataStore(db_path, wait_seconds=1.0) as store:
+            info = store.fund_info(fund_id)
+    except Exception:
+        info = {}
+    e = html.escape
+
+    def g(k: str) -> Any:
+        v = info.get(k)
+        return None if v is None or (isinstance(v, float) and v != v) or v == "" else v
+
+    name = str(g("lamina.fantasy_name") or g("registry.name") or fund_id)
+    cnpj = fund_id.split("-")[0]
+    cnpj_fmt = (
+        f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}" if len(cnpj) == 14 else cnpj
+    )
+    parts = [
+        f"<h2 style='margin:0'>{e(name)}</h2><div style='color:#8b949e'>Fundo · CNPJ {e(cnpj_fmt)}</div>"
+    ]
+    obj = g("lamina.objetivo")
+    if obj:
+        parts.append(f"<h4>Objetivo</h4><p>{e(str(obj))}</p>")
+    pol = g("lamina.politica")
+    if pol:
+        txt = str(pol)
+        parts.append(
+            f"<h4>Política de investimento</h4><p>{e(txt[:600])}{'…' if len(txt) > 600 else ''}</p>"
+        )
+
+    def table(title: str, rows: list[tuple[str, str]]) -> None:
+        rows = [(k, v) for k, v in rows if v and v != "—"]
+        if rows:
+            body = "".join(
+                f"<tr><td style='color:#8b949e;padding-right:10px'>{e(k)}</td><td>{e(v)}</td></tr>"
+                for k, v in rows
+            )
+            parts.append(f"<h4>{e(title)}</h4><table>{body}</table>")
+
+    risk = g("lamina.risco")
+    taxa = g("lamina.taxa_adm") if g("lamina.taxa_adm") is not None else g("registry.taxa_adm")
+    days = g("lamina.dias_cotizacao")
+    pay = g("lamina.dias_pagamento")
+    table("Números (cota diária da CVM)", [
+        ("Última cota", f"{fmt.num(float(g('stats.quota') or 0), 6)} em {g('stats.last_date'):%d/%m/%Y}" if g("stats.last_date") else "—"),
+        ("Cota desde", f"{g('stats.first_date'):%d/%m/%Y}" if g("stats.first_date") else "—"),
+        ("12 meses", _pct(g("stats.ret_12m"), signed=True)),
+        ("% do CDI (12 meses)", _pct(g("stats.cdi_12m"), 0)),
+        ("3 anos (a.a.)", _pct(g("stats.ret_36m_aa"), signed=True)),
+        ("5 anos (a.a.)", _pct(g("stats.ret_60m_aa"), signed=True)),
+        ("Volatilidade (12 meses)", _pct(g("stats.vol_12m"), 1)),
+        ("Pior queda (3 anos)", _pct(g("stats.max_dd_36m"), 1)),
+        ("Patrimônio", f"R$ {fmt.num(float(g('stats.pl') or 0) / 1e6, 1)} mi" if g("stats.pl") else "—"),
+        ("Cotistas", fmt.num(float(g("stats.holders") or 0), 0) if g("stats.holders") else "—"),
+    ])  # fmt: skip
+    table("Custos e regras (lâmina)", [
+        ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a." if isinstance(taxa, (int, float)) else "—"),
+        ("Taxa de performance", str(g("lamina.taxa_perf") or g("registry.taxa_perf") or "—")),
+        ("Risco (1 a 5, do gestor)", f"{int(float(risk))}" if isinstance(risk, (int, float)) else "—"),
+        ("Aplicação mínima", f"R$ {fmt.num(float(g('lamina.aplic_min') or 0), 2)}" if g("lamina.aplic_min") is not None else "—"),
+        ("Resgate", f"cotização D+{int(float(days))}, pagamento D+{int(float(pay or 0))}" if isinstance(days, (int, float)) else "—"),
+        ("Crédito privado", f"até {fmt.num(float(g('lamina.pct_credito_privado') or 0), 0)} % do PL" if g("lamina.pct_credito_privado") else "—"),
+        ("Exterior", f"até {fmt.num(float(g('lamina.pct_exterior') or 0), 0)} % do PL" if g("lamina.pct_exterior") else "—"),
+        ("Remuneração do distribuidor", str(g("lamina.remun_distribuidor") or "—")[:200]),
+    ])  # fmt: skip
+    table("Cadastro (CVM)", [
+        ("Classificação ANBIMA", str(g("registry.classe_anbima") or "—")),
+        ("Classe CVM", str(g("registry.classe") or g("registry.kind") or "—")),
+        ("Benchmark", str(g("registry.benchmark") or g("lamina.indice_ref") or "—")),
+        ("Público-alvo", str(g("registry.publico") or "—")),
+        ("Gestor", str(g("registry.gestor") or "—")),
+        ("Administrador", str(g("registry.administrador") or "—")),
+        ("Situação", str(g("registry.situacao") or "—")),
+        ("Lâmina de", f"{g('lamina.date'):%m/%Y}" if g("lamina.date") else "sem lâmina (fundo não oferecido ao público geral?)"),
+    ])  # fmt: skip
+    site = g("lamina.site")
+    links = [
+        f"<a href='https://web.cvm.gov.br/app/fundosweb/#/consultaPublica'>Consulta pública na CVM</a> (CNPJ {e(cnpj_fmt)})"
+    ]
+    if site:
+        url = str(site) if str(site).startswith("http") else "https://" + str(site)
+        links.append(f"<a href='{e(url)}'>Site do fundo / lâmina</a>")
+    parts.append("<h4>Documentos</h4><p>" + "<br>".join(links) + "</p>")
+    parts.append("<p style='color:#8b949e'>Rentabilidade passada não garante resultados futuros. Cotas já "
+                 "líquidas de taxas; sem impostos (come-cotas e IR no resgate).</p>")  # fmt: skip
+    return "".join(parts)
 
 
 BDI_NAMES = {"02": "ação (lote padrão)", "12": "fundo imobiliário (FII)", "14": "ETF / fundo de índice",

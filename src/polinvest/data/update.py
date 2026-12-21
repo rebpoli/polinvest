@@ -12,7 +12,7 @@ import pandas as pd
 from polinvest.data.catalog import SERIES, SeriesSpec
 from polinvest.data.derived import DERIVED
 from polinvest.data.download import Downloader, NotFound
-from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, tesouro
+from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, cvm, tesouro
 from polinvest.data.store import DataStore
 from polinvest.data.validate import validate
 
@@ -38,7 +38,86 @@ DATASETS = {
     "COTAHIST": "B3 COTAHIST (OHLC diário de todos os ativos à vista)",
     "OHLC": "OHLC diário dos indicadores do painel (Bitstamp, Yahoo)",
     "PROVENTOS": "B3 proventos e eventos (desdobramentos, grupamentos, dividendos)",
+    "FUNDOS": "CVM fundos de investimento (cotas diárias, cadastro, lâminas)",
 }
+REGISTRY_REFRESH_DAYS = 7
+LAMINA_MONTHS = 24  # lâminas são reenviadas quando mudam: 2 anos cobrem todos os fundos ativos
+RECENT_MONTHS = 2  # arquivos mensais recentes da CVM ainda mudam: baixa de novo
+
+
+def update_funds(
+    store: DataStore,
+    dl: Downloader,
+    today: date,
+    *,
+    first_year: int,
+    progress: Progress | None = None,
+) -> UpdateResult:
+    say = progress or (lambda _m: None)
+    # 1) cadastro (semanal)
+    if not store.b3_file_recent("CVM_CADASTRO", today - timedelta(days=REGISTRY_REFRESH_DAYS)):
+        say("Fundos: baixando cadastro da CVM…")
+        with store.released():
+            reg = dl.get(
+                "cvm", cvm.REGISTRY_URL, name="registro_fundo_classe.zip", check=cvm.expect_zip
+            )
+            legacy = dl.get("cvm", cvm.LEGACY_URL, name="cad_fi.csv", check=cvm.expect_csv)
+            registry = cvm.parse_registry(reg.content, legacy.content)
+        store.record_raw(reg)
+        store.record_raw(legacy)
+        store.replace_fund_registry(registry)
+        store.mark_b3_file("CVM_CADASTRO", len(registry))
+    # 2) lâminas dos últimos 24 meses (a mais recente de cada fundo)
+    months = cvm.months_between(date(today.year - 2, today.month, 1), today)[-LAMINA_MONTHS:]
+    for i, (y, m) in enumerate(months):
+        name = f"CVM_LAM_{y}{m:02d}"
+        recent = i >= len(months) - RECENT_MONTHS
+        if store.b3_file_done(name) and not recent:
+            continue
+        try:
+            raw = dl.get(
+                "cvm", cvm.lamina_url(y, m), name=f"lamina_fi_{y}{m:02d}.zip", check=cvm.expect_zip
+            )
+        except NotFound:
+            continue
+        store.record_raw(raw)
+        lam = cvm.parse_lamina(raw.content)
+        store.upsert_fund_lamina(lam)
+        store.mark_b3_file(name, len(lam))
+    # 3) informe diário: anuais até 2020, mensais depois
+    new = 0
+    periods: list[tuple[int, int | None]] = [
+        (y, None) for y in range(first_year, cvm.MONTHLY_SINCE)
+    ]
+    periods += [
+        (y, m) for y, m in cvm.months_between(date(max(first_year, cvm.MONTHLY_SINCE), 1, 1), today)
+    ]
+    for i, (yy, mm) in enumerate(periods):
+        name = f"CVM_D_{yy}" + (f"{mm:02d}" if mm else "")
+        recent = mm is not None and i >= len(periods) - RECENT_MONTHS
+        if store.b3_file_done(name) and not recent:
+            continue
+        label = f"{mm:02d}/{yy}" if mm else f"{yy}"
+        say(f"Fundos: informe diário {label}…")
+        try:
+            with store.released():
+                raw = dl.get(
+                    "cvm",
+                    cvm.daily_url(yy, mm),
+                    name=f"inf_diario_fi_{name[6:]}.zip",
+                    check=cvm.expect_zip,
+                )
+                frame = cvm.parse_daily(raw.content)
+        except NotFound:
+            continue  # mês ainda não publicado
+        store.record_raw(raw)
+        new += store.ingest_funds_daily(name, frame)
+    say("Fundos: calculando retornos, volatilidade e pior queda…")
+    n = store.compute_fund_stats()
+    say(f"Fundos: {n} fundos ativos com estatísticas")
+    return UpdateResult("FUNDOS", new, store.fund_rows(), store.fund_last_date(), 0, 0)
+
+
 EVENTS_REFRESH_DAYS = 7  # a B3 mostra ~12 meses de proventos: semanal não perde nada
 
 
@@ -262,6 +341,7 @@ def update_all(
     downloader: Downloader | None = None,
     enable_yahoo: bool = False,
     cotahist_from: int = cotahist.DEFAULT_FIRST_YEAR,
+    funds_from: int = cvm.DEFAULT_FIRST_YEAR,
 ) -> list[UpdateResult]:
     """Atualiza as séries pedidas (padrão: todas). Uma falha não interrompe as demais."""
     today = date.today()
@@ -286,6 +366,8 @@ def update_all(
                     res = update_cotahist(
                         store, dl, today, first_year=cotahist_from, progress=progress
                     )
+                elif sid == "FUNDOS":
+                    res = update_funds(store, dl, today, first_year=funds_from, progress=progress)
                 elif sid == "PROVENTOS":
                     res = update_events(store, today, raw_dir=dl.raw_dir, progress=progress)
                 elif sid == "OHLC":

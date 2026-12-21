@@ -1,0 +1,134 @@
+"""Fundos (CVM): leitura dos dois formatos do informe diário, cadastro, lâmina, estatísticas e tela."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from pytestqt.qtbot import QtBot
+
+from polinvest.data.sources import cvm
+from polinvest.data.store import DataStore
+
+
+def _zip(files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text.encode("latin-1"))
+    return buf.getvalue()
+
+
+NEW_HEAD = "TP_FUNDO_CLASSE;CNPJ_FUNDO_CLASSE;ID_SUBCLASSE;DT_COMPTC;VL_TOTAL;VL_QUOTA;VL_PATRIM_LIQ;CAPTC_DIA;RESG_DIA;NR_COTST"
+OLD_HEAD = (
+    "TP_FUNDO;CNPJ_FUNDO;DT_COMPTC;VL_TOTAL;VL_QUOTA;VL_PATRIM_LIQ;CAPTC_DIA;RESG_DIA;NR_COTST"
+)
+
+
+def test_parse_daily_both_formats_and_drops_exclusive() -> None:
+    new = "\n".join([
+        NEW_HEAD,
+        "CLASSES - FIF;11.111.111/0001-11;;2026-12-01;1;10.5;1000000;0;0;150",
+        "CLASSES - FIF;11.111.111/0001-11;SUB1;2026-12-01;1;2.5;5000;0;0;3",
+        "CLASSES - FIF;22.222.222/0001-22;;2026-12-01;1;7.0;9000;0;0;1",  # exclusivo
+    ])  # fmt: skip
+    df = cvm.parse_daily(_zip({"inf_diario_fi_202612.csv": new}))
+    assert set(df["fund_id"]) == {"11111111000111", "11111111000111-SUB1"}
+    old = "\n".join([OLD_HEAD, "FI;33.333.333/0001-33;2021-01-04;1;27.5;1095773.57;0;0;12"])
+    df2 = cvm.parse_daily(_zip({"inf_diario_fi_202101.csv": old}))
+    assert df2.iloc[0]["fund_id"] == "33333333000133" and df2.iloc[0]["quota"] == pytest.approx(
+        27.5
+    )
+    assert df2.iloc[0]["date"] == date(2021, 1, 4) or pd.Timestamp(
+        df2.iloc[0]["date"]
+    ).date() == date(2021, 1, 4)
+
+
+def test_parse_lamina_keeps_fees_and_risk() -> None:
+    cols = ["TP_FUNDO_CLASSE", "CNPJ_FUNDO_CLASSE", "ID_SUBCLASSE", "DENOM_SOCIAL", "DT_COMPTC", "NM_FANTASIA",
+            "ENDER_ELETRONICO", "OBJETIVO", "CLASSE_RISCO_ADMIN", "TAXA_ADM", "INVEST_INICIAL_MIN",
+            "QT_DIA_CONVERSAO_COTA_RESGATE", "QT_DIA_PAGTO_RESGATE"]  # fmt: skip
+    row = ["CLASSES - FIF", "11.111.111/0001-11", "", "FUNDO X", "2026-11-30", "Fundo X", "www.x.com.br",
+           "Superar o CDI", "2", "0.5", "1000", "1", "1"]  # fmt: skip
+    lam = cvm.parse_lamina(_zip({"lamina_fi_202611.csv": ";".join(cols) + "\n" + ";".join(row)}))
+    r = lam.iloc[0]
+    assert (
+        r["fund_id"] == "11111111000111" and r["risco"] == 2 and r["taxa_adm"] == pytest.approx(0.5)
+    )
+    assert r["dias_cotizacao"] == 1 and r["objetivo"] == "Superar o CDI"
+
+
+def _seed_store(store: DataStore) -> None:
+    days = pd.bdate_range("2021-01-01", "2026-12-18")
+    growth = np.cumprod(np.full(len(days), 1.0004))  # ~10,6% a.a.
+    frame = pd.DataFrame({"fund_id": "11111111000111", "date": days.date, "quota": growth * 10, "pl": 5e8,
+                          "holders": 1000, "inflow": 0.0, "outflow": 0.0})  # fmt: skip
+    store.ingest_funds_daily("CVM_TESTE", frame)
+    reg = pd.DataFrame([{
+        "fund_id": "11111111000111", "name": "FUNDO TESTE RF", "kind": "FIF", "classe": "Renda Fixa",
+        "classe_anbima": "Renda Fixa Duração Baixa", "benchmark": "CDI", "publico": "Público Geral",
+        "exclusivo": False, "condominio": "Aberto", "situacao": "Em Funcionamento Normal", "gestor": "GESTORA X",
+        "administrador": "ADM Y", "inicio": date(2021, 1, 1), "pl": 5e8, "taxa_adm": 0.5, "taxa_perf": None,
+        "source": "teste",
+    }])  # fmt: skip
+    store.replace_fund_registry(reg)
+
+
+def test_fund_stats_and_item(tmp_path: Path) -> None:
+    from polinvest.market.items import load_item
+
+    with DataStore(tmp_path / "f.duckdb") as store:
+        _seed_store(store)
+        assert store.compute_fund_stats() == 1
+        df = store.funds_table()
+        r = df.iloc[0]
+        expected = 1.0004 ** len(pd.bdate_range(date(2025, 12, 19), date(2026, 12, 18))) - 1
+        assert r["ret_12m"] == pytest.approx(expected, rel=0.02)
+        assert r["vol_12m"] == pytest.approx(0.0, abs=1e-6) and r["max_dd_36m"] == pytest.approx(
+            0.0, abs=1e-9
+        )
+        item = load_item("FI:11111111000111", store)
+        assert item.label == "FUNDO TESTE RF" and not item.is_rate and len(item.close) > 1000
+
+
+def test_funds_filter_and_page(qtbot: QtBot, tmp_path: Path) -> None:
+    from polinvest.gui.funds import FundsPage, filter_funds
+    from polinvest.gui.info_dock import describe_fund
+
+    db = tmp_path / "f.duckdb"
+    with DataStore(db) as store:
+        _seed_store(store)
+        store.compute_fund_stats()
+        table = store.funds_table()
+    assert len(filter_funds(table, "gestora x")) == 1
+    assert len(filter_funds(table, "11111111")) == 1
+    assert len(filter_funds(table, min_pl=1e9)) == 0
+    page = FundsPage(db)
+    qtbot.addWidget(page)
+    added: list[str] = []
+    page.add_to_chart.connect(added.append)
+    page.ensure_loaded()
+    qtbot.waitUntil(lambda: page.model.rowCount() == 1, timeout=3000)
+    page._clicked(page.model.index(0, 0))  # coluna +
+    assert added == ["FI:11111111000111"]
+    page.set_active({"FI:11111111000111"})
+    assert page.model.data(page.model.index(0, 0)) == "−"
+    html = describe_fund("11111111000111", db)
+    assert "FUNDO TESTE RF" in html and "GESTORA X" in html and "0,50 % a.a." in html
+
+
+def test_months_between() -> None:
+    assert cvm.months_between(date(2025, 11, 5), date(2026, 2, 1)) == [
+        (2025, 11),
+        (2025, 12),
+        (2026, 1),
+        (2026, 2),
+    ]
+    assert cvm.daily_url(2019).endswith("HIST/inf_diario_fi_2019.zip")
+    assert cvm.daily_url(2026, 3).endswith("DADOS/inf_diario_fi_202603.zip")
+    _ = timedelta
