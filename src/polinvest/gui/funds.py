@@ -51,6 +51,7 @@ from polinvest.market.fund_rating import (
     BY_CODE,
     CLASSES,
     LIQUIDITY,
+    MIN_PEERS,
     RISK_LEVELS,
     SHORT,
     WEIGHTS,
@@ -722,6 +723,21 @@ class FundsPage(QWidget):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.selectionModel().currentRowChanged.connect(self._row_changed)
+        self.peer_bar = QFrame()
+        self.peer_bar.setObjectName("peerBar")
+        self.peer_bar.setStyleSheet("#peerBar { background:#1f2a3a; border-radius:4px; }")
+        pb = QHBoxLayout(self.peer_bar)
+        pb.setContentsMargins(8, 4, 8, 4)
+        self.peer_label = QLabel("")
+        self.peer_label.setWordWrap(True)
+        pb.addWidget(self.peer_label, 1)
+        back = QPushButton("Voltar à lista")
+        back.setToolTip("Sai da lista de pares e volta aos filtros")
+        back.clicked.connect(self.exit_peers)
+        pb.addWidget(back)
+        self.peer_bar.hide()
+        lay.addWidget(self.peer_bar)
+        self.peer_of: str | None = None
         lay.addWidget(self.table, 1)
         note = QLabel(
             "Fonte: CVM (informe diário, cadastro e lâminas). Retornos pela cota, já líquidos de taxas e sem "
@@ -795,6 +811,9 @@ class FundsPage(QWidget):
         if self.all.empty:
             self.model.set_frame(self.all)
             return
+        if self.peer_of is not None:
+            self._show_peers()
+            return
         classe = self.classe.currentText() if self.classe.currentIndex() > 0 else ""
         df = filter_funds(
             self.all, self.search.text(), classe, self.publico.currentText(),
@@ -810,13 +829,63 @@ class FundsPage(QWidget):
             f"{len(df):,} fundos{more} · cotas até {last:%d/%m/%Y}".replace(",", ".")
         )
 
+    # pares usados na nota ---------------------------------------------------------------------
+    def peers_of(self, fund_id: str) -> pd.DataFrame:
+        """Os fundos com que este foi comparado: mesmo tipo efetivo e com 12 meses de cota
+        (mesmo critério de fund_rating.rate), do melhor para o pior."""
+        hit = self.all[self.all["fund_id"] == fund_id]
+        if hit.empty:
+            return hit
+        tipo = hit.iloc[0]["tipo"]
+        df = self.all
+        peers = df[(df["tipo"] == tipo) & df["ret_12m"].notna() & df["vol_12m"].notna()]
+        return peers.sort_values("score", ascending=False, na_position="last", kind="stable")
+
+    def show_peers(self, fund_id: str) -> None:
+        self.peer_of = fund_id
+        self._show_peers()
+
+    def _show_peers(self) -> None:
+        fid = self.peer_of
+        assert fid is not None
+        peers = self.peers_of(fid)
+        if peers.empty:
+            self.exit_peers()
+            return
+        self.model.set_frame(peers)
+        self._reselect(fid)
+        row = peers[peers["fund_id"] == fid]
+        name = short_name(str(row.iloc[0]["name"])) if not row.empty else fid
+        tipo = str(peers.iloc[0]["tipo"])
+        n = len(peers)
+        if not row.empty and pd.notna(row.iloc[0]["stars"]):
+            pos = int(peers.index.get_loc(row.index[0])) + 1
+            where = f"está em <b>{pos}º de {n}</b> ({star_text(row.iloc[0]['stars'])})"
+        else:
+            where = f"não recebeu nota ({n} pares; mínimo {MIN_PEERS} e 12 meses de cota)"
+        self.peer_label.setText(
+            f"Pares de <b>{html.escape(name)}</b>: {n} fundos <b>{tipo}</b> com 12 meses de cota, "
+            f"do melhor para o pior. Ele {where}. Os filtros ficam desligados nesta lista."
+        )
+        self.peer_bar.show()
+        self.status.setText(f"{n:,} pares".replace(",", "."))
+
+    def exit_peers(self) -> None:
+        keep = self.peer_of
+        self.peer_of = None
+        self.peer_bar.hide()
+        self.apply_filters()
+        self._reselect(keep)
+
     def _reselect(self, fund_id: str | None) -> None:
         """Depois de filtrar, mantém o fundo selecionado (se ainda está na lista)."""
         if not fund_id:
             return
         hits = self.model.df.index[self.model.df["fund_id"] == fund_id]
         if len(hits):
-            self.table.selectRow(int(hits[0]))
+            row = int(hits[0])
+            self.table.selectRow(row)
+            self.table.scrollTo(self.model.index(row, 1), QTableView.ScrollHint.PositionAtCenter)
 
     def set_active(self, keys: set[str]) -> None:
         self.model.active = {k.removeprefix(FUND_PREFIX) for k in keys if k.startswith(FUND_PREFIX)}
@@ -852,6 +921,12 @@ class FundsPage(QWidget):
         menu = QMenu(self)
         title = menu.addAction(short_name(str(row["name"]))[:60])
         title.setEnabled(False)
+        tipo = row.get("tipo")
+        peers_act = menu.addAction(f"Ver pares (fundos {tipo} comparados na nota)")
+        peers_act.triggered.connect(lambda _c=False: self.show_peers(fid))
+        if index.column() == next(i for i, c in enumerate(COLUMNS) if c[0] == "stars"):
+            menu.setActiveAction(peers_act)  # clicou nas estrelas: "Ver pares" já destacado
+        menu.addSeparator()
         options: dict[str, list[tuple[str, str]]] = {
             "tipo": [(c.code, f"{c.code} · {c.name}") for c in CLASSES],
             "risco": [(str(n), f"{n} · {name}") for n, name in RISK_LEVELS.items()],

@@ -331,3 +331,33 @@ def test_stars_tooltip_accepts_pandas_int() -> None:
                         "ret_12m": [0.14], "p_ret_12m": [0.82]}).iloc[0]  # fmt: skip
     tip = stars_tooltip(row)
     assert "★★★★☆" in tip and "1205" in tip and "Sem nota" not in tip
+
+
+def test_view_peers_lists_the_comparison_group(qtbot: QtBot) -> None:
+    from polinvest.gui.funds import FundsPage
+
+    n = 12
+    df = pd.DataFrame({
+        "fund_id": [f"{i:014d}" for i in range(n)] + ["99999999000199", "88888888000188"],
+        "name": [f"FUNDO DI {i}" for i in range(n)] + ["FUNDO ACOES", "FUNDO DI NOVO"],
+        "gestor": "X", "classe": "", "benchmark": "", "publico": "Público Geral", "pl": 1e9, "has_lamina": True,
+        "tipo": ["RF-DI"] * n + ["RV", "RF-DI"], "risco": 1, "liquidez": "Diária (até D+1)", "liq_dias": 0.0,
+        "ret_12m": [0.10 + i / 1000 for i in range(n)] + [0.2, None],  # o último não tem 12 meses
+        "vol_12m": [0.002] * n + [0.2, None], "score": [i / n for i in range(n)] + [0.5, None],
+        "stars": pd.array([1 + i * 4 // (n - 1) for i in range(n)] + [3, None], dtype="Int64"),
+        "first_date": date(2020, 1, 2), "last_date": date(2026, 12, 18), "ret_36m_aa": None, "ret_60m_aa": None,
+        "max_dd_36m": 0.0, "taxa_adm": None, "holders": 10,
+    })  # fmt: skip
+    page = FundsPage(loader=lambda: df)
+    qtbot.addWidget(page)
+    page.ensure_loaded()
+    qtbot.waitUntil(lambda: page.model.rowCount() == 14, timeout=3000)
+    page.show_peers("00000000000005")
+    assert page.model.rowCount() == n  # só RF-DI com 12 meses: sem o de ações nem o novo
+    assert page.model.df.iloc[0]["fund_id"] == f"{n - 1:014d}"  # do melhor para o pior
+    assert page.peer_bar.isVisibleTo(page) and "7º de 12" in page.peer_label.text()
+    page.search.setText("acoes")  # filtros não mexem na lista de pares
+    assert page.model.rowCount() == n
+    page.search.setText("")
+    page.exit_peers()
+    assert page.model.rowCount() == 14 and not page.peer_bar.isVisibleTo(page)
