@@ -47,9 +47,11 @@ from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, theme, workers
 from polinvest.gui.flow import FlowLayout
+from polinvest.market.fund_portfolio import CREDIT_SHORT
 from polinvest.market.fund_rating import (
     BY_CODE,
     CLASSES,
+    CREDIT,
     LIQUIDITY,
     MIN_PEERS,
     RISK_LEVELS,
@@ -59,6 +61,15 @@ from polinvest.market.fund_rating import (
 )
 from polinvest.market.items import FUND_PREFIX
 
+CREDIT_HINT = {
+    "Soberano": "Renda fixa quase toda em títulos públicos e compromissadas lastreadas neles.",
+    "Bancário": "Parte relevante em CDB, LF e DPGE de bancos; pouco crédito de empresas.",
+    "Misto": "Entre 10% e 50% da renda fixa em crédito privado (debêntures, CRI/CRA, FIDC).",
+    "Crédito privado": "Metade ou mais da renda fixa em crédito privado.",
+    "Não informado": "Sem carteira aberta na CVM e sem classificação ANBIMA de crédito, "
+                     "ou com pouca renda fixa.",
+}  # fmt: skip
+
 Index = QModelIndex | QPersistentModelIndex
 
 # (coluna do DataFrame, título, formato, dica)
@@ -67,6 +78,13 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ("name", "Fundo", "text", "Nome na CVM"),
     ("stars", "Nota", "stars", "1 a 5 estrelas comparando com os fundos do mesmo tipo efetivo"),
     ("tipo", "Tipo", "tipo", "Tipo efetivo (o que o fundo faz na prática). Clique direito ajusta."),
+    (
+        "credito",
+        "Crédito",
+        "credit",
+        "Risco de crédito pela carteira da CVM: SOB soberano (títulos públicos), "
+        "BAN bancos, MIX misto, CP crédito privado. Clique direito ajusta.",
+    ),
     (
         "risco",
         "Risco",
@@ -133,6 +151,7 @@ def liquidity_text(row: pd.Series) -> str:
 
 
 AXIS_NAMES = {"tipo": "Tipo efetivo", "risco": "Risco efetivo", "liquidez": "Liquidez efetiva",
+              "credito": "Crédito efetivo",
               "dados": "Dados da cota"}  # fmt: skip
 
 
@@ -178,7 +197,7 @@ def stars_tooltip(row: pd.Series) -> str:
         )
         return f"Sem nota: {html.escape(why)}"
     lines = [
-        f"<b>{star_text(stars)}</b> entre {int(row.get('peers') or 0)} fundos {html.escape(str(row.get('tipo')))}"
+        f"<b>{star_text(stars)}</b> entre {int(row.get('peers') or 0)} fundos {html.escape(str(row.get('grupo') or row.get('tipo')))}"
     ]
     for label, (col, _hi, w) in WEIGHTS.items():
         p = row.get("p_" + col)
@@ -258,6 +277,9 @@ class FundsModel(QAbstractTableModel):
                 return "⚠ dados"
             if kind == "liq":
                 return liquidity_text(row) + (" ✎" if row.get("liquidez_manual") else "")
+            if kind == "credit":
+                mark = " ✎" if row.get("credito_manual") else ""
+                return CREDIT_SHORT.get(str(v), "—") + mark
             if kind in ("tipo", "risk"):
                 mark = " ✎" if row.get(f"{col}_manual") else ""
                 return ("" if v is None or v != v else _fmt(kind, v)) + mark
@@ -274,6 +296,7 @@ class FundsModel(QAbstractTableModel):
             "risk",
             "liq",
             "stars",
+            "credit",
         ):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ForegroundRole and kind == "stars":
@@ -293,7 +316,7 @@ class FundsModel(QAbstractTableModel):
                     f"<br>Gestor: {html.escape(str(row.get('gestor') or '—'))}"
                     f"<br><i>Duplo clique copia o nome</i>"
                 )
-            if kind in ("tipo", "risk", "liq"):
+            if kind in ("tipo", "risk", "liq", "credit"):
                 return axis_tooltip(row, col)
             if kind == "stars":
                 return stars_tooltip(row)
@@ -378,6 +401,7 @@ def search_mask(df: pd.DataFrame, text: str) -> pd.Series:
 # Dentro do grupo, OU; entre grupos, E.
 QUICK_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ("Tipo", [(f"{c.code} · {SHORT[c.code]}", f"{c.name}. {c.hint}") for c in CLASSES]),
+    ("Crédito", [(f"{CREDIT_SHORT[c]} · {c}", CREDIT_HINT[c]) for c in CREDIT]),
     ("Risco", [(f"{n} · {name}", "Pela oscilação real da cota: volatilidade em 12 meses e pior queda em 3 anos.")
                for n, name in RISK_LEVELS.items()]),
     ("Liquidez", [(liq, "Prazo do pedido de resgate até o dinheiro na conta (extrato/lâmina CVM).")
@@ -417,6 +441,9 @@ def quick_tags(df: pd.DataFrame) -> pd.DataFrame:
     tipo = df.get("tipo", pd.Series("", index=df.index)).fillna("")
     for c in CLASSES:
         tags[f"{c.code} · {SHORT[c.code]}"] = tipo == c.code
+    cred = df.get("credito", pd.Series("", index=df.index)).fillna("")
+    for cr in CREDIT:
+        tags[f"{CREDIT_SHORT[cr]} · {cr}"] = cred == cr
     risco = pd.to_numeric(df.get("risco", pd.Series(index=df.index, dtype=float)), errors="coerce")
     for n, name in RISK_LEVELS.items():
         tags[f"{n} · {name}"] = risco == n
@@ -749,7 +776,15 @@ class FundsPage(QWidget):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        widths = {"stars": 66, "tipo": 62, "risco": 40, "liquidez": 58, "pl": 72, "taxa_adm": 50}
+        widths = {
+            "stars": 66,
+            "tipo": 62,
+            "credito": 50,
+            "risco": 40,
+            "liquidez": 58,
+            "pl": 72,
+            "taxa_adm": 50,
+        }
         for i, (col, *_rest) in enumerate(COLUMNS[2:], start=2):
             self.table.setColumnWidth(i, widths.get(col, 58))
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -934,9 +969,15 @@ class FundsPage(QWidget):
         hit = self.all[self.all["fund_id"] == fund_id]
         if hit.empty:
             return hit
-        tipo = hit.iloc[0]["tipo"]
+        key = "grupo" if "grupo" in self.all else "tipo"
+        grupo = hit.iloc[0][key]
         df = self.all
-        peers = df[(df["tipo"] == tipo) & df["ret_12m"].notna() & df["vol_12m"].notna()]
+        ok = df["ret_12m"].notna() & df["vol_12m"].notna()
+        if "suspeito" in df:
+            ok &= ~df["suspeito"].fillna(False).astype(bool)
+        peers = df[(df[key] == grupo) & ok]
+        if not (peers["fund_id"] == fund_id).any():
+            peers = pd.concat([hit, peers])  # o próprio fundo (sem nota) aparece no topo
         return peers.sort_values("score", ascending=False, na_position="last", kind="stable")
 
     def show_peers(self, fund_id: str) -> None:
@@ -956,7 +997,7 @@ class FundsPage(QWidget):
         self.table.scrollToTop()
         row = peers[peers["fund_id"] == fid]
         name = short_name(str(row.iloc[0]["name"])) if not row.empty else fid
-        tipo = str(peers.iloc[0]["tipo"])
+        tipo = str(peers.iloc[0].get("grupo") or peers.iloc[0]["tipo"])
         n = len(peers)
         if not row.empty and pd.notna(row.iloc[0]["stars"]):
             pos = int(peers.index.get_loc(row.index[0])) + 1
@@ -1023,7 +1064,7 @@ class FundsPage(QWidget):
         menu = QMenu(self)
         title = menu.addAction(short_name(str(row["name"]))[:60])
         title.setEnabled(False)
-        tipo = row.get("tipo")
+        tipo = row.get("grupo") or row.get("tipo")
         peers_act = menu.addAction(f"Ver pares (fundos {tipo} comparados na nota)")
         peers_act.triggered.connect(lambda _c=False: self.show_peers(fid))
         if index.column() == next(i for i, c in enumerate(COLUMNS) if c[0] == "stars"):
@@ -1033,6 +1074,7 @@ class FundsPage(QWidget):
             "tipo": [(c.code, f"{c.code} · {c.name}") for c in CLASSES],
             "risco": [(str(n), f"{n} · {name}") for n, name in RISK_LEVELS.items()],
             "liquidez": [(liq, liq) for liq in LIQUIDITY],
+            "credito": [(c, c) for c in CREDIT],
         }
         for field, choices in options.items():
             sub = menu.addMenu(AXIS_NAMES[field])

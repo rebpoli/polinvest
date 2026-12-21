@@ -111,8 +111,9 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
     try:
         with DataStore(db_path, wait_seconds=1.0) as store:
             info = store.fund_info(fund_id)
+            holdings = store.fund_holdings(fund_id)
     except Exception:
-        info = {}
+        info, holdings = {}, []
     e = html.escape
 
     def g(k: str) -> Any:
@@ -192,6 +193,7 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
                 f"{g('rating.risco')} · {RISK_LEVELS.get(int(g('rating.risco') or 0), '')}",
             ),
             ("liquidez", "Liquidez", str(g("rating.liquidez") or "—")),
+            ("credito", "Crédito", str(g("rating.credito") or "—")),
         ):
             manual = " ✎ ajustado à mão" if g(f"rating.{field}_manual") else ""
             why = e(str(g(f"rating.{field}_why") or ""))
@@ -211,7 +213,7 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
                 if pv is not None:
                     detail.append(f"{crit}: melhor que {float(pv) * 100:.0f}%")
             nota = (f"<b style='color:#e3b341'>{star_text(stars)}</b> entre {int(g('rating.peers') or 0)} fundos "
-                    f"{e(str(g('rating.tipo')))}<br><span style='color:#8b949e'>{e('; '.join(detail))}</span>")  # fmt: skip
+                    f"{e(str(g('rating.grupo') or g('rating.tipo')))}<br><span style='color:#8b949e'>{e('; '.join(detail))}</span>")  # fmt: skip
         else:
             nota = "<span style='color:#8b949e'>sem nota (menos de 12 meses de cota ou poucos pares)</span>"
         rows.append(
@@ -233,6 +235,31 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
     ])  # fmt: skip
     aplic = g("lamina.aplic_min") if g("lamina.aplic_min") is not None else g("extrato.aplic_min")
     carencia = g("extrato.carencia")
+    if g("portfolio.date"):
+        from polinvest.data.sources.cvm import CDA_BUCKETS
+
+        bars = []
+        for code, name in CDA_BUCKETS.items():
+            w = float(g(f"portfolio.{code}") or 0.0)
+            if w >= 0.005:
+                bars.append(
+                    f"<tr><td style='padding-right:8px'>{e(name)}</td><td style='text-align:right'>"
+                    f"{fmt.num(w * 100, 0)}%</td><td><div style='background:#58a6ff;height:8px;"
+                    f"width:{max(2, int(w * 120))}px'></div></td></tr>"
+                )
+        top = "".join(
+            f"<tr><td style='padding-right:8px'>{e(label[:48])}</td>"
+            f"<td style='text-align:right'>{fmt.num(w * 100, 1)}%</td></tr>"
+            for label, _b, w in holdings[:8]
+        )
+        levels = int(g("portfolio.levels") or 0)
+        via = f"; aberta através de {levels} nível(is) de fundos investidos" if levels else ""
+        parts.append(
+            f"<h4>Carteira (CVM, {g('portfolio.date'):%m/%Y})</h4><table>{''.join(bars)}</table>"
+            f"<p style='color:#8b949e'>Composição e Diversificação das Aplicações{via}.</p>"
+            + (f"<b>Maiores posições</b><table>{top}</table>" if top else "")
+        )
+
     table("Custos e regras (CVM)", [
         ("Taxa de administração", f"{fmt.num(float(taxa), 2)} % a.a. ({taxa_src})" if isinstance(taxa, (int, float)) else "não informada nos arquivos abertos"),
         ("Taxa de performance", str(g("lamina.taxa_perf") or g("extrato.taxa_perf") or g("registry.taxa_perf") or "—")),

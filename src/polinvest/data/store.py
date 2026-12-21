@@ -128,6 +128,14 @@ CREATE TABLE IF NOT EXISTS fund_stats (    -- recalculada a cada atualização (
     max_dd_36m DOUBLE, cdi_12m DOUBLE, pct_cdi_12m DOUBLE, vol_robust DOUBLE, vol_quiet DOUBLE, has_spike BOOLEAN, frac_flat DOUBLE,
     max_jump DOUBLE, max_jump_date DATE, max_gap_days INTEGER
 );
+CREATE TABLE IF NOT EXISTS fund_portfolio (  -- carteira (CDA CVM), já aberta através de fundos investidos
+    fund_id VARCHAR PRIMARY KEY, date DATE, levels INTEGER, SOB DOUBLE, BAN DOUBLE, CRED DOUBLE,
+    ACOES DOUBLE, EXT DOUBLE, CAIXA DOUBLE, FUNDO DOUBLE, CONF DOUBLE, OUTRO DOUBLE,
+    credito VARCHAR, credito_why VARCHAR
+);
+CREATE TABLE IF NOT EXISTS fund_holdings (   -- maiores posições de cada fundo (após abrir fundos investidos)
+    fund_id VARCHAR, rank INTEGER, label VARCHAR, bucket VARCHAR, weight DOUBLE
+);
 CREATE TABLE IF NOT EXISTS fund_extrato (  -- extrato anual CVM: regras do fundo (o mais recente)
     fund_id VARCHAR PRIMARY KEY, date DATE, condominio VARCHAR, dias_resgate DOUBLE,
     dias_conversao DOUBLE, carencia DOUBLE, tipo_dia VARCHAR, taxa_adm DOUBLE, taxa_perf VARCHAR,
@@ -612,7 +620,7 @@ class DataStore:
     def fund_info(self, fund_id: str) -> dict[str, object]:
         """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
         out: dict[str, object] = {}
-        tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato"]
+        tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato", "fund_portfolio"]
         if self._run(
             "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
         )[0][0]:
@@ -629,6 +637,32 @@ class DataStore:
                 for c, v in zip(cols, row, strict=True):
                     out[f"{table.removeprefix('fund_')}.{c}"] = v
         return out
+
+    def replace_fund_portfolio(self, summary: pd.DataFrame, top: pd.DataFrame) -> None:
+        """Troca as carteiras resumidas (recalculadas a partir dos últimos meses da CDA)."""
+        self.con.register("incoming_pf", summary)
+        self.con.register("incoming_top", top)
+        try:
+            self._run("DELETE FROM fund_portfolio")
+            self._run(
+                "INSERT INTO fund_portfolio SELECT fund_id, date, levels, SOB, BAN, CRED, ACOES, EXT, "
+                "CAIXA, FUNDO, CONF, OUTRO, credito, credito_why FROM incoming_pf"
+            )
+            self._run("DELETE FROM fund_holdings")
+            self._run(
+                "INSERT INTO fund_holdings SELECT fund_id, rank, label, bucket, weight FROM incoming_top"
+            )
+        finally:
+            self.con.unregister("incoming_pf")
+            self.con.unregister("incoming_top")
+
+    def fund_holdings(self, fund_id: str) -> list[tuple[str, str, float]]:
+        """Maiores posições (rótulo, grupo, peso) do fundo; subclasse usa a carteira da classe."""
+        rows = self._run(
+            "SELECT label, bucket, weight FROM fund_holdings WHERE fund_id = ? ORDER BY rank",
+            [fund_id.split("-")[0]],
+        )
+        return [(str(a), str(b), float(str(c))) for a, b, c in rows]
 
     def upsert_fund_extrato(self, frame: pd.DataFrame) -> None:
         """Mantém o extrato mais recente de cada fundo."""
@@ -668,6 +702,7 @@ class DataStore:
                    e.carencia, l.dias_cotizacao + coalesce(l.dias_pagamento, 0) AS lam_dias,
                    s.ret_12m, s.cdi_12m, s.ret_36m_aa, s.ret_60m_aa, s.vol_12m, s.max_dd_36m,
                    s.vol_robust, s.vol_quiet, s.has_spike, s.frac_flat, s.max_jump, s.max_jump_date, s.max_gap_days,
+                   p.credito AS cart_credito, p.credito_why AS cart_credito_why, p.date AS cart_date,
                    s.first_date, s.last_date, l.fund_id IS NOT NULL AS has_lamina, coalesce(r.kind, '') AS kind
             FROM fund_stats s
             LEFT JOIN (
@@ -676,6 +711,7 @@ class DataStore:
             ) r ON r.fund_id = split_part(s.fund_id, '-', 1)   -- subclasse herda o cadastro da classe
             LEFT JOIN fund_lamina l ON l.fund_id IN (s.fund_id, split_part(s.fund_id, '-', 1))
             LEFT JOIN fund_extrato e ON e.fund_id = split_part(s.fund_id, '-', 1)
+            LEFT JOIN fund_portfolio p ON p.fund_id = split_part(s.fund_id, '-', 1)
             WHERE coalesce(r.exclusivo, false) = false OR prev
             ORDER BY s.pl DESC NULLS LAST
             """,
@@ -727,7 +763,7 @@ class DataStore:
         if "frac_flat" not in self._columns("fund_stats"):  # base de versão anterior
             self.compute_fund_stats()
             self._run("DROP TABLE IF EXISTS fund_rating")
-        if self._columns("fund_rating") and "suspeito" not in self._columns("fund_rating"):
+        if self._columns("fund_rating") and "grupo" not in self._columns("fund_rating"):
             self._run("DROP TABLE fund_rating")
         base = self._funds_base()
         if base.empty:

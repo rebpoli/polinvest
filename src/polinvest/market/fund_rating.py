@@ -305,7 +305,41 @@ def guess_liquidity(
 
 
 # --- montagem ---------------------------------------------------------------------------------
-FIELDS = ("tipo", "risco", "liquidez")
+FIELDS = ("tipo", "risco", "liquidez", "credito")
+CREDIT = ["Soberano", "Bancário", "Misto", "Crédito privado", "Não informado"]
+ANBIMA_CREDIT = [
+    ("Soberano", "Soberano"),
+    ("Grau de Inv", "Misto"),
+    ("Crédito Liv", "Crédito privado"),
+]
+
+
+def guess_credit(cart: object, cart_why: object, cart_date: object, classe: str) -> tuple[str, str]:
+    """Eixo Crédito: pela carteira da CVM (CDA) quando houver; senão pela classificação ANBIMA."""
+    if isinstance(cart, str) and cart and cart != "Não informado":
+        when = f" (carteira CVM {cart_date:%m/%Y})" if hasattr(cart_date, "strftime") else ""
+        return cart, f"{cart_why}{when}"
+    for key, value in ANBIMA_CREDIT:
+        if key.lower() in (classe or "").lower():
+            return value, f"classificação ANBIMA: {classe}"
+    if isinstance(cart_why, str) and cart_why:
+        return "Não informado", cart_why
+    return (
+        "Não informado",
+        "sem carteira na CVM nos últimos meses nem classificação ANBIMA de crédito",
+    )
+
+
+def peer_group(tipo: pd.Series, credito: pd.Series, eligible: pd.Series) -> pd.Series:
+    """Grupo de comparação: renda fixa compara dentro do mesmo tipo **e** crédito (um RF-DI
+    soberano não concorre com um RF-DI de crédito privado), se o grupo tiver pares suficientes."""
+    fine = tipo.where(
+        ~tipo.str.startswith("RF") | (credito == "Não informado"), tipo + " · " + credito
+    )
+    size = fine[eligible].value_counts()
+    small = fine.map(size).fillna(0) < MIN_PEERS
+    return fine.where(~small, tipo)
+
 
 # --- Dados suspeitos --------------------------------------------------------------------------
 # A CVM publica o que o administrador envia: há cotas com saltos (erro de digitação, troca de
@@ -405,5 +439,20 @@ def build(df: pd.DataFrame, overrides: dict[tuple[str, str], str]) -> pd.DataFra
     ]
     for field in FIELDS:
         out[f"{field}_manual"] = [(f, field) in overrides for f in df["fund_id"]]
-    rated = rate(df.assign(classe_ef=out["tipo"]), exclude=out["suspeito"])
+    cols = {
+        c: df.get(c, pd.Series(None, index=df.index, dtype=object))
+        for c in ("cart_credito", "cart_credito_why", "cart_date")
+    }
+    cred = [guess_credit(a, b, c, k) for a, b, c, k in zip(cols["cart_credito"], cols["cart_credito_why"],
+            cols["cart_date"], df["classe"].fillna(""), strict=True)]  # fmt: skip
+    out["credito_auto"] = [c[0] for c in cred]
+    out["credito_why"] = [c[1] for c in cred]
+    out["credito"] = [
+        overrides.get((f, "credito"), a)
+        for f, a in zip(df["fund_id"], out["credito_auto"], strict=True)
+    ]
+    out["credito_manual"] = [(f, "credito") in overrides for f in df["fund_id"]]
+    eligible = df["ret_12m"].notna() & df["vol_12m"].notna() & ~out["suspeito"]
+    out["grupo"] = peer_group(out["tipo"], out["credito"], eligible)
+    rated = rate(df.assign(classe_ef=out["grupo"]), exclude=out["suspeito"])
     return out.join(rated)

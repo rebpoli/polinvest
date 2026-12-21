@@ -295,3 +295,133 @@ def parse_extrato(content: bytes) -> pd.DataFrame:
     })  # fmt: skip
     out = out[(out["fund_id"].str.len() > 0) & out["date"].notna()]
     return out.sort_values("date").drop_duplicates("fund_id", keep="last").reset_index(drop=True)
+
+
+# --- Carteira (CDA: Composição e Diversificação das Aplicações; mensal, todos os fundos) --------
+# Um zip por mês com 8 blocos (BLC_1..8) + posições confidenciais + PL. Cada linha é um ativo
+# da carteira com valor de mercado. A leitura é 100% determinística: o tipo do ativo vem do
+# bloco e do campo TP_APLIC, sem interpretação de texto livre.
+def cda_url(year: int, month: int) -> str:
+    return f"{BASE}DOC/CDA/DADOS/cda_fi_{year}{month:02d}.zip"
+
+
+# grupos de exposição (ordem de exibição)
+CDA_BUCKETS = {
+    "SOB": "Títulos públicos e compromissadas",
+    "BAN": "Bancos (CDB, LF, DPGE)",
+    "CRED": "Crédito privado (debêntures, CRI/CRA, FIDC)",
+    "ACOES": "Ações e BDRs",
+    "EXT": "Exterior",
+    "CAIXA": "Caixa",
+    "FUNDO": "Outros fundos (sem carteira aberta)",
+    "CONF": "Posições confidenciais",
+    "OUTRO": "Outros",
+}
+_PRIVATE_FUND = r"DIREITOS CREDIT|\bFIDC\b|\bCRI\b|\bCRA\b|INFRA|DEB[EÊ]NTURE|CR[EÉ]DITO PRIVADO"
+_TPF_SHORT = {
+    "LETRAS FINANCEIRAS DO TESOURO": "LFT", "LETRAS DO TESOURO NACIONAL": "LTN",
+    "NOTAS DO TESOURO NACIONAL - SERIE B": "NTN-B", "NOTAS DO TESOURO NACIONAL - SERIE F": "NTN-F",
+    "NOTAS DO TESOURO NACIONAL - SERIE C": "NTN-C", "NOTAS DO TESOURO NACIONAL - SERIE B PRINCIPAL": "NTN-B Principal",
+}  # fmt: skip
+
+
+def _bucket(block: int, aplic: str, ativo: str) -> str | None:
+    """Grupo de exposição de uma posição (None = não entra: derivativos, a pagar/receber...)."""
+    a = aplic.lower()
+    if "compromissada" in a:
+        return "SOB" if "públic" in ativo.lower() or not ativo else "CRED"
+    if "títulos públicos" in a:
+        return "SOB"
+    if block == 2 or "cotas de fundo" in a:
+        return "FUNDO"
+    if block == 5 or "depósitos a prazo" in a:
+        return "BAN"
+    if block == 6 or a.startswith("debêntures") or "crédito privado" in a or "agronegócio" in a:
+        return "CRED"
+    if "valores mobiliários" in a and "oferta" in a:
+        return "CRED"
+    if block == 7 or "exterior" in a:
+        return "EXT"
+    if a.startswith("ações") or "depository" in a or "recibo de depósito" in a:
+        return "ACOES"
+    if "disponibilidades" in a:
+        return "CAIXA"
+    if "outras aplicações" in a:
+        return "OUTRO"
+    return None  # derivativos, termo, empréstimo de ações tomado, valores a pagar/receber, swaps
+
+
+def _label(block: int, row: dict[str, str]) -> str:
+    g = row.get
+    if block == 1:
+        if "ompromissada" in (g("TP_APLIC") or ""):
+            return "Compromissada (títulos públicos)"
+        name = _TPF_SHORT.get(g("TP_TITPUB") or "", g("TP_TITPUB") or "Título público")
+        venc = (g("DT_VENC") or "")[:4]
+        return f"{name} {venc}".strip()
+    if block == 2:
+        return g("NM_FUNDO_CLASSE_SUBCLASSE_COTA") or "Fundo"
+    if block == 4:
+        return g("CD_ATIVO") or g("DS_ATIVO") or g("TP_ATIVO") or "Ativo"
+    if block in (5, 6):
+        return f"{g('TP_ATIVO') or 'Título'} {g('EMISSOR') or ''}".strip()
+    if block == 7:
+        return g("EMISSOR") or g("DS_ATIVO_EXTERIOR") or "Ativo no exterior"
+    return g("DS_ATIVO") or g("TP_APLIC") or "Outros"
+
+
+def parse_cda(content: bytes) -> pd.DataFrame:
+    """Zip mensal da CDA → posições: fund_id, date, bucket, label, child (CNPJ do fundo investido)
+    e value (valor de mercado, R$). Posições de um mesmo ativo são somadas."""
+    frames = []
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        for name in zf.namelist():
+            stem = Path(name).name.upper()
+            if stem.startswith("CDA_FI_BLC_"):
+                block = int(stem.split("_")[3])
+            elif stem.startswith("CDA_FI_CONFID"):
+                block = 0
+            else:
+                continue  # PL e cda_fie (FII/FIDC: outra estrutura)
+            with zf.open(name) as fh:
+                df = pd.read_csv(
+                    fh, sep=";", encoding="latin-1", dtype=str, on_bad_lines="skip",
+                    keep_default_na=False,
+                )  # fmt: skip
+            if df.empty or "CNPJ_FUNDO_CLASSE" not in df:
+                continue
+            value = pd.to_numeric(df["VL_MERC_POS_FINAL"], errors="coerce")
+            records = df.to_dict("records")
+            aplic = df.get("TP_APLIC", pd.Series("", index=df.index))
+            ativo = df.get("TP_ATIVO", pd.Series("", index=df.index))
+            bucket: list[str | None]
+            if block == 0:
+                bucket = [_bucket(0, a, "") or "CONF" for a in aplic]  # o grupo é conhecido
+                label = ["Posição confidencial (" + a + ")" for a in aplic]
+            else:
+                bucket = [_bucket(block, a, t) for a, t in zip(aplic, ativo, strict=True)]
+                label = [_label(block, r) for r in records]
+            child = (
+                _digits(df["CNPJ_FUNDO_CLASSE_COTA"])
+                if "CNPJ_FUNDO_CLASSE_COTA" in df
+                else pd.Series("", index=df.index)
+            )
+            frames.append(pd.DataFrame({
+                "fund_id": _digits(df["CNPJ_FUNDO_CLASSE"]), "date": df["DT_COMPTC"],
+                "bucket": bucket, "label": label, "child": child, "value": value,
+            }))  # fmt: skip
+    if not frames:
+        raise InvalidContent("zip da CDA sem blocos de carteira")
+    out = pd.concat(frames, ignore_index=True)
+    out = out[out["bucket"].notna() & (out["value"] > 0) & (out["fund_id"].str.len() > 0)]
+    # fundo investido sem carteira na CDA (FIDC, FII...): pelo nome, crédito privado ou "outro fundo"
+    fidc = (out["bucket"] == "FUNDO") & out["label"].str.upper().str.contains(_PRIVATE_FUND)
+    out = out.assign(fidc_like=fidc)
+    out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.date
+    return (
+        out.groupby(["fund_id", "date", "bucket", "label", "child", "fidc_like"], as_index=False)[
+            "value"
+        ]
+        .sum()
+        .reset_index(drop=True)
+    )
