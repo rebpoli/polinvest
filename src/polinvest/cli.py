@@ -15,20 +15,22 @@ def _cmd_quotes(args: argparse.Namespace) -> int:
     settings = Settings.load()
     enable_yahoo = args.yahoo or settings.enable_yahoo
     keys = args.keys or settings.panel_keys or DEFAULT_PANEL
-    print(f"{'Indicador':<24} {'Valor':>14} {'Dia':>11}  {'Horário':<17} Fonte")
-    print("-" * 86)
+    print(f"{'Indicador':<30} {'Valor':>14} {'Dia':>11}  {'Horário':<17} Fonte")
+    print("-" * 92)
     for q in fetch_quotes(keys, enable_yahoo=enable_yahoo):
         ind = INDICATORS[q.key]
         if not q.ok:
-            print(f"{q.label:<24} {'—':>14} {'':>11}  {'':<17} {q.note}")
+            print(f"{q.label:<30} {'—':>14} {'':>11}  {'':<17} {q.note}")
             continue
         assert q.value is not None
         value = fmt.num(q.value, ind.decimals) + (ind.unit and f" {ind.unit}")
         change = fmt.change(q.change_pct, q.change_abs, is_rate=ind.unit == "%")
         when = fmt.when(q.timestamp, date_only=ind.provider == "bcb")
-        print(f"{q.label:<24} {value:>14} {change:>11}  {when:<17} {q.source}")
+        print(f"{q.label:<30} {value:>14} {change:>11}  {when:<17} {q.source}")
     if not enable_yahoo:
-        print("\nIBOV, S&P 500 e outros dependem do provedor opcional Yahoo: use --yahoo.")
+        print(
+            "\nEUA, commodities e ETFs americanos dependem do provedor opcional Yahoo: use --yahoo."
+        )
     return 0
 
 
@@ -152,8 +154,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from polinvest.data.store import DataStoreBusy
+
     args = build_parser().parse_args(argv)
-    result: int = args.func(args)
+    try:
+        result: int = args.func(args)
+    except DataStoreBusy as exc:
+        print(f"Erro: {exc}.", file=sys.stderr)
+        return 2
     return result
 
 

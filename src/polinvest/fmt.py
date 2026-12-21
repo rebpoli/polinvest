@@ -21,11 +21,13 @@ def num(value: float, decimals: int = 2) -> str:
 
 
 def signed_pct(value: float, decimals: int = 2) -> str:
+    value = round(value, decimals) + 0.0  # evita "-0,00"
     sign = "+" if value > 0 else ""
     return f"{sign}{num(value, decimals)}%"
 
 
 def signed(value: float, decimals: int = 2) -> str:
+    value = round(value, decimals) + 0.0  # evita "-0,00"
     sign = "+" if value > 0 else ""
     return f"{sign}{num(value, decimals)}"
 

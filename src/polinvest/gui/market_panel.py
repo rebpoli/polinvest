@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -54,9 +55,14 @@ class QuoteRow(QFrame):
         super().__init__(parent)
         self.setObjectName("quoteRow")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Clique para abrir o gráfico completo")
         self.key = key
         ind = INDICATORS[key]
+        action = "a curva de juros" if ind.provider == "di1c" else "o gráfico completo"
+        self.setToolTip(
+            icons.tip(
+                ind.label, ind.tip or f"Fonte: {ind.provider}", f"Clique para abrir {action}."
+            )
+        )
         grid = QGridLayout(self)
         grid.setContentsMargins(10, 6, 10, 6)
         grid.setHorizontalSpacing(8)
@@ -125,11 +131,60 @@ class QuoteRow(QFrame):
         self.last_ok = q
 
 
+class GroupHeader(QFrame):
+    """Cabeçalho de grupo recolhível ("▾ Juros Brasil")."""
+
+    toggled = Signal(bool)
+    curve_requested = Signal()
+
+    def __init__(
+        self, title: str, *, curve_button: bool = False, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("groupHeader")
+        self.title = title
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 6, 8, 2)
+        self.button = QToolButton()
+        self.button.setObjectName("groupButton")
+        self.button.setCheckable(True)
+        self.button.setChecked(True)
+        self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.button.setArrowType(Qt.ArrowType.DownArrow)
+        self.button.setText(title)
+        self.button.setToolTip(icons.tip(title, "Clique para recolher ou expandir o grupo."))
+        self.button.toggled.connect(self._on_toggle)
+        lay.addWidget(self.button)
+        lay.addStretch(1)
+        if curve_button:
+            curve = QPushButton("Curva")
+            curve.setObjectName("periodButton")
+            icons.decorate(
+                curve, "chart", "Curva de juros",
+                "Abre a curva de DI futuro da B3 (todos os vencimentos, hoje e no ajuste anterior) "
+                "com as curvas do Tesouro Direto prefixado e IPCA+, hoje e no passado.",
+            )  # fmt: skip
+            curve.clicked.connect(self.curve_requested.emit)
+            lay.addWidget(curve)
+
+    def _on_toggle(self, shown: bool) -> None:
+        self.button.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
+        self.toggled.emit(shown)
+
+    @property
+    def expanded(self) -> bool:
+        return self.button.isChecked()
+
+    def set_expanded(self, shown: bool) -> None:
+        self.button.setChecked(shown)
+
+
 class MarketPanel(QFrame):
     """Lista de indicadores do dia, atualizada em segundo plano."""
 
     yahoo_toggled = Signal(bool)
     open_chart = Signal(str)
+    open_curve = Signal()
 
     def __init__(
         self,
@@ -182,25 +237,38 @@ class MarketPanel(QFrame):
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(0)
         self.rows: dict[str, QuoteRow] = {}
+        self.headers: dict[str, GroupHeader] = {}
+        self._group_rows: dict[str, list[QuoteRow]] = {}
         for k in self._keys:
+            group = INDICATORS[k].group or "Outros"
+            if group not in self.headers:
+                gheader = GroupHeader(group, curve_button=group == "Juros Brasil")
+                gheader.toggled.connect(lambda shown, g=group: self._show_group(g, shown))
+                gheader.curve_requested.connect(self.open_curve.emit)
+                self.headers[group] = gheader
+                self._group_rows[group] = []
+                rows.addWidget(gheader)
             row = QuoteRow(k)
-            row.clicked.connect(self.open_chart.emit)
+            row.clicked.connect(self._row_clicked)
             self.rows[k] = row
+            self._group_rows[group].append(row)
             rows.addWidget(row)
+        self._apply_default_collapse(enable_yahoo)
         rows.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
         self.yahoo_box = QCheckBox(
-            "Ativar provedor opcional Yahoo\n(IBOV, S&&P 500, futuros; uso pessoal)"
+            "Ativar provedor opcional Yahoo\n(EUA, commodities, ETFs americanos; uso pessoal)"
         )
         self.yahoo_box.setToolTip(
             icons.tip(
                 "Provedor opcional Yahoo",
-                "Habilita Ibovespa, S&amp;P 500, Nasdaq, DXY, ouro, futuros e Treasury, além dos "
-                "candles completos no visualizador.",
+                "Habilita S&amp;P 500, Nasdaq, VIX, Treasuries, ETFs americanos e commodities, "
+                "além dos candles e do histórico de preço dos ETFs da B3 no visualizador.",
                 "Fonte não oficial, com termos de uso restritivos: desligada por padrão (D-10).",
             )
         )
@@ -256,7 +324,26 @@ class MarketPanel(QFrame):
             text += f" · próxima em {max(0, self.timer.remainingTime()) // 1000}s"
         self.status.setText(text)
 
+    def _row_clicked(self, key: str) -> None:
+        if INDICATORS[key].provider == "di1c":
+            self.open_curve.emit()
+        else:
+            self.open_chart.emit(key)
+
+    def _show_group(self, group: str, shown: bool) -> None:
+        for row in self._group_rows.get(group, []):
+            row.setVisible(shown)
+
+    def _apply_default_collapse(self, yahoo: bool) -> None:
+        """Grupos que dependem só do Yahoo ficam recolhidos enquanto ele está desativado."""
+        for group, rows in self._group_rows.items():
+            only_yahoo = all(INDICATORS[r.key].provider == "yahoo" for r in rows)
+            self.headers[group].set_expanded(yahoo or not only_yahoo)
+            title = group + ("  (Yahoo desativado)" if only_yahoo and not yahoo else "")
+            self.headers[group].button.setText(title)
+
     def _on_yahoo(self, checked: bool) -> None:
         self._enable_yahoo = checked
+        self._apply_default_collapse(checked)
         self.yahoo_toggled.emit(checked)
         self.refresh()

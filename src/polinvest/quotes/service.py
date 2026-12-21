@@ -18,6 +18,7 @@ from polinvest.quotes.model import Quote, unavailable
 
 USER_AGENT = f"polinvest/{__version__} (+open source; local app)"
 TIMEOUT = httpx.Timeout(15.0)
+B3_MDS = "https://cotacao.b3.com.br/mds/api/v1"
 
 
 def _fetch_one(client: httpx.Client, ind: Indicator) -> Quote:
@@ -78,14 +79,47 @@ def _fetch_one(client: httpx.Client, ind: Indicator) -> Quote:
             history = ()
         return replace(quote, history=history)
 
+    if ind.provider == "b3":
+        resp = client.get(f"{B3_MDS}/instrumentQuotation/{ind.symbol}")
+        resp.raise_for_status()
+        quote = parsers.parse_b3_instrument(ind, resp.json())
+        try:
+            intraday = client.get(f"{B3_MDS}/DailyFluctuationHistory/{ind.symbol}")
+            intraday.raise_for_status()
+            pts = intraday.json()["TradgFlr"]["scty"]["lstQtn"]
+            history = tuple(float(p["closPric"]) for p in pts)[-120:]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            history = ()
+        return replace(quote, history=history)
+
     raise ValueError(f"provedor desconhecido: {ind.provider}")
+
+
+def fetch_di_curve(client: httpx.Client) -> parsers.DiCurve:
+    resp = client.get(f"{B3_MDS}/DerivativeQuotation/DI1")
+    resp.raise_for_status()
+    return parsers.parse_b3_di1(resp.json(), date.today())
 
 
 def fetch_quotes(keys: Iterable[str], *, enable_yahoo: bool = False) -> list[Quote]:
     """Busca os indicadores em paralelo, preservando a ordem de `keys`."""
     inds = [INDICATORS[k] for k in keys if k in INDICATORS]
 
+    curve: parsers.DiCurve | None = None
+    curve_error = ""
+
     def task(client: httpx.Client, ind: Indicator) -> Quote:
+        if ind.provider in ("di1", "di1c"):
+            if curve is None:
+                return unavailable(
+                    ind.key, ind.label, "B3 (DI1)", f"curva DI1 indisponível: {curve_error}"[:120]
+                )
+            try:
+                if ind.provider == "di1c":
+                    return parsers.quote_from_di_contract(ind, curve)
+                return parsers.quote_from_di(ind, curve)
+            except ValueError as exc:
+                return unavailable(ind.key, ind.label, "B3 (DI1)", str(exc))
         if ind.provider == "yahoo" and not enable_yahoo:
             return unavailable(
                 ind.key, ind.label, "Yahoo (opcional)", "provedor opcional desativado"
@@ -98,6 +132,11 @@ def fetch_quotes(keys: Iterable[str], *, enable_yahoo: bool = False) -> list[Quo
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     with (
         httpx.Client(headers=headers, timeout=TIMEOUT, follow_redirects=True) as client,
-        ThreadPoolExecutor(max_workers=6) as pool,
+        ThreadPoolExecutor(max_workers=8) as pool,
     ):
+        if any(i.provider in ("di1", "di1c") for i in inds):
+            try:  # uma consulta serve para todos os prazos
+                curve = fetch_di_curve(client)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                curve_error = str(exc)
         return list(pool.map(lambda i: task(client, i), inds))

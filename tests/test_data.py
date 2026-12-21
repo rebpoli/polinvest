@@ -194,3 +194,26 @@ def test_ipca_plus_6_derived_series(tmp_path) -> None:  # type: ignore[no-untype
             _S["IPCA_6"].kind, store.get_series("IPCA_6"), _date(2023, 1, 1), _date(2023, 12, 31)
         )
         assert year == pytest.approx((1.004**12 * 1.06 - 1) * 100, abs=1e-6)
+
+
+def test_busy_database_raises_friendly_error(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import subprocess
+    import sys
+    import time as _t
+
+    from polinvest.data.store import DataStore as _DS
+    from polinvest.data.store import DataStoreBusy
+
+    db = tmp_path / "busy.duckdb"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", f"import duckdb,time; c=duckdb.connect({str(db)!r}); print('ok', flush=True); time.sleep(30)"],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "ok"
+        t0 = _t.monotonic()
+        with pytest.raises(DataStoreBusy, match="em uso"):
+            _DS(db, wait_seconds=1.0)
+        assert _t.monotonic() - t0 < 5
+    finally:
+        holder.kill()

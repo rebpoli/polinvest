@@ -3,13 +3,13 @@
 Fontes por indicador (docs/adr/0004):
 - Yahoo (opcional, ativado pelo usuário): índices, futuros, câmbio com candles.
 - Bitstamp: BTC/USD diário desde 2011 (OHLC), API pública.
-- Banco Central (base local): PTAX, CDI, Selic meta, IPCA (só fechamento).
+- Base local (fontes oficiais): índices B3, PTAX, CDI, Selic meta, IPCA, juros sintéticos.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -29,38 +29,90 @@ REFRESH_OVERLAP_DAYS = 7
 class HistorySpec:
     key: str
     label: str
-    provider: str  # yahoo | bitstamp | bcb_local
+    provider: str  # yahoo | bitstamp | local (série da base local)
     symbol: str
-    currency: str
+    currency: str  # BRL | USD | % | -
     ohlc: bool  # se a fonte tem abertura/máxima/mínima (candles)
     note: str = ""
+    yahoo: str = ""  # local + Yahoo ativado → usa o Yahoo (candles)
+    fallback_local: str = ""  # Yahoo desativado → mostra esta série local (ex.: índice do ETF)
 
 
-HISTORY: dict[str, HistorySpec] = {
-    h.key: h
-    for h in [
-        HistorySpec("IBOV", "Ibovespa", "yahoo", "^BVSP", "BRL", True),
-        HistorySpec("SPX", "S&P 500", "yahoo", "^GSPC", "USD", True),
-        HistorySpec("NDX", "Nasdaq Composite", "yahoo", "^IXIC", "USD", True),
-        HistorySpec("DXY", "Índice do dólar (DXY)", "yahoo", "DX-Y.NYB", "-", True),
-        HistorySpec("GOLD", "Ouro (futuro)", "yahoo", "GC=F", "USD", True),
-        HistorySpec("ES", "S&P 500 futuro (ES)", "yahoo", "ES=F", "USD", True,
-                    "série contínua: mistura contratos nas rolagens de vencimento"),
-        HistorySpec("UST10", "Treasury 10 anos (%)", "yahoo", "^TNX", "%", True),
-        HistorySpec("EURBRL", "Euro (EUR/BRL)", "yahoo", "EURBRL=X", "BRL", True),
-        HistorySpec("BTCBRL", "Bitcoin (BRL)", "yahoo", "BTC-BRL", "BRL", True),
-        HistorySpec("BTCUSD", "Bitcoin (USD)", "bitstamp", "btcusd", "USD", True),
-        HistorySpec("USDBRL", "Dólar PTAX (BRL por USD)", "bcb_local", "PTAX_USD", "BRL", False,
-                    "PTAX oficial do Banco Central; antes de 07/1994 em moedas antigas"),
-        HistorySpec("CDI", "CDI acumulado (índice)", "bcb_local", "CDI", "BRL", False),
-        HistorySpec("SELIC", "Selic meta (% a.a.)", "bcb_local", "SELIC_META", "%", False),
-        HistorySpec("IPCA12", "IPCA 12 meses (%)", "bcb_local", "IPCA", "%", False),
-    ]
+LOCAL_NOTE = "série oficial da base local"
+DI_NOTE = (
+    "histórico: taxa do título prefixado do Tesouro Direto mais próximo do prazo "
+    "(como o TVC:BR10Y); o valor do painel vem da curva de DI futuro (DI1) da B3"
+)
+
+# ETF da B3 → índice que ele replica (mostrado quando o Yahoo está desativado)
+ETF_INDEX = {
+    "BOVA11": "IBOV", "SMAL11": "SMLL", "DIVO11": "IDIV", "B5P211": "IMAB5",
+    "IMAB11": "IMAB", "IRFM11": "IRFM", "LFTB11": "IMAS",
 }  # fmt: skip
+
+_SPECIAL: list[HistorySpec] = [
+    HistorySpec("IBOV", "Ibovespa", "local", "IBOV", "BRL", False,
+                "B3 oficial desde 1968, ajustado pelas divisões de escala", yahoo="^BVSP"),
+    HistorySpec("IFIX", "IFIX", "local", "IFIX", "BRL", False, LOCAL_NOTE),
+    HistorySpec("SMLL", "Small caps (SMLL)", "local", "SMLL", "BRL", False, LOCAL_NOTE),
+    HistorySpec("IDIV", "Dividendos (IDIV)", "local", "IDIV", "BRL", False, LOCAL_NOTE),
+    HistorySpec("BTCUSD", "Bitcoin (USD)", "bitstamp", "btcusd", "USD", True),
+    HistorySpec("USDBRL", "Dólar PTAX (BRL por USD)", "local", "PTAX_USD", "BRL", False,
+                "PTAX oficial do Banco Central; antes de 07/1994 em moedas antigas"),
+    HistorySpec("EURBRL", "Euro (EUR/BRL)", "yahoo", "EURBRL=X", "BRL", True),
+    HistorySpec("BTCBRL", "Bitcoin (BRL)", "yahoo", "BTC-BRL", "BRL", True),
+    HistorySpec("CDI", "CDI acumulado (índice)", "local", "CDI", "BRL", False),
+    HistorySpec("SELIC", "Selic meta (% a.a.)", "local", "SELIC_META", "%", False),
+    HistorySpec("IPCA12", "IPCA 12 meses (%)", "local", "IPCA", "%", False),
+    *[
+        HistorySpec(f"BR{t}Y", f"Juro pré {t} ano{'s' if t > 1 else ''} (% a.a.)", "local", f"BR{t}Y", "%", False, DI_NOTE)
+        for t in (1, 2, 5, 10)
+    ],
+]  # fmt: skip
+
+
+def _build() -> dict[str, HistorySpec]:
+    """Históricos especiais + todos os indicadores do Yahoo no catálogo do painel."""
+    from polinvest.quotes.catalog import INDICATORS
+
+    out = {h.key: h for h in _SPECIAL}
+    for ind in INDICATORS.values():
+        if ind.key in out:
+            continue
+        if ind.provider == "yahoo":
+            unit = "%" if ind.unit == "%" else ("-" if ind.key in ("VIX", "DXY") else "USD")
+            note = (
+                "série contínua: mistura contratos nas rolagens de vencimento"
+                if ind.symbol.endswith("=F")
+                else ""
+            )
+            out[ind.key] = HistorySpec(ind.key, ind.label, "yahoo", ind.symbol, unit, True, note)
+        elif ind.provider == "b3":  # ETFs da B3: preço via Yahoo (.SA); sem ele, o índice replicado
+            out[ind.key] = HistorySpec(
+                ind.key,
+                ind.label,
+                "yahoo",
+                f"{ind.key}.SA",
+                "BRL",
+                True,
+                fallback_local=ETF_INDEX.get(ind.key, ""),
+            )
+    return out
+
+
+HISTORY: dict[str, HistorySpec] = _build()
 
 
 class ProviderDisabled(Exception):
     pass
+
+
+class MissingSeries(LookupError):
+    """A série local necessária ainda não foi baixada."""
+
+    def __init__(self, series_id: str) -> None:
+        super().__init__(f"série {series_id} ainda não está na base local")
+        self.series_id = series_id
 
 
 @dataclass(frozen=True)
@@ -164,10 +216,10 @@ def _fetch_bitstamp(dl: Downloader, spec: HistorySpec, since: date | None) -> pd
 def _from_local(store: DataStore, spec: HistorySpec) -> pd.DataFrame:
     s = store.get_series(spec.symbol)
     if s.empty:
-        raise LookupError(f"série {spec.symbol} vazia na base local: rode 'Atualizar dados'")
-    if spec.key == "CDI":
+        raise MissingSeries(spec.symbol)
+    if spec.symbol == "CDI":
         s = accumulate(s, base=100.0)
-    elif spec.key == "IPCA12":
+    elif spec.symbol == "IPCA" and spec.key == "IPCA12":
         s = ipca_12m(s)
     return pd.DataFrame(
         {"open": None, "high": None, "low": None, "close": s.astype(float)}, index=s.index
@@ -184,12 +236,32 @@ def load_history(
 ) -> History:
     """Histórico completo de um indicador. Usa o cache local e baixa só o que falta."""
     spec = HISTORY[key]
-    if spec.provider == "bcb_local":
-        return History(spec, _from_local(store, spec), "Banco Central (base local)", spec.note)
+    if spec.provider == "local" and spec.yahoo and enable_yahoo:
+        # com Yahoo ativo, prefere a série com candles; cai para a oficial se falhar
+        try:
+            yspec = replace(spec, provider="yahoo", symbol=spec.yahoo, ohlc=True, note="")
+            return _load_remote(key, yspec, store, refresh, downloader)
+        except Exception:
+            pass
+    if spec.provider == "local":
+        return History(spec, _from_local(store, spec), "base local (fonte oficial)", spec.note)
     if spec.provider == "yahoo" and not enable_yahoo:
+        if spec.fallback_local:
+            local = replace(spec, provider="local", symbol=spec.fallback_local, ohlc=False)
+            note = (
+                f"mostrando o índice {spec.fallback_local}, que o ETF replica (sem taxas nem "
+                f"diferenças de preço); para o preço do ETF, ative o Yahoo"
+            )
+            return History(local, _from_local(store, local), "base local (índice replicado)", note)
         raise ProviderDisabled(
             f"{spec.label} vem do provedor opcional Yahoo: ative-o no painel 'Mercado hoje'."
         )
+    return _load_remote(key, spec, store, refresh, downloader)
+
+
+def _load_remote(
+    key: str, spec: HistorySpec, store: DataStore, refresh: bool, downloader: Downloader | None
+) -> History:
 
     note = spec.note
     last = store.ohlc_last_date(key)

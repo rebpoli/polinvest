@@ -145,7 +145,7 @@ def test_store_ohlc_roundtrip(tmp_path: Path) -> None:
 
 def test_yahoo_history_requires_opt_in(tmp_path: Path) -> None:
     with DataStore(tmp_path / "t.duckdb") as store, pytest.raises(ProviderDisabled):
-        load_history("IBOV", store, enable_yahoo=False)
+        load_history("SPX", store, enable_yahoo=False)
 
 
 def test_local_history_from_bcb_series(tmp_path: Path) -> None:
@@ -253,7 +253,7 @@ def _fake_loader(key: str, _yahoo: bool) -> History:
 def test_chart_window_candles_periods_and_ma(qtbot, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     from polinvest.gui.chart import ChartWindow
 
-    w = ChartWindow("IBOV", enable_yahoo=True, db_path=tmp_path / "c.duckdb", loader=_fake_loader)
+    w = ChartWindow("SPX", enable_yahoo=True, db_path=tmp_path / "c.duckdb", loader=_fake_loader)
     qtbot.addWidget(w)
     qtbot.waitUntil(lambda: w.history is not None, timeout=5000)
     assert w.mode.currentText() == "Candles"

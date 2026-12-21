@@ -10,11 +10,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QPainter, QPicture
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,11 +26,13 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import fmt
+from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
 from polinvest.data.transforms import epoch_seconds
+from polinvest.data.update import update_all
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.market import indicators as ind
-from polinvest.market.history import HISTORY, History, load_history
+from polinvest.market.history import HISTORY, History, MissingSeries, ProviderDisabled, load_history
 
 MA_COLORS = ["#f0b429", "#c678dd", "#56b6c2", "#e5c07b"]
 CMP_COLORS = ["#98c379", "#e06c75", "#d19a66", "#61afef", "#be5046"]
@@ -92,6 +95,9 @@ def default_loader(db_path: Path | None) -> Loader:
 class ChartWindow(QWidget):
     """Janela independente com o gráfico de um indicador."""
 
+    yahoo_requested = Signal()
+    activated = Signal(str)  # janela ganhou o foco: chave do ticker (painel de descrição)
+
     def __init__(
         self,
         key: str,
@@ -108,6 +114,7 @@ class ChartWindow(QWidget):
         self._db_path = db_path
         self._loader = loader or default_loader(db_path)
         self.history: History | None = None
+        self._tried_download = False
         self.refs: dict[str, Reference] = {}
         self.setWindowTitle(f"{self.spec.label} · Polinvest")
         self.resize(1200, 720)
@@ -216,7 +223,7 @@ class ChartWindow(QWidget):
             self._add_cmp_action(ref_key, label)
         self.cmp_menu.addSeparator()
         for k, h in HISTORY.items():
-            if k != self.key and k not in ("CDI", "SELIC", "IPCA12", "UST10"):
+            if k != self.key and h.currency != "%":
                 self._add_cmp_action(k, h.label)
         self.cmp_btn.setMenu(self.cmp_menu)
         self.spread = QDoubleSpinBox()
@@ -277,6 +284,36 @@ class ChartWindow(QWidget):
         self.dd_plot.hide()
         lay.addWidget(self.glw, 1)
 
+        # mensagem em destaque quando não há o que desenhar (substitui o gráfico vazio)
+        self.message = QFrame()
+        self.message.setObjectName("chartMessage")
+        mlay = QVBoxLayout(self.message)
+        mlay.addStretch(1)
+        self.message_text = QLabel("")
+        self.message_text.setWordWrap(True)
+        self.message_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.message_text.setStyleSheet("font-size: 13pt;")
+        mlay.addWidget(self.message_text)
+        brow = QHBoxLayout()
+        brow.addStretch(1)
+        self.yahoo_btn = icons.button(
+            "Ativar Yahoo e carregar", "refresh", "Ativar o provedor opcional Yahoo",
+            "Liga o Yahoo (fonte não oficial, uso pessoal) para este e os demais gráficos e "
+            "cotações que dependem dele. Pode ser desligado no painel 'Mercado hoje'.",
+        )  # fmt: skip
+        self.yahoo_btn.clicked.connect(self._enable_yahoo_and_reload)
+        self.retry_btn = icons.button(
+            "Tentar de novo", "refresh", "Tentar de novo", "Carrega o histórico outra vez."
+        )
+        self.retry_btn.clicked.connect(self._load_main)
+        brow.addWidget(self.yahoo_btn)
+        brow.addWidget(self.retry_btn)
+        brow.addStretch(1)
+        mlay.addLayout(brow)
+        mlay.addStretch(2)
+        self.message.hide()
+        lay.addWidget(self.message, 1)
+
         self.readout = QLabel(" ")
         lay.addWidget(self.readout)
         self.footer = QLabel("carregando…")
@@ -310,15 +347,85 @@ class ChartWindow(QWidget):
     ) -> None:
         job = workers.Job(fn)
         job.signals.done.connect(done)
-        job.signals.failed.connect(lambda msg: self.footer.setText(f"Erro: {msg}"))
+        job.signals.failed.connect(self._failed)
         workers.start(job)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.activated.emit(self.key)
+        super().changeEvent(event)
+
+    def show_message(self, text: str, *, yahoo: bool = False, retry: bool = False) -> None:
+        self.glw.hide()
+        self.message.show()
+        self.message_text.setText(text)
+        self.yahoo_btn.setVisible(yahoo)
+        self.retry_btn.setVisible(retry)
+
+    def _hide_message(self) -> None:
+        self.message.hide()
+        self.glw.show()
+
+    def _failed(self, msg: str) -> None:
+        self.footer.setText(f"Erro: {msg}")
+        if self.history is None:
+            self.show_message(f"Não foi possível carregar o histórico.\n{msg}", retry=True)
 
     def _load_main(self) -> None:
         key, yahoo, loader = self.key, self._enable_yahoo, self._loader
-        self.footer.setText("carregando histórico (o primeiro acesso baixa a série completa)…")
-        self._run(lambda _p: loader(key, yahoo), self._main_loaded)
+        self.footer.setText("carregando histórico…")
+        self.show_message("Carregando o histórico…")
+
+        def task(_p: Callable[[str], None]) -> object:
+            try:
+                return loader(key, yahoo)
+            except (ProviderDisabled, MissingSeries) as exc:
+                return exc  # tratado na interface
+
+        self._run(task, self._main_loaded)
+
+    def _on_load_problem(self, exc: Exception) -> None:
+        if isinstance(exc, ProviderDisabled):
+            self.show_message(
+                f"{self.spec.label} vem do provedor opcional Yahoo, que está desligado.\n"
+                "Ative-o para ver este gráfico.",
+                yahoo=True,
+            )
+            self.footer.setText("Yahoo: fonte não oficial, desligada por padrão (decisão D-10).")
+        elif (
+            isinstance(exc, MissingSeries) and exc.series_id in SERIES and not self._tried_download
+        ):
+            self._tried_download = True
+            sid = exc.series_id
+            self.show_message(
+                f"Primeiro acesso: baixando {SERIES[sid].name} da fonte oficial ({SERIES[sid].source.upper()})…"
+            )
+            db_path = self._db_path
+
+            def download(progress: Callable[[str], None]) -> object:
+                with DataStore(db_path) as store:
+                    return update_all(store, [sid], progress=progress)
+
+            job = workers.Job(download)
+            job.signals.progress.connect(lambda m: self.footer.setText(m))
+            job.signals.done.connect(lambda _r: self._load_main())
+            job.signals.failed.connect(
+                lambda m: self.show_message(f"Falha ao baixar a série: {m}", retry=True)
+            )
+            workers.start(job)
+        else:
+            self.show_message(f"Não foi possível carregar: {exc}", retry=True)
+
+    def _enable_yahoo_and_reload(self) -> None:
+        self._enable_yahoo = True
+        self.yahoo_requested.emit()
+        self._load_main()
 
     def _main_loaded(self, hist: object) -> None:
+        if isinstance(hist, Exception):
+            self._on_load_problem(hist)
+            return
+        self._hide_message()
         assert isinstance(hist, History)
         self.history = hist
         self.mode.setCurrentIndex(1 if hist.has_ohlc else 0)

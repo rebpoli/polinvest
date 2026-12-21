@@ -24,11 +24,15 @@ class Job(QRunnable):
 
     def run(self) -> None:
         try:
-            result = self._fn(self.signals.progress.emit)
-        except Exception as exc:
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
-        else:
-            self.signals.done.emit(result)
+            try:
+                result = self._fn(self.signals.progress.emit)
+            except Exception as exc:
+                self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+            else:
+                self.signals.done.emit(result)
+        except RuntimeError:
+            # a janela que pediu o trabalho foi fechada antes do fim: resultado descartado
+            _alive.discard(self)
 
 
 _alive: set[Job] = set()

@@ -29,6 +29,9 @@ class Settings:
     enable_yahoo: bool = False  # provedor opcional (D-10), desligado por padrão
     refresh_seconds: int = 60
     panel_keys: list[str] = field(default_factory=list)  # vazio = lista padrão
+    show_market: bool = True  # painel "Mercado hoje"
+    show_info: bool = True  # painel "Sobre o ativo"
+    show_tips: bool = True  # dicas em pop-up ao passar o mouse
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:

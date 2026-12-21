@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -104,4 +105,118 @@ def parse_bcb_sgs(ind: Indicator, payload: list[dict[str, str]], today: date) ->
         timestamp=datetime(d.year, d.month, d.day, tzinfo=UTC),
         history=tuple(x for _, x in rows),
         note=f"referência {d:%d/%m/%Y}",
+    )
+
+
+# --- B3 (cotacao.b3.com.br/mds, atraso de ~15 min) ---------------------------------------------
+B3_TZ = "America/Sao_Paulo"
+
+
+def _b3_time(payload: dict[str, Any]) -> datetime | None:
+    from zoneinfo import ZoneInfo
+
+    text = (payload.get("Msg") or {}).get("dtTm")
+    if not text:
+        return None
+    return (
+        datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo(B3_TZ)).astimezone(UTC)
+    )
+
+
+def parse_b3_instrument(ind: Indicator, payload: dict[str, Any]) -> Quote:
+    """instrumentQuotation/{símbolo}: último preço e variação do dia (%)."""
+    if (payload.get("BizSts") or {}).get("cd") != "OK" or not payload.get("Trad"):
+        raise ValueError(f"B3 sem cotação para {ind.symbol}")
+    qtn = payload["Trad"][0]["scty"]["SctyQtn"]
+    last = float(qtn["curPrc"])
+    pct = qtn.get("prcFlcn")
+    pct_f = float(pct) if pct is not None else None
+    prev = last / (1 + pct_f / 100) if pct_f is not None else None
+    return Quote(
+        key=ind.key,
+        label=ind.label,
+        source="B3",
+        value=last,
+        change_pct=pct_f,
+        change_abs=last - prev if prev is not None else None,
+        timestamp=_b3_time(payload),
+    )
+
+
+@dataclass(frozen=True)
+class DiCurve:
+    """Curva de DI futuro: prazo em anos → taxa atual e ajuste do dia anterior (% a.a.)."""
+
+    years: tuple[float, ...]
+    rates: tuple[float, ...]
+    previous: tuple[float, ...]
+    timestamp: datetime | None
+    contracts: tuple[str, ...] = ()
+
+    def at(self, tenor: float) -> tuple[float, float]:
+        import numpy as np
+
+        if not self.years or tenor < self.years[0] or tenor > self.years[-1]:
+            raise ValueError(f"curva DI1 não cobre {tenor} anos")
+        return float(np.interp(tenor, self.years, self.rates)), float(
+            np.interp(tenor, self.years, self.previous)
+        )
+
+
+def parse_b3_di1(payload: dict[str, Any], today: date) -> DiCurve:
+    """DerivativeQuotation/DI1 → curva ordenada por prazo (contratos com posição em aberto).
+
+    Usa o último negócio; sem negócio no dia, o ajuste anterior.
+    """
+    rows = []
+    for s in payload.get("Scty") or []:
+        qtn = s.get("SctyQtn") or {}
+        summ = (s.get("asset") or {}).get("AsstSummry") or {}
+        prev = qtn.get("prvsDayAdjstmntPric")
+        if prev is None or not summ.get("mtrtyCode") or not summ.get("opnCtrcts"):
+            continue
+        mat = datetime.strptime(summ["mtrtyCode"], "%Y-%m-%d").date()
+        years = (mat - today).days / 365.25
+        if years <= 0:
+            continue
+        cur = qtn.get("curPrc")
+        rows.append(
+            (years, float(cur if cur is not None else prev), float(prev), s.get("symb", ""))
+        )
+    if len(rows) < 2:
+        raise ValueError("curva DI1 vazia")
+    rows.sort()
+    return DiCurve(
+        tuple(r[0] for r in rows),
+        tuple(r[1] for r in rows),
+        tuple(r[2] for r in rows),
+        _b3_time(payload),
+        tuple(r[3] for r in rows),
+    )
+
+
+def quote_from_di_contract(ind: Indicator, curve: DiCurve) -> Quote:
+    if ind.symbol not in curve.contracts:
+        raise ValueError(f"{ind.symbol} sem cotação na B3")
+    i = curve.contracts.index(ind.symbol)
+    rate, prev = curve.rates[i], curve.previous[i]
+    return Quote(
+        ind.key,
+        ind.label,
+        "B3 (DI1)",
+        value=rate,
+        change_abs=rate - prev,
+        timestamp=curve.timestamp,
+    )
+
+
+def quote_from_di(ind: Indicator, curve: DiCurve) -> Quote:
+    rate, prev = curve.at(float(ind.symbol))
+    return Quote(
+        ind.key,
+        ind.label,
+        "B3 (DI1)",
+        value=rate,
+        change_abs=rate - prev,
+        timestamp=curve.timestamp,
     )

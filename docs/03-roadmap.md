@@ -51,7 +51,13 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
   - tela Dados: várias séries (Ctrl/Shift+clique), períodos 1M…Máx, base 100 no período ou na série, gráfico destacável em segunda janela;
   - eixo com números comuns, sem expoente; ícones e dicas explicativas em todos os botões;
   - série derivada **IPCA + 6% a.a.** (`IPCA_6`) na base local; históricos OHLC em cache (Yahoo opcional, Bitstamp).
-- [ ] **F1.3** Tesouro Direto + índices B3 (IBOV, IFIX) com tabela de divisões.
+- [x] **F1.3 Brasil oficial** (21/12/2026):
+  - **B3:** Ibovespa desde 1968 (ajustado pelas 11 divisões de escala), IFIX, IDIV, SMLL; cotação ao vivo (atraso ~15 min) de índices, ETFs (BOVA11, DIVO11, B5P211, LFTB11…) e da curva de DI futuro (DI1F27…DI1F41).
+  - **ANBIMA:** IMA-B, IMA-B 5, IMA-B 5+, IMA-S, IMA-Geral (e ex-C), IRF-M, IRF-M 1, IRF-M 1+, IDKA IPCA 2A, IDKA Pré 1A, IHFA.
+  - **Tesouro Direto:** taxas e PUs de todos os títulos desde 2004.
+  - **Curva sintética:** BR1Y…BR10Y (título mais próximo do prazo, como o TVC:BR10Y) e versões de prazo constante (_CM); juro real BR5Y…BR30Y_REAL; inflação implícita BEI5Y/BEI10Y.
+  - **Painel:** grupos recolhíveis (Brasil, Juros, ETFs B3, EUA, Juros EUA, ETFs EUA, commodities, moedas); janela da curva de juros; painel "Sobre o ativo" (acoplável/solto) e barra "Exibir".
+- [ ] **F1.3b Pré-carregamento diário (OHLC)**: B3 COTAHIST (todos os ativos à vista, desde 1986), Yahoo com fechamento ajustado (se ativado), atualização diária automática em segundo plano. Base para o otimizador de alta performance, sem ir à web a cada uso.
 - [ ] **F1.4 Fundos de investimento (CVM)**: cadastro (classificação ANBIMA, gestor, situação, PL), lâminas (taxas, risco 1–5, público-alvo, objetivo, liquidez, rentabilidades), informe diário (cota, PL, cotistas) para desempenho histórico. Ver `04-base-de-dados.md` §2.4.
 - [ ] **F1.5** Fontes internacionais (Ken French, Shiller, Treasury, BLS, BTC).
 - [ ] **F1.6** Séries derivadas por classe de ativo + snapshots.

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest.data.catalog import SERIES
-from polinvest.data.store import DataStore, SeriesStatus
+from polinvest.data.store import DataStore, DataStoreBusy, SeriesStatus
 from polinvest.data.transforms import accumulate, epoch_seconds
 from polinvest.data.update import UpdateResult, update_all
 from polinvest.gui import icons, plotkit, theme, workers
@@ -53,6 +53,7 @@ CHART_KEYS = {"CDI": "CDI", "PTAX_USD": "USDBRL", "SELIC_META": "SELIC", "IPCA":
 class DataPage(QWidget):
     data_changed = Signal()
     open_chart = Signal(str)
+    focused = Signal(str)  # série em foco (painel de descrição)
 
     def __init__(
         self,
@@ -169,6 +170,8 @@ class DataPage(QWidget):
         self.plot = pg.PlotWidget(axisItems=plotkit.new_plot_item())
         self.plot.showGrid(x=True, y=True, alpha=0.15)
         self.legend = self.plot.addLegend(offset=(10, 10))
+        self.plot.hideAxis("bottom")  # sem série selecionada, não mostra eixo vazio
+        self.plot.hideAxis("left")
         plot_lay.addWidget(self.plot)
         self.readout = QLabel(" ")
         plot_lay.addWidget(self.readout)
@@ -194,8 +197,14 @@ class DataPage(QWidget):
         return DataStore(self._db_path)
 
     def reload(self) -> None:
-        with self._store() as store:
-            self._statuses = store.status()
+        try:
+            with self._store() as store:
+                self._statuses = store.status()
+        except DataStoreBusy as exc:
+            # outro processo atualizando: não trava o app; tenta de novo em alguns segundos
+            self.progress.setText(f"{exc}. Nova tentativa em 10 s…")
+            QTimer.singleShot(10_000, self.reload)
+            return
         self.table.setRowCount(len(self._statuses))
         for r, st in enumerate(self._statuses):
             quality = (
@@ -316,6 +325,12 @@ class DataPage(QWidget):
 
     def plot_selected(self) -> None:
         ids = self.selected_ids()
+        current = self.table.currentRow()
+        item = self.table.item(current, 0) if current >= 0 else None
+        if item is not None and item.text() in ids:
+            self.focused.emit(item.text())
+        elif ids:
+            self.focused.emit(ids[-1])
         self.plot.clear()
         self.legend.clear()
         self.cross.set_series({})
@@ -356,6 +371,8 @@ class DataPage(QWidget):
             drawn[spec.name if multi else sid] = (s.astype(float), color)
         if not drawn:
             return
+        self.plot.showAxis("bottom")
+        self.plot.showAxis("left")
         log = self.log_box.isChecked() and all(bool((s > 0).all()) for s, _ in drawn.values())
         self.plot.setLogMode(y=log)
         for label, (s, color) in drawn.items():

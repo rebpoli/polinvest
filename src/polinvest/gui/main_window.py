@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QActionGroup
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QLabel,
     QListWidget,
@@ -17,13 +18,29 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
+from polinvest.gui import icons
 from polinvest.gui.chart import ChartWindow
+from polinvest.gui.curve import CurveWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
+from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.pages import PAGES, InfoPage
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
+
+
+class TipFilter(QObject):
+    """Bloqueia as dicas em pop-up quando o usuário as desliga na barra "Exibir"."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.enabled = True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not self.enabled and event.type() == QEvent.Type.ToolTip:
+            return True
+        return super().eventFilter(watched, event)
 
 
 class MainWindow(QMainWindow):
@@ -44,6 +61,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 780)
 
         self._build_toolbar()
+        self._db_path = db_path
 
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
@@ -66,9 +84,17 @@ class MainWindow(QMainWindow):
         )
         self.market.yahoo_toggled.connect(self._on_yahoo)
         self.market.open_chart.connect(self.open_chart)
+        self.market.open_curve.connect(self.open_curve)
         self.data_page.open_chart.connect(self.open_chart)
-        self._db_path = db_path
-        self.charts: list[ChartWindow] = []
+        self.charts: list[QWidget] = []
+
+        self.info = InfoDock(db_path, self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
+        self.data_page.focused.connect(self.info.show_key)
+        self._tip_filter = TipFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._tip_filter)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.nav)
@@ -79,6 +105,7 @@ class MainWindow(QMainWindow):
         splitter.setCollapsible(1, False)
         self.setCentralWidget(splitter)
 
+        self._build_view_bar()
         self._on_data_changed()
 
     # barra superior ---------------------------------------------------------------------------
@@ -115,11 +142,101 @@ class MainWindow(QMainWindow):
         self.snapshot_label.setObjectName("muted")
         bar.addWidget(self.snapshot_label)
 
+    def _build_view_bar(self) -> None:
+        """Barra "Exibir": liga/desliga painéis e ajudas da janela principal."""
+        self.addToolBarBreak()
+        bar = QToolBar("Exibir")
+        bar.setObjectName("viewBar")
+        bar.setMovable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBar(bar)
+        bar.addWidget(QLabel("  Exibir: "))
+
+        def toggle(text: str, icon: str, title: str, body: str, checked: bool) -> QAction:
+            act = QAction(icons.icon(icon), text, self)
+            act.setCheckable(True)
+            act.setChecked(checked)
+            act.setToolTip(icons.tip(title, body))
+            bar.addAction(act)
+            return act
+
+        self.market_action = toggle(
+            "Mercado hoje", "chart", "Painel 'Mercado hoje'",
+            "Mostra ou esconde a coluna de cotações do dia à direita (continua se atualizando em segundo plano).",
+            self.settings.show_market,
+        )  # fmt: skip
+        self.info_action = toggle(
+            "Sobre o ativo", "flag", "Painel de descrição",
+            "Explica o ticker ou a série em foco: o que é, como ler, cuidados e números do histórico. "
+            "Pode ser solto como janela à parte.",
+            self.settings.show_info,
+        )  # fmt: skip
+        self.tips_action = toggle(
+            "Dicas", "average", "Dicas ao passar o mouse",
+            "Liga ou desliga as explicações em pop-up dos botões e controles.",
+            self.settings.show_tips,
+        )  # fmt: skip
+        self.yahoo_action = toggle(
+            "Yahoo", "refresh", "Provedor opcional Yahoo",
+            "Liga a fonte não oficial (uso pessoal) para EUA, commodities e preços de ETFs. "
+            "Desligada por padrão (decisão D-10).",
+            self.settings.enable_yahoo,
+        )  # fmt: skip
+        self.market_action.toggled.connect(self._on_show_market)
+        self.info_action.toggled.connect(self._on_show_info)
+        self.info.visibilityChanged.connect(self._info_visibility)
+        self.tips_action.toggled.connect(self._on_show_tips)
+        self.yahoo_action.toggled.connect(self.market.yahoo_box.setChecked)
+        self.market.yahoo_toggled.connect(self._sync_yahoo_action)
+        self._on_show_market(self.settings.show_market)
+        self._on_show_info(self.settings.show_info)
+        self._on_show_tips(self.settings.show_tips)
+
+    def _on_show_market(self, shown: bool) -> None:
+        self.market.setVisible(shown)
+        self.settings.show_market = shown
+        self._save()
+
+    def _on_show_info(self, shown: bool) -> None:
+        self.info.setVisible(shown)
+        self.settings.show_info = shown
+        self._save()
+
+    def _info_visibility(self, visible: bool) -> None:
+        # fechado pelo "x" do próprio painel (sem minimizar a janela): reflete na barra
+        if (
+            not visible
+            and not self.isMinimized()
+            and self.isVisible()
+            and self.info_action.isChecked()
+        ):
+            self.info_action.setChecked(False)
+
+    def _on_show_tips(self, shown: bool) -> None:
+        self._tip_filter.enabled = shown
+        self.settings.show_tips = shown
+        self._save()
+
+    def _sync_yahoo_action(self, checked: bool) -> None:
+        if self.yahoo_action.isChecked() != checked:
+            self.yahoo_action.setChecked(checked)
+
     def open_chart(self, key: str) -> ChartWindow | None:
+        self.info.show_key(key)
         if key not in HISTORY:
             self.statusBar().showMessage(f"Sem histórico disponível para {key}.", 5000)
             return None
         win = ChartWindow(key, enable_yahoo=self.settings.enable_yahoo, db_path=self._db_path)
+        win.setStyleSheet(self.styleSheet())
+        win.yahoo_requested.connect(lambda: self.market.yahoo_box.setChecked(True))
+        win.activated.connect(self.info.show_key)
+        win.show()
+        self.charts = [c for c in self.charts if c.isVisible()] + [win]
+        return win
+
+    def open_curve(self) -> CurveWindow:
+        self.info.show_key("CURVA")
+        win = CurveWindow(db_path=self._db_path)
         win.setStyleSheet(self.styleSheet())
         win.show()
         self.charts = [c for c in self.charts if c.isVisible()] + [win]
@@ -129,7 +246,7 @@ class MainWindow(QMainWindow):
         summary = self.data_page.summary()
         self.snapshot_label.setText(summary + "  ")
         self.statusBar().showMessage(
-            f"{summary}  ·  Fontes: Banco Central (SGS)  ·  versões congeladas (snapshots) na F1.4"
+            f"{summary}  ·  Fontes: Banco Central, B3, ANBIMA, Tesouro Direto"
         )
 
     # preferências -----------------------------------------------------------------------------

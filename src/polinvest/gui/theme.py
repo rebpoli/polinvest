@@ -24,6 +24,9 @@ QPushButton:hover, QComboBox:hover {{ border-color: {ACCENT}; }}
 QPushButton:checked {{ background: #263244; border-color: {ACCENT}; }}
 QPushButton#periodButton {{ padding: 2px 8px; min-width: 30px; }}
 QPushButton#toggleButton {{ padding: 3px 9px; }}
+QToolButton#groupButton {{ border: none; background: transparent; color: {MUTED}; font-weight: 600; text-transform: uppercase; padding: 2px; }}
+QToolButton#groupButton:checked {{ background: transparent; color: #c9d1d9; }}
+QFrame#groupHeader {{ border-top: 1px solid #2a3038; }}
 QPushButton#toggleButton:checked {{ background: #1f2f4a; border-color: {ACCENT}; color: white; }}
 QToolTip {{ background: #1f242b; color: #e6edf3; border: 1px solid #3d444d; padding: 6px; }}
 QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 3px 8px; }}

@@ -112,6 +112,9 @@ Achados:
 | C-9 | **Quebras de regime** (antes do Real e antes de 1999). | Período padrão desde 2000; séries anteriores ficam disponíveis com aviso. |
 | C-13 | **PTAX em moedas pré-Real**: os valores de 1984 a 06/1994 estão em cruzeiro, cruzado, cruzado novo e cruzeiro real (a validação detecta as 4 trocas: 1986, 1989, 1993, 1994). | Conversões de moeda só a partir de 01/07/1994; aviso `moeda_antiga`. |
 | C-14 | **BCB devolve HTML de "Requisição inválida!" com status 200** em parte das consultas. | O downloader valida o conteúdo (JSON) e tenta de novo com espera crescente. |
+| C-15 | **Ibovespa sem ajuste de escala na B3**: a série histórica oficial tem 11 divisões (÷100 em 1983; ÷10 em 1985, 1988, 1989, 1990, 1991, 1992, 1993 duas vezes, 1994 e 1997). | Ajuste pela tabela de divisões; a série guardada é contínua em pontos atuais (teste automático). |
+| C-16 | **Curva prefixada do Tesouro não tem 10 anos todos os dias** (o título mais longo oscila entre 10,0 e 10,9 anos). | BR10Y segue o título mais próximo (como o TVC:BR10Y); BR10Y_CM interpola só quando possível. BR20Y/BR30Y nominais não existem no Brasil: só juro real. |
+| C-17 | **Base DuckDB com um único processo escritor**: outro processo (ex.: atualização pela linha de comando) bloqueia a abertura. | Espera de até 8 s e, na interface, aviso com nova tentativa automática (sem fechar o app). |
 | C-10 | **Mudanças de URL** (a CVM mudou o link do cadastro em 2026). | URLs ficam no registro de fontes (dados, não código); se o download falhar, o app mantém o último snapshot válido e avisa. |
 | C-11 | **Fusos e calendários BR × EUA × 24/7** (cripto). | Séries diárias de mercados diferentes são alinhadas por "último preço conhecido no fechamento de referência"; a frequência mensal é o padrão para comparar carteiras multimercado. |
 | C-12 | **Moeda** | Toda série guarda a moeda nativa; a conversão é feita na análise usando a PTAX do mesmo dia (sem olhar para frente: *look-ahead*). |

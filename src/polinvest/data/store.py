@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -54,6 +55,17 @@ CREATE TABLE IF NOT EXISTS ohlc (
     source  VARCHAR NOT NULL,
     PRIMARY KEY (key, date)
 );
+CREATE TABLE IF NOT EXISTS tesouro (
+    tipo         VARCHAR NOT NULL,
+    vencimento   DATE NOT NULL,
+    date         DATE NOT NULL,
+    taxa_compra  DOUBLE,
+    taxa_venda   DOUBLE,
+    pu_compra    DOUBLE,
+    pu_venda     DOUBLE,
+    pu_base      DOUBLE,
+    PRIMARY KEY (tipo, vencimento, date)
+);
 CREATE TABLE IF NOT EXISTS quality_issues (
     series_id    VARCHAR NOT NULL,
     date         DATE,
@@ -63,6 +75,28 @@ CREATE TABLE IF NOT EXISTS quality_issues (
     detected_at  TIMESTAMPTZ NOT NULL
 );
 """
+
+
+class DataStoreBusy(RuntimeError):
+    """A base está aberta para escrita por outro processo (ex.: 'polinvest data update')."""
+
+
+def _connect(path: Path, wait_seconds: float) -> duckdb.DuckDBPyConnection:
+    """Abre a base; se outro processo a estiver usando, tenta de novo por alguns segundos."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            return duckdb.connect(str(path))
+        except duckdb.IOException as exc:
+            if "lock" not in str(exc).lower():
+                raise
+            if time.monotonic() >= deadline:
+                pid = str(exc).split("PID ")[-1].split(")")[0] if "PID " in str(exc) else "?"
+                raise DataStoreBusy(
+                    f"a base local está em uso por outro processo (PID {pid}), provavelmente uma "
+                    "atualização em andamento; tente de novo quando ela terminar"
+                ) from exc
+            time.sleep(0.5)
 
 
 def default_db_path() -> Path:
@@ -85,10 +119,10 @@ class SeriesStatus:
 
 
 class DataStore:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, wait_seconds: float = 8.0) -> None:
         self.path = path or default_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.con = duckdb.connect(str(self.path))
+        self.con = _connect(self.path, wait_seconds)
         for stmt in filter(str.strip, SCHEMA.split(";")):
             self._run(stmt)
 
@@ -152,6 +186,9 @@ class DataStore:
             self.con.unregister("incoming")
         return self.count(series_id) - before
 
+    def delete_observations(self, series_id: str) -> None:
+        self._run("DELETE FROM observations WHERE series_id = ?", [series_id])
+
     def touch(self, series_id: str) -> None:
         self._run(
             "UPDATE series SET updated_at = ? WHERE series_id = ?",
@@ -206,6 +243,47 @@ class DataStore:
     def ohlc_last_date(self, key: str) -> date | None:
         value = self._run("SELECT max(date) FROM ohlc WHERE key = ?", [key])[0][0]
         return value if isinstance(value, date) else None
+
+    def replace_tesouro(self, frame: pd.DataFrame) -> int:
+        """Substitui a tabela do Tesouro pelo arquivo completo. Retorna linhas novas."""
+        before = self.tesouro_count()
+        self.con.register("incoming_td", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run("DELETE FROM tesouro")
+            self._run(
+                "INSERT INTO tesouro SELECT tipo, vencimento, date, taxa_compra, taxa_venda, "
+                "pu_compra, pu_venda, pu_base FROM incoming_td"
+            )
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_td")
+        return self.tesouro_count() - before
+
+    def tesouro_count(self) -> int:
+        return int(str(self._run("SELECT count(*) FROM tesouro")[0][0]))
+
+    def tesouro_titles(self) -> pd.DataFrame:
+        """Um registro por título: tipo, vencimento, período, última taxa e último PU."""
+        return self.con.execute(
+            """
+            SELECT tipo, vencimento, min(date) AS inicio, max(date) AS fim, count(*) AS obs,
+                   arg_max(taxa_compra, date) AS taxa, arg_max(pu_base, date) AS pu
+            FROM tesouro GROUP BY tipo, vencimento ORDER BY tipo, vencimento
+            """
+        ).df()
+
+    def get_tesouro(self, tipo: str, vencimento: date) -> pd.DataFrame:
+        df = self.con.execute(
+            "SELECT date, taxa_compra, taxa_venda, pu_compra, pu_venda, pu_base FROM tesouro "
+            "WHERE tipo = ? AND vencimento = ? ORDER BY date",
+            [tipo, vencimento],
+        ).df()
+        df.index = pd.DatetimeIndex(df.pop("date"))
+        return df
 
     # leitura --------------------------------------------------------------------------------
     def count(self, series_id: str) -> int:
