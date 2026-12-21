@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -68,6 +69,8 @@ class DataPage(QWidget):
     data_changed = Signal()
     update_running = Signal(bool)
     update_progress = Signal(str)
+    update_finished = Signal(str, bool)  # mensagem, falhou?
+    store_busy = Signal(str)  # base em uso por outro processo ("" = liberada)
     open_chart = Signal(str)
     focused = Signal(str)  # série em foco (painel de descrição)
 
@@ -229,8 +232,10 @@ class DataPage(QWidget):
         except DataStoreBusy as exc:
             # outro processo atualizando: não trava o app; tenta de novo em alguns segundos
             self.progress.setText(f"{exc}. Nova tentativa em 10 s…")
+            self.store_busy.emit(str(exc))
             QTimer.singleShot(10_000, self.reload)
             return
+        self.store_busy.emit("")
         by_id = {
             st.series_id: st
             for st in self._statuses
@@ -301,6 +306,23 @@ class DataPage(QWidget):
         last = max(s.last_date for s in filled if s.last_date)
         return f"Base local: {len(filled)} séries · até {last:%d/%m/%Y}"
 
+    def last_dates(self) -> list[tuple[str, str]]:
+        """Último dado por conjunto (sinalizador de status): conjuntos grandes + séries por fonte."""
+        from polinvest.data.update import DATASETS
+
+        out: list[tuple[str, str]] = []
+        by_source: dict[str, date] = {}
+        for st in self._statuses:
+            if st.last_date is None:
+                continue
+            if st.series_id in DATASETS:
+                out.append((st.series_id, f"{st.last_date:%d/%m/%Y}"))
+            else:
+                key = f"Séries {st.source}"
+                by_source[key] = max(by_source.get(key, st.last_date), st.last_date)
+        out += [(k, f"{d:%d/%m/%Y}") for k, d in sorted(by_source.items())]
+        return out
+
     # atualização ----------------------------------------------------------------------------
     def _update_clicked(self) -> None:
         ids = self.scope.currentData()
@@ -323,7 +345,7 @@ class DataPage(QWidget):
             with DataStore(db_path) as store:
                 return updater(store, progress, scope)
 
-        job = workers.Job(task)
+        job = workers.Job(task, "atualizando a base local")
         job.signals.progress.connect(self.update_progress.emit)
         job.signals.done.connect(self._update_done)
         job.signals.failed.connect(self._update_failed)
@@ -342,12 +364,14 @@ class DataPage(QWidget):
         self.update_btn.setEnabled(True)
         self.update_running.emit(False)
         self.update_progress.emit(msg)
+        self.update_finished.emit(msg, bool(failed))
         self.reload()
 
     def _update_failed(self, message: str) -> None:
         self.update_btn.setEnabled(True)
         self.update_running.emit(False)
         self.update_progress.emit(f"Falha na atualização: {message}")
+        self.update_finished.emit(message, True)
 
     def _on_double_click(self, row: int, _col: int) -> None:
         item = self.table.item(row, 0)

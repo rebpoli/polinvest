@@ -200,6 +200,7 @@ class MarketPanel(QFrame):
     open_chart = Signal(str)
     open_curve = Signal()
     add_to_chart = Signal(str)  # botão + (sessão Gráfico ativa)
+    busy_changed = Signal(bool)  # buscando cotações ao vivo (sinalizador de status)
 
     def __init__(
         self,
@@ -316,6 +317,7 @@ class MarketPanel(QFrame):
         self._busy = True
         self.refresh_btn.setEnabled(False)
         self.status.setText("atualizando…")
+        self.busy_changed.emit(True)
         job = _FetchJob(self._fetcher, self._keys, self._enable_yahoo)
         job.signals.done.connect(self.apply_quotes)
         self._job = job  # mantém referência até terminar
@@ -329,8 +331,18 @@ class MarketPanel(QFrame):
         self._total = len(quotes)
         self._updated_at = f"{datetime.now():%H:%M:%S}"
         self._busy = False
+        self.busy_changed.emit(False)
         self._tick()
         self.refresh_btn.setEnabled(True)
+
+    @property
+    def updated_at(self) -> str:
+        """Hora da última busca de cotações ("" se ainda não houve)."""
+        return self._updated_at
+
+    @property
+    def available(self) -> tuple[int, int]:
+        return self._ok, self._total
 
     def _tick(self) -> None:
         if self._busy or not self._updated_at:

@@ -601,7 +601,7 @@ class ChartWorkspace(QWidget):
         def task(_progress: Callable[[str], None]) -> Item:
             return loader(key)
 
-        job = workers.Job(task)
+        job = workers.Job(task, f"carregando {label_of(key)}")
         job.signals.done.connect(lambda item, k=key: self._loaded(k, item))
         job.signals.failed.connect(lambda msg, k=key: self._failed(k, msg))
         workers.start(job)

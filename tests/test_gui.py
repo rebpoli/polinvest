@@ -135,3 +135,25 @@ def test_data_page_update_and_plot(qtbot: QtBot, tmp_path: Path) -> None:
     page.select_series(["CDI"])
     assert "CDI" in page.plot_title.text()
     assert len(page.plot.listDataItems()) == 1
+
+
+def test_status_indicator_states(qtbot: QtBot) -> None:
+    from polinvest.gui import workers
+    from polinvest.gui.status import StatusIndicator
+
+    ind = StatusIndicator()
+    qtbot.addWidget(ind)
+    ind.set_data("18/12/2026", [("FUNDOS", "18/12/2026")])
+    assert ind.state == "idle" and "dados até 18/12/2026" in ind.text.text()
+    workers.activity().begin(1, "carregando BOVA11")
+    assert ind.state == "busy" and "carregando BOVA11" in ind.text.text()
+    ind.set_updating(True)
+    ind.set_step("Fundos: informe diário 03/2024…")
+    assert ind.state == "updating" and "03/2024" in ind.text.text()
+    ind.update_finished("rede fora", failed=True)
+    assert ind.state == "failed"
+    workers.activity().end(1)
+    ind.set_updating(True)
+    ind.update_finished("Concluído", failed=False)
+    assert ind.state == "idle" and "Base atualizada às" in ind.text.text()
+    assert "FUNDOS" in ind.toolTip()

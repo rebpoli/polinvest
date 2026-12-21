@@ -152,7 +152,7 @@ class CurveWindow(QWidget):
     def load(self) -> None:
         self.footer.setText("buscando a curva DI1 na B3…")
         loader = self._loader
-        job = workers.Job(lambda _p: loader())
+        job = workers.Job(lambda _p: loader(), "carregando a curva de juros")
         job.signals.done.connect(self._loaded)
         job.signals.failed.connect(lambda m: self.footer.setText(f"Erro: {m}"))
         workers.start(job)

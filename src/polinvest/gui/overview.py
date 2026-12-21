@@ -322,7 +322,7 @@ class OverviewPage(QScrollArea):
         def task(_progress: Callable[[str], None]) -> OverviewData:
             return builder()
 
-        job = workers.Job(task)
+        job = workers.Job(task, "montando o Overview")
         job.signals.done.connect(self._done)
         job.signals.failed.connect(self._failed)
         workers.start(job)

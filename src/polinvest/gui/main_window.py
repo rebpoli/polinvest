@@ -31,6 +31,7 @@ from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.overview import OverviewPage
 from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.gui.status import StatusIndicator
 from polinvest.gui.workspace import ChartWorkspace
 from polinvest.market.history import HISTORY
 from polinvest.quotes import DEFAULT_PANEL
@@ -127,6 +128,17 @@ class MainWindow(QMainWindow):
         self.funds.add_to_chart.connect(self._add_fund)
         self.funds.remove_from_chart.connect(self.workspace.remove_key)
         self.funds.update_requested.connect(self._scoped_update)
+        self.indicator = StatusIndicator()
+        self.statusBar().addPermanentWidget(self.indicator)
+        self.data_page.update_running.connect(self.indicator.set_updating)
+        self.data_page.store_busy.connect(self.indicator.set_store_busy)
+        self.data_page.update_progress.connect(self.indicator.set_step)
+        self.data_page.update_finished.connect(
+            lambda m, f: self.indicator.update_finished(m, failed=f)
+        )
+        self.market.busy_changed.connect(
+            lambda b: self.indicator.set_quotes(b, self.market.updated_at, self.market.available)
+        )
         self.data_page.update_running.connect(self.funds.set_updating)
         self.data_page.update_progress.connect(self.funds.show_progress)
         self.workspace.keys_changed.connect(self.funds.set_active)
@@ -428,6 +440,10 @@ class MainWindow(QMainWindow):
         self.snapshot_label.setText(summary + "  ")
         self.statusBar().showMessage(
             f"{summary}  ·  Fontes: Banco Central, B3, ANBIMA, Tesouro Direto, CVM"
+        )
+        filled = [st.last_date for st in self.data_page._statuses if st.last_date]
+        self.indicator.set_data(
+            f"{max(filled):%d/%m/%Y}" if filled else "", self.data_page.last_dates()
         )
         if self.funds._loaded_once:  # tela Fundos já aberta: recarrega com os dados novos
             self.funds.refresh()

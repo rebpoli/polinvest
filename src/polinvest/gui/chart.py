@@ -367,7 +367,7 @@ class ChartWindow(QWidget):
     def _run(
         self, fn: Callable[[Callable[[str], None]], object], done: Callable[[object], None]
     ) -> None:
-        job = workers.Job(fn)
+        job = workers.Job(fn, f"carregando gráfico de {self.key}")
         job.signals.done.connect(done)
         job.signals.failed.connect(self._failed)
         workers.start(job)
@@ -428,7 +428,7 @@ class ChartWindow(QWidget):
                 with DataStore(db_path) as store:
                     return update_all(store, [sid], progress=progress)
 
-            job = workers.Job(download)
+            job = workers.Job(download, f"baixando {sid}")
             job.signals.progress.connect(lambda m: self.footer.setText(m))
             job.signals.done.connect(lambda _r: self._load_main())
             job.signals.failed.connect(

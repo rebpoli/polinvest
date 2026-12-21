@@ -298,7 +298,7 @@ class FundsPage(QWidget):
         def task(_p: Callable[[str], None]) -> pd.DataFrame:
             return loader()
 
-        job = workers.Job(task)
+        job = workers.Job(task, "carregando a lista de fundos")
         job.signals.done.connect(self._loaded)
         job.signals.failed.connect(lambda m: self.status.setText(f"Falha: {m}"))
         workers.start(job)
