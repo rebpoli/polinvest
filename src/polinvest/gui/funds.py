@@ -113,7 +113,13 @@ COLUMNS: list[tuple[str, str, str, str]] = [
     ),
     ("excess_12m", "vs índ.", "pct", "Retorno em 12 meses menos o do índice de comparação (p.p.)"),
     ("pl", "PL R$ mi", "mi", "Patrimônio líquido, em milhões de reais"),
-    ("taxa_adm", "Taxa", "fee", "Taxa de administração, % a.a. (lâmina ou extrato da CVM)"),
+    (
+        "taxa_adm",
+        "Taxa",
+        "fee",
+        "Taxa de administração, % a.a. (lâmina, extrato ou cadastro da CVM; "
+        "em cinza: histórico do cadastro, pode estar desatualizada)",
+    ),
     ("ret_12m", "12m", "pct", "Retorno em 12 meses da cota (já líquido de taxas, sem impostos)"),
     ("ret_36m_aa", "3a a.a.", "pct", "Retorno de 3 anos, ao ano"),
     ("vol_12m", "Vol 12m", "vol", "Volatilidade anualizada dos retornos diários"),
@@ -162,6 +168,11 @@ def bench_tooltip(row: pd.Series) -> str:
         lines.append(f"Estilo explica {float(r2) * 100:.0f}% da oscilação semanal")
     lines.append("<i>Clique direito → Gráfico com o índice</i>")
     return "<br>".join(lines)
+
+
+def _old_fee(row: pd.Series) -> bool:
+    src = row.get("taxa_src")
+    return isinstance(src, str) and src.startswith("histórico")
 
 
 def score_text(row: pd.Series) -> str:
@@ -362,6 +373,8 @@ class FundsModel(QAbstractTableModel):
             "credit",
         ):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole and kind == "fee" and _old_fee(row):
+            return QColor(theme.MUTED)  # taxa do histórico do cadastro: pode estar desatualizada
         if role == Qt.ItemDataRole.ForegroundRole and kind == "stars":
             return QColor("#f0883e" if bool(row.get("suspeito")) else "#e3b341")
         if (
@@ -381,6 +394,16 @@ class FundsModel(QAbstractTableModel):
                 )
             if kind == "bench":
                 return bench_tooltip(row)
+            if kind == "fee":
+                src = row.get("taxa_src")
+                if not isinstance(src, str) or not src:
+                    return "Taxa não encontrada na lâmina, no extrato nem no cadastro da CVM"
+                warn = (
+                    "<br><i>Taxa antiga, de antes da adaptação à RCVM 175: pode ter mudado.</i>"
+                    if _old_fee(row)
+                    else ""
+                )
+                return f"Fonte: {html.escape(src)}{warn}"
             if kind in ("tipo", "risk", "liq", "credit"):
                 return axis_tooltip(row, col)
             if kind == "stars":

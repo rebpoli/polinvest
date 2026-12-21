@@ -144,6 +144,9 @@ CREATE TABLE IF NOT EXISTS fund_style (      -- análise de estilo e índice de 
     bench_diverge BOOLEAN, te DOUBLE, info_ratio DOUBLE, up_capture DOUBLE, down_capture DOUBLE,
     bench_12m DOUBLE, excess_12m DOUBLE
 );
+CREATE TABLE IF NOT EXISTS fund_fee_hist (   -- histórico do cadastro CVM: última taxa conhecida
+    fund_id VARCHAR PRIMARY KEY, taxa_adm DOUBLE, taxa_perf DOUBLE, desde DATE, taxa_texto BOOLEAN
+);
 CREATE TABLE IF NOT EXISTS fund_extrato (  -- extrato anual CVM: regras do fundo (o mais recente)
     fund_id VARCHAR PRIMARY KEY, date DATE, condominio VARCHAR, dias_resgate DOUBLE,
     dias_conversao DOUBLE, carencia DOUBLE, tipo_dia VARCHAR, taxa_adm DOUBLE, taxa_perf VARCHAR,
@@ -584,6 +587,19 @@ class DataStore:
         d = self._run("SELECT max(date) FROM fund_daily")[0][0]
         return d if isinstance(d, date) else None
 
+    def replace_fund_fee_hist(self, frame: pd.DataFrame) -> None:
+        self.con.register("incoming_fee", frame)
+        try:
+            self._run("BEGIN TRANSACTION")
+            self._run("DELETE FROM fund_fee_hist")
+            self._run("INSERT INTO fund_fee_hist SELECT * FROM incoming_fee")
+            self._run("COMMIT")
+        except Exception:
+            self._run("ROLLBACK")
+            raise
+        finally:
+            self.con.unregister("incoming_fee")
+
     def replace_fund_registry(self, frame: pd.DataFrame) -> None:
         self.con.register("incoming_reg", frame)
         try:
@@ -629,7 +645,7 @@ class DataStore:
         """Cadastro + lâmina + estatísticas de um fundo (dicionário plano)."""
         out: dict[str, object] = {}
         tables = ["fund_registry", "fund_lamina", "fund_stats", "fund_extrato", "fund_portfolio"]
-        tables.append("fund_style")
+        tables += ["fund_style", "fund_fee_hist"]
         if self._run(
             "SELECT count(*) FROM information_schema.tables WHERE table_name = 'fund_rating'"
         )[0][0]:
@@ -700,10 +716,14 @@ class DataStore:
                    CASE WHEN prev THEN 'Previdência (via plano PGBL/VGBL)' ELSE coalesce(r.publico, '') END
                        AS publico, coalesce(r.benchmark, l.indice_ref, '') AS benchmark,
                    s.pl, s.holders,
-                   coalesce(l.taxa_adm, e.taxa_adm, r.taxa_adm) AS taxa_adm,
+                   coalesce(l.taxa_adm, e.taxa_adm, r.taxa_adm, h.taxa_adm) AS taxa_adm,
                    CASE WHEN l.taxa_adm IS NOT NULL THEN 'lâmina'
                         WHEN e.taxa_adm IS NOT NULL THEN 'extrato ' || strftime(e.date, '%m/%Y')
-                        WHEN r.taxa_adm IS NOT NULL THEN 'cadastro antigo' END AS taxa_src,
+                        WHEN r.taxa_adm IS NOT NULL THEN 'cadastro antigo'
+                        WHEN h.taxa_adm IS NOT NULL THEN 'histórico do cadastro, desde '
+                             || strftime(h.desde, '%m/%Y')
+                             || CASE WHEN h.taxa_texto THEN ' (lida do texto)' ELSE '' END
+                   END AS taxa_src,
                    coalesce(l.taxa_perf, e.taxa_perf, r.taxa_perf) AS taxa_perf,
                    l.risco AS risco_lamina, coalesce(l.aplic_min, e.aplic_min) AS aplic_min,
                    coalesce(e.condominio, r.condominio, '') AS condominio,
@@ -722,6 +742,7 @@ class DataStore:
             ) r ON r.fund_id = split_part(s.fund_id, '-', 1)   -- subclasse herda o cadastro da classe
             LEFT JOIN fund_lamina l ON l.fund_id IN (s.fund_id, split_part(s.fund_id, '-', 1))
             LEFT JOIN fund_extrato e ON e.fund_id = split_part(s.fund_id, '-', 1)
+            LEFT JOIN fund_fee_hist h ON h.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_portfolio p ON p.fund_id = split_part(s.fund_id, '-', 1)
             LEFT JOIN fund_style st ON st.fund_id = s.fund_id
             WHERE coalesce(r.exclusivo, false) = false OR prev

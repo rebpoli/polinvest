@@ -133,3 +133,31 @@ def test_style_analysis_and_benchmark() -> None:
         fs.declared_benchmark("IMA-B 5") == "IMAB5"
         and fs.declared_benchmark("DI de um dia") == "CDI"
     )
+
+
+def test_fee_history_from_registry_archive() -> None:
+    import io
+    import zipfile
+
+    from polinvest.data.sources import cvm
+
+    adm = (
+        "CNPJ_FUNDO;DT_REG;TAXA_ADM;INF_TAXA_ADM;DT_INI_TAXA_ADM\n"
+        "11.111.111/0001-11;2010-01-01;2.000000000000;;2015-01-01\n"
+        "11.111.111/0001-11;2010-01-01;1.000000000000;;2021-05-01\n"  # a mais recente vale
+        "22.222.222/0001-22;2010-01-01;;mínimo de R$ 20.000,00 por ano: 0,40% a.a;2019-03-01\n"
+        "33.333.333/0001-33;2010-01-01;;R$ 5.000,00 por mês;2019-03-01\n"  # só reais: descarta
+    )
+    perf = "CNPJ_FUNDO;DT_REG;VL_TAXA_PERFM;DS_TAXA_PERFM;DT_INI_TAXA_PERFM\n11.111.111/0001-11;x;20;;2021-05-01\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("cad_fi_hist_taxa_adm.csv", adm.encode("latin-1"))
+        zf.writestr("cad_fi_hist_taxa_perfm.csv", perf.encode("latin-1"))
+    out = cvm.parse_fee_history(buf.getvalue()).set_index("fund_id")
+    assert (
+        out.loc["11111111000111", "taxa_adm"] == 1.0
+        and out.loc["11111111000111", "taxa_perf"] == 20
+    )
+    assert str(out.loc["11111111000111", "desde"]) == "2021-05-01"
+    assert out.loc["22222222000122", "taxa_adm"] == 0.4 and out.loc["22222222000122", "taxa_texto"]
+    assert "33333333000133" not in out.index

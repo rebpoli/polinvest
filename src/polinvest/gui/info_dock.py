@@ -165,9 +165,13 @@ def describe_fund(fund_id: str, db_path: Path | None) -> str:
         ("lamina.taxa_adm", "lâmina"),
         ("extrato.taxa_adm", "extrato CVM"),
         ("registry.taxa_adm", "cadastro antigo"),
+        ("fee_hist.taxa_adm", "histórico do cadastro CVM"),
     ):
         if g(key) is not None:
             taxa, taxa_src = g(key), src
+            if key.startswith("fee_hist") and g("fee_hist.desde") is not None:
+                d = g("fee_hist.desde")
+                taxa_src += f", desde {d:%m/%Y}; pode ter mudado" if hasattr(d, "strftime") else ""
             break
     days = g("lamina.dias_cotizacao")
     pay = g("lamina.dias_pagamento")

@@ -95,6 +95,18 @@ def update_funds(
         store.record_raw(legacy)
         store.replace_fund_registry(registry)
         store.mark_b3_file("CVM_CADASTRO", len(registry))
+    # 1b) histórico do cadastro: taxa dos fundos que saíram do cad_fi (semanal, ~19 MB)
+    if not store.b3_file_recent("CVM_CAD_HIST", today - timedelta(days=REGISTRY_REFRESH_DAYS)):
+        say("Fundos: baixando histórico do cadastro (taxas)…")
+        try:
+            with store.released():
+                hist = dl.get("cvm", cvm.HISTORY_URL, name="cad_fi_hist.zip", check=cvm.expect_zip)
+                fees = cvm.parse_fee_history(hist.content)
+            store.record_raw(hist)
+            store.replace_fund_fee_hist(fees)
+            store.mark_b3_file("CVM_CAD_HIST", len(fees))
+        except Exception as exc:  # fonte complementar: falhar aqui não impede o resto
+            say(f"Fundos: histórico do cadastro indisponível ({exc})")
     # 2) lâminas dos últimos 24 meses (a mais recente de cada fundo)
     months = cvm.months_between(date(today.year - 2, today.month, 1), today)[-LAMINA_MONTHS:]
     for i, (y, m) in enumerate(months):

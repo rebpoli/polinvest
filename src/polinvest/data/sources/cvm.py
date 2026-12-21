@@ -18,6 +18,7 @@ a seguradora como cotista única, mas é neles que o público investe via PGBL/V
 from __future__ import annotations
 
 import io
+import re
 import tempfile
 import zipfile
 from collections.abc import Iterable
@@ -247,6 +248,63 @@ def months_between(first: date, last: date) -> list[tuple[int, int]]:
 
 
 # --- Extrato anual (dados cadastrais e regras de cada fundo; ~13 mil fundos por ano) -------------
+HISTORY_URL = f"{BASE}CAD/DADOS/cad_fi_hist.zip"
+_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+_BARE = re.compile(r"\s*(\d+(?:[.,]\d+)?)\s*(%\s*(a\.?\s*a\.?)?)?\s*")
+
+
+def fee_from_text(text: str) -> float | None:
+    """Taxa em texto livre do cadastro: "0,05", "1,5% a.a.", "mínimo R$ 25.000,00: 0,40% a.a, ...".
+    Usa o primeiro percentual (a faixa cheia, quando há escalonamento por PL); sem percentual,
+    só aceita um número sozinho. Valores em reais (mínimos anuais) não viram taxa."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    m = _BARE.fullmatch(text) or _PCT.search(text)
+    if m is None:
+        return None
+    value = float(m.group(1).replace(",", "."))
+    return value if 0 <= value <= MAX_FEE else None
+
+
+def parse_fee_history(content: bytes) -> pd.DataFrame:
+    """Histórico do cadastro (cad_fi_hist.zip): a taxa de administração e de performance mais
+    recentes de cada fundo e desde quando valem. Cobre fundos que saíram do cad_fi.csv ao se
+    adaptar à RCVM 175 (o cadastro novo não traz taxas)."""
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        adm = pd.read_csv(
+            zf.open("cad_fi_hist_taxa_adm.csv"), sep=";", encoding="latin-1", dtype=str
+        )
+        perf = pd.read_csv(
+            zf.open("cad_fi_hist_taxa_perfm.csv"), sep=";", encoding="latin-1", dtype=str
+        )
+    adm["fund_id"] = adm["CNPJ_FUNDO"].str.replace(r"\D", "", regex=True)
+    adm["desde"] = pd.to_datetime(adm["DT_INI_TAXA_ADM"], errors="coerce")
+    num = pd.to_numeric(adm["TAXA_ADM"], errors="coerce")
+    txt = adm["INF_TAXA_ADM"].map(fee_from_text).astype(float)
+    adm["taxa_adm"] = num.where(num.notna() & (num <= MAX_FEE), txt)
+    adm["taxa_texto"] = num.isna() & txt.notna()
+    adm = adm.dropna(subset=["taxa_adm"]).sort_values(["fund_id", "desde"])
+    out = adm.drop_duplicates("fund_id", keep="last")[
+        ["fund_id", "taxa_adm", "desde", "taxa_texto"]
+    ]
+    perf["fund_id"] = perf["CNPJ_FUNDO"].str.replace(r"\D", "", regex=True)
+    perf["d"] = pd.to_datetime(perf["DT_INI_TAXA_PERFM"], errors="coerce")
+    perf["v"] = pd.to_numeric(perf["VL_TAXA_PERFM"], errors="coerce")
+    perf = (
+        perf.dropna(subset=["v"])
+        .sort_values(["fund_id", "d"])
+        .drop_duplicates("fund_id", keep="last")
+    )
+    out = out.merge(
+        perf.set_index("fund_id")["v"].rename("taxa_perf"),
+        left_on="fund_id",
+        right_index=True,
+        how="left",
+    )
+    out["desde"] = out["desde"].dt.date
+    return out.reset_index(drop=True)[["fund_id", "taxa_adm", "taxa_perf", "desde", "taxa_texto"]]
+
+
 def extrato_url(year: int) -> str:
     return f"{BASE}DOC/EXTRATO/DADOS/extrato_fi_{year}.csv"
 
