@@ -26,6 +26,7 @@ dependencies = [
     "numpy>=2",
     "pyqtgraph>=0.13.7",
     "openpyxl>=3.1",
+    "pypdf>=5",
 ]
 
 [project.optional-dependencies]

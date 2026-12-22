@@ -275,10 +275,12 @@ class StatusPage(QWidget):
         if isinstance(reg_last, datetime):
             reg_lines.append(f"último em {reg_last:%d/%m %H:%M}")
         level = "ok"
-        if not cvm_docs.pdftotext_available():
+        if not cvm_docs.pdf_available():
             level = "bad"
-            reg_lines.append(f'<span style="color:{BAD}">falta o pdftotext (poppler-utils)</span>')
-            warnings.append("Robô de regulamentos parado: instale poppler-utils (pdftotext)")
+            reg_lines.append(
+                f'<span style="color:{BAD}">sem leitor de PDF (pdftotext ou pypdf)</span>'
+            )
+            warnings.append("Robô de regulamentos parado: instale poppler-utils ou pypdf")
         self.cards["regs"].show(level, reg_lines)
 
         at, (ok_n, total) = self.quotes

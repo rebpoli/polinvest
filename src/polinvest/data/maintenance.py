@@ -21,11 +21,12 @@ import shutil
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import pandas as pd
 
 from polinvest.data.store import DataStore
 
@@ -33,36 +34,44 @@ RAW_KEEP_DAYS = 7  # arquivo baixado sem uso por mais que isso é apagado (dá p
 HOT_DAYS = 7  # fundo aberto/usado nos últimos N dias guarda o histórico diário completo
 DAILY_KEEP_DAYS = 1850  # cota diária dos fundos ativos: ~5 anos (o que as estatísticas usam)
 DETAIL_KEEP_DAYS = 400  # patrimônio, cotistas e fluxos: ~13 meses
-APP_LOCK = "app.lock"
+APP_LOCK_GLOB = "app-*.lock"
 
 
 class AppLock:
-    """Trava de arquivo do app. O app segura em modo compartilhado enquanto está aberto (vários
-    podem rodar); a limpeza pede exclusiva e só segue com o app fechado."""
+    """Trava do app: cada app aberto segura o seu ``app-<pid>.lock``. A limpeza
+    (``acquire(exclusive=True)``) só segue se nenhum desses arquivos estiver travado; os que
+    sobraram de apps já fechados são apagados. Funciona em Linux e Windows."""
 
     def __init__(self, data_dir: Path) -> None:
-        self.path = data_dir / APP_LOCK
+        self.dir = data_dir
         self._fh: Any = None
+        self._path: Path | None = None
 
     def acquire(self, *, exclusive: bool = False) -> bool:
-        try:
-            import fcntl
-        except ImportError:  # Windows: sem trava (Linux é o alvo principal)
-            return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+")  # noqa: SIM115 — fica aberto enquanto a trava vale
-        try:
-            fcntl.flock(fh, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            return False
-        self._fh = fh
+        from polinvest.filelock import try_lock, unlock
+
+        if not exclusive:
+            self._path = self.dir / f"app-{os.getpid()}-{id(self)}.lock"
+            self._fh = try_lock(self._path)
+            return self._fh is not None
+        for path in sorted(self.dir.glob(APP_LOCK_GLOB)):
+            fh = try_lock(path)
+            if fh is None:
+                return False  # um app está aberto
+            unlock(fh)
+            with contextlib.suppress(OSError):
+                path.unlink()  # sobra de um app que já fechou
         return True
 
     def release(self) -> None:
-        if self._fh is not None:
-            self._fh.close()
-            self._fh = None
+        from polinvest.filelock import unlock
+
+        unlock(self._fh)
+        self._fh = None
+        if self._path is not None:
+            with contextlib.suppress(OSError):
+                self._path.unlink()
+            self._path = None
 
 
 # ------------------------------------------------------------------ uso (fundos "quentes")
@@ -77,6 +86,30 @@ def hot_funds(store: DataStore, user_funds: Iterable[str], now: datetime | None 
     )
     out = {str(f).removeprefix("FI:") for f in user_funds}
     out |= {str(r[0]).removeprefix("FI:") for r in used}
+    return out
+
+
+def thin_daily(frame: pd.DataFrame, today: date, hot: Iterable[str] = ()) -> pd.DataFrame:
+    """Retenção já na importação do informe diário (mesma regra de ``compact_fund_daily``):
+    cotas com mais de ``DAILY_KEEP_DAYS`` dias ficam só a última de cada mês; patrimônio,
+    cotistas e fluxos com mais de ``DETAIL_KEEP_DAYS`` dias viram nulos. Fundos ``hot`` (os das
+    carteiras e universos) ficam inteiros."""
+    if frame.empty:
+        return frame
+    frame = frame.reset_index(drop=True)
+    hot_ids = {str(h) for h in hot}
+    dates = pd.to_datetime(frame["date"])
+    ids = frame["fund_id"].astype(str)
+    is_hot = ids.isin(hot_ids) | ids.str.split("-").str[0].isin(hot_ids)
+    old = (dates < pd.Timestamp(today - timedelta(days=DAILY_KEEP_DAYS))) & ~is_hot
+    month = dates.dt.to_period("M")
+    month_end = dates == dates.groupby([ids, month]).transform("max")
+    out = frame[~old | month_end].copy()
+    stale = pd.to_datetime(out["date"]) < pd.Timestamp(today - timedelta(days=DETAIL_KEEP_DAYS))
+    stale &= ~is_hot.loc[out.index]
+    for col in ("pl", "holders", "inflow", "outflow"):
+        if col in out:
+            out.loc[stale, col] = None
     return out
 
 

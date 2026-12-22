@@ -6,7 +6,7 @@ A consulta pública (web.cvm.gov.br/app/fundosweb, sem login) dá, por CNPJ:
 - o **fundo** e os **regulamentos** (vigente e anteriores); em fundos antigos ou de classe única,
   as taxas ficam no próprio regulamento.
 
-Os documentos são PDF (às vezes .docx). O texto sai com ``pdftotext`` (poppler-utils) e as taxas
+Os documentos são PDF (às vezes .docx). O texto sai com ``pdftotext`` (poppler-utils) ou, sem ele, com ``pypdf`` e as taxas
 são lidas **por código**, em camadas: tabelas ("Taxa de Gestão   0,36% a.a."), frases ("a taxa
 global ... é de 1,30% ... ao ano"), quadros de duas colunas e "não serão cobradas taxas". O que o
 código não resolver fica marcado com o trecho da seção de taxas, para revisão (ou um LLM) depois.
@@ -288,11 +288,42 @@ def pdftotext_available() -> bool:
     return shutil.which("pdftotext") is not None
 
 
+def pdf_available() -> bool:
+    """Há como ler PDF: ``pdftotext`` (poppler, melhor layout) ou ``pypdf`` (Python puro, vai
+    junto no instalador do Windows)."""
+    if pdftotext_available():
+        return True
+    try:
+        import pypdf  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _pypdf_text(content: bytes) -> str:
+    import pypdf
+
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(content))
+        pages = []
+        for page in reader.pages:
+            try:
+                pages.append(page.extract_text(extraction_mode="layout"))
+            except Exception:  # página problemática: tenta o modo simples
+                pages.append(page.extract_text() or "")
+        return "\n\f".join(pages)
+    except Exception:  # PDF corrompido/criptografado: sem texto
+        return ""
+
+
 def to_text(content: bytes) -> str:
-    """PDF (pdftotext -layout) ou DOCX (XML do Word) → texto. Vazio se não der para ler."""
+    """PDF (pdftotext -layout, ou pypdf no Windows) ou DOCX (XML do Word) → texto. Vazio se não
+    der para ler."""
     if content[:4] == b"%PDF":
         if not pdftotext_available():
-            raise DocsError("pdftotext não encontrado (instale poppler-utils)")
+            if not pdf_available():
+                raise DocsError("sem leitor de PDF (instale poppler-utils ou pypdf)")
+            return _pypdf_text(content)
         run = subprocess.run(
             ["pdftotext", "-layout", "-q", "-", "-"],
             input=content,

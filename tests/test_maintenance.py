@@ -105,3 +105,24 @@ def test_app_lock_blocks_cleanup(tmp_path: Path) -> None:
     app.release()
     assert clean.acquire(exclusive=True)
     clean.release()
+
+
+def test_thin_daily_at_ingest() -> None:
+    today = date(2026, 12, 18)
+    frame = pd.concat(
+        [_daily("111", date(2015, 1, 2), today), _daily("222", date(2015, 1, 2), today)]
+    )
+    out = mt.thin_daily(frame, today, hot={"222"})
+    old = out[
+        pd.to_datetime(out["date"]) < pd.Timestamp(today - timedelta(days=mt.DAILY_KEEP_DAYS))
+    ]
+    per_month = (
+        old[old["fund_id"] == "111"].groupby(pd.to_datetime(old["date"]).dt.to_period("M")).size()
+    )
+    assert (per_month == 1).all()  # fora de uso: 1 cota por mês antes de ~5 anos
+    assert (old["fund_id"] == "222").sum() > 1000  # em carteira: inteiro
+    stale = out[
+        (out["fund_id"] == "111") & (pd.to_datetime(out["date"]) < pd.Timestamp("2020-01-01"))
+    ]
+    assert stale["pl"].isna().all()
+    assert len(mt.thin_daily(frame.iloc[0:0], today)) == 0

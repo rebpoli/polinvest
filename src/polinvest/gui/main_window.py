@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -491,9 +492,58 @@ class MainWindow(QMainWindow):
             return True
         return datetime.now(UTC) - last > timedelta(hours=AUTO_UPDATE_HOURS)
 
+    def _base_is_empty(self) -> bool:
+        return not any(st.last_date for st in self.data_page._statuses)
+
+    def _first_run(self) -> None:
+        """Primeira execução: base vazia. Carrega em etapas, do mais leve ao mais pesado, e
+        recarrega as telas ao fim de cada uma (o app fica útil em poucos minutos)."""
+        from polinvest.data.catalog import SERIES
+
+        self._stages: list[tuple[str, list[str]]] = [
+            ("índices, juros, inflação, câmbio e Tesouro", [*SERIES, "TESOURO", "OHLC"]),
+            ("cotações da B3 (ETFs, FIIs, ações; do ano atual para trás)",
+             ["COTAHIST", "PROVENTOS"]),
+            ("fundos de investimento da CVM (cotas desde 2015, cadastro, lâminas)", ["FUNDOS"]),
+        ]  # fmt: skip
+        box = QMessageBox(self)
+        box.setWindowTitle("Bem-vindo ao Polinvest")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(
+            "<b>Primeira execução: carregando a base de dados histórica.</b><br><br>"
+            "O app baixa das fontes públicas (Banco Central, Tesouro, B3, CVM, ANBIMA) e guarda "
+            "tudo no seu computador. É feito em 3 etapas, em segundo plano:<ol>"
+            + "".join(f"<li>{html.escape(t)}</li>" for t, _ids in self._stages)
+            + "</ol>A 1ª etapa leva poucos minutos; a carga completa, de 20 a 60 minutos, "
+            "conforme a conexão. Pode usar o app enquanto isso; as telas se atualizam ao fim de "
+            "cada etapa. O progresso aparece na barra de baixo e em <b>Status</b>."
+        )
+        box.setModal(False)
+        box.open()
+        self._welcome = box
+        self.data_page.update_finished.connect(self._next_stage)
+        self._next_stage("", False)
+
+    def _next_stage(self, _msg: str, _failed: bool) -> None:
+        stages = getattr(self, "_stages", [])
+        if not stages:
+            with contextlib.suppress(RuntimeError, TypeError):
+                self.data_page.update_finished.disconnect(self._next_stage)
+            return
+        title, ids = stages.pop(0)
+        n = 3 - len(stages)
+        self.statusBar().showMessage(f"Carga inicial {n}/3: {title}…")
+        if not self.data_page.start_update(ids):
+            stages.insert(0, (title, ids))  # já havia uma rodando: tenta ao fim dela
+
     def _auto_update(self) -> None:
         if not self.data_page.update_btn.isEnabled():
             return  # já há uma atualização rodando
+        if self._base_is_empty():
+            self._first_run()
+            self.settings.last_auto_update = datetime.now(UTC).isoformat()
+            self._save()
+            return
         self.statusBar().showMessage(
             "Atualizando a base diária em segundo plano (a primeira vez baixa anos de histórico)…"
         )

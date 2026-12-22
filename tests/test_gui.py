@@ -277,3 +277,26 @@ def test_removed_session_falls_back_to_overview(qtbot: QtBot) -> None:
     qtbot.addWidget(w)
     w.set_session("synthetic")
     assert w.stack.currentWidget() is w.overview
+
+
+def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
+    """Base vazia: boas-vindas e carga em 3 etapas, da mais leve à mais pesada."""
+    calls: list[list[str] | None] = []
+
+    def updater(
+        store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
+    ) -> list[UpdateResult]:
+        calls.append(ids)
+        return fake_updater(store, progress, ids)
+
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False,
+                   db_path=tmp_path / "db.duckdb", updater=updater)  # fmt: skip
+    qtbot.addWidget(w)
+    assert w._base_is_empty()
+    w._auto_update()
+    assert "Primeira execução" in w._welcome.text()
+    qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
+    assert calls[0] is not None and "CDI" in calls[0] and "TESOURO" in calls[0]
+    assert calls[1] == ["COTAHIST", "PROVENTOS"]
+    assert calls[2] == ["FUNDOS"]
+    w._welcome.close()

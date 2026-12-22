@@ -15,6 +15,7 @@ import pandas as pd
 from polinvest.data.catalog import SERIES, SeriesSpec
 from polinvest.data.derived import DERIVED
 from polinvest.data.download import Downloader, NotFound
+from polinvest.data.maintenance import prune_raw, thin_daily
 from polinvest.data.sources import anbima, b3, b3_events, bcb, cotahist, cvm, cvm_docs, tesouro
 from polinvest.data.store import DataStore
 from polinvest.data.validate import validate
@@ -142,6 +143,7 @@ def update_funds(
         (y, m) for y, m in cvm.months_between(date(max(first_year, cvm.MONTHLY_SINCE), 1, 1), today)
     ]
     keep = store.fund_prev_ids()
+    hot = {f.removeprefix("FI:") for f in _user_funds(store.path.parent)}
     for i, (yy, mm) in enumerate(periods):
         tag = f"{yy}" + (f"{mm:02d}" if mm else "")
         name = f"{DAILY_VERSION}_{tag}"
@@ -163,6 +165,7 @@ def update_funds(
             continue  # mês ainda não publicado
         if cached is None:
             store.record_raw(raw)
+        frame = thin_daily(frame, today, hot)  # base pequena: diário só dos últimos ~5 anos
         new += store.ingest_funds_daily(name, frame)
     # 4) extrato anual (prazo de resgate, taxas, condomínio): últimos 4 anos; os 2 mais novos semanalmente
     for yy in range(today.year - EXTRATO_YEARS + 1, today.year + 1):
@@ -294,8 +297,8 @@ def run_regulation_robot(
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
     stats: dict[str, int] = {}
-    if not cvm_docs.pdftotext_available():
-        say("Regulamentos não lidos — instale poppler-utils (pdftotext)")
+    if not cvm_docs.pdf_available():
+        say("Regulamentos não lidos — sem leitor de PDF (instale poppler-utils ou pypdf)")
         return stats
     with open_store() as store:
         todo = store.regdoc_candidates(batch, prefer=_user_funds(store.path.parent), only=only)
@@ -574,23 +577,6 @@ def update_cotahist(
     new = 0
     if store.b3_missing_dist():
         backfill_dist(store, dl.raw_dir, say)
-    for year in range(first_year, today.year):
-        name = f"A{year}"
-        if store.b3_file_done(name):
-            continue
-        say(f"COTAHIST {year}: baixando arquivo anual…")
-        with store.released():  # download e leitura sem segurar a base
-            raw = dl.get(
-                "b3_cotahist",
-                cotahist.annual_url(year),
-                name=f"COTAHIST_{name}.zip",
-                check=cotahist.expect_zip,
-            )
-            frame = cotahist.parse(raw.content)
-        store.record_raw(raw)
-        new += store.ingest_b3(name, frame)
-        say(f"COTAHIST {year}: ok ({store.b3_count():,} linhas no total)".replace(",", "."))
-
     _lo, last = store.b3_range()
     year_start = date(today.year, 1, 1)
     if (
@@ -636,6 +622,23 @@ def update_cotahist(
                 say(f"COTAHIST {d:%d/%m/%Y}: ok")
         d += timedelta(days=1)
     _lo, last = store.b3_range()
+    # anos anteriores, do mais novo para o mais antigo: os ETFs recentes chegam primeiro
+    for year in range(today.year - 1, first_year - 1, -1):
+        name = f"A{year}"
+        if store.b3_file_done(name):
+            continue
+        say(f"COTAHIST {year}: baixando arquivo anual…")
+        with store.released():  # download e leitura sem segurar a base
+            raw = dl.get(
+                "b3_cotahist",
+                cotahist.annual_url(year),
+                name=f"COTAHIST_{name}.zip",
+                check=cotahist.expect_zip,
+            )
+            frame = cotahist.parse(raw.content)
+        store.record_raw(raw)
+        new += store.ingest_b3(name, frame)
+        say(f"COTAHIST {year}: ok ({store.b3_count():,} linhas no total)".replace(",", "."))
     return UpdateResult("COTAHIST", new, store.b3_count(), last, 0, 0)
 
 
@@ -758,6 +761,12 @@ def update_all(
     finally:
         if downloader is None:
             dl.close()
+    # arquivos baixados sem uso há 7 dias: apaga (todos podem ser baixados de novo)
+    with contextlib.suppress(OSError):
+        pruned = prune_raw(store.raw_dir)
+        if pruned.files and progress:
+            progress(f"Limpeza: {pruned.files} arquivos baixados antigos apagados "
+                     f"({pruned.bytes / 1e6:.0f} MB)")  # fmt: skip
     return results
 
 
@@ -771,34 +780,25 @@ REG_LOCK = "regulamentos.lock"
 class RegLock:
     """Trava de arquivo (na pasta da base) para só um robô de regulamentos rodar por vez —
     dois dividiriam o limite de pedidos da CVM e os dois ficariam lentos. Some sozinha se o
-    processo terminar (flock do sistema)."""
+    processo terminar (Linux e Windows)."""
 
     def __init__(self, data_dir: Path) -> None:
         self.path = data_dir / REG_LOCK
         self._fh: Any = None
 
     def acquire(self) -> bool:
-        try:
-            import fcntl
-        except ImportError:  # Windows: sem trava (Linux é o alvo principal)
+        from polinvest.filelock import try_lock
+
+        if self._fh is not None:
             return True
-        fh = open(self.path, "a+")  # noqa: SIM115 — fica aberto enquanto a trava vale
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            return False
-        fh.seek(0)
-        fh.truncate()
-        fh.write(str(os.getpid()))
-        fh.flush()
-        self._fh = fh
-        return True
+        self._fh = try_lock(self.path)
+        return self._fh is not None
 
     def release(self) -> None:
-        if self._fh is not None:
-            self._fh.close()
-            self._fh = None
+        from polinvest.filelock import unlock
+
+        unlock(self._fh)
+        self._fh = None
 
     def held_elsewhere(self) -> bool:
         """Outro processo está com a trava (sem tomá-la)."""

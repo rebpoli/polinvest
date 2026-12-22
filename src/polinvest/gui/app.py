@@ -35,6 +35,8 @@ def _pick_platform() -> None:
     """Escolhe o backend gráfico do Qt, respeitando escolhas explícitas diferentes de 'xcb'.
 
     O plugin xcb do Qt 6 exige libxcb-cursor0; sem ela, usa Wayland (WSLg) quando houver."""
+    if not sys.platform.startswith("linux"):
+        return  # Windows/macOS: o Qt escolhe sozinho
     current = os.environ.get("QT_QPA_PLATFORM", "")
     if current not in ("", "xcb"):
         return
