@@ -1,10 +1,14 @@
 """Escolha do backend gráfico do Qt (gui.app._pick_platform)."""
 
+import sys
 from pathlib import Path
 
 import pytest
 
 from polinvest.gui import app
+
+# o ajuste de Wayland/xcb só existe no Linux (no Windows o Qt escolhe sozinho)
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="só no Linux")
 
 
 @pytest.fixture
@@ -22,6 +26,7 @@ def test_respects_explicit_platform(env: Path, monkeypatch: pytest.MonkeyPatch) 
     assert app.os.environ["QT_QPA_PLATFORM"] == "offscreen"
 
 
+@linux_only
 def test_finds_wslg_socket_outside_xdg_runtime(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (env / "wslg").mkdir()
     (env / "wslg" / "wayland-0").touch()
@@ -34,6 +39,7 @@ def test_finds_wslg_socket_outside_xdg_runtime(env: Path, monkeypatch: pytest.Mo
     assert app.os.environ["QT_QPA_PLATFORM"] == "wayland;xcb"
 
 
+@linux_only
 def test_prefers_xcb_when_cursor_lib_present(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (env / "xdg").mkdir()
     (env / "xdg" / "wayland-0").touch()
@@ -46,5 +52,12 @@ def test_prefers_xcb_when_cursor_lib_present(env: Path, monkeypatch: pytest.Monk
 
 
 def test_no_wayland_leaves_env_untouched(env: Path) -> None:
+    app._pick_platform()
+    assert "QT_QPA_PLATFORM" not in app.os.environ
+
+
+def test_not_linux_leaves_env_untouched(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app.sys, "platform", "win32")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     app._pick_platform()
     assert "QT_QPA_PLATFORM" not in app.os.environ

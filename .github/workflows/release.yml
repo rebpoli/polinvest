@@ -1,0 +1,90 @@
+name: Release
+
+# Uma tag "v1.2.3" (ou "v1.2.3-rc1") gera os executáveis e publica num Release do GitHub.
+# Manual (Actions → Release → Run workflow): só gera os artefatos, sem publicar.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Versão
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="0.0.0-dev"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+      - name: Bibliotecas do sistema para o Qt (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libfontconfig1 libdbus-1-3
+      - name: Instalar
+        run: pip install . "pyinstaller>=6.10"
+      - name: Empacotar (PyInstaller)
+        run: pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/polinvest.spec
+
+      - name: Teste do executável (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\Polinvest\Polinvest.exe -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Polinvest.exe --smoke-test saiu com $($p.ExitCode)" }
+          dist\Polinvest\polinvest-cli.exe --help
+      - name: Teste do executável (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          QT_QPA_PLATFORM=offscreen dist/Polinvest/Polinvest --smoke-test
+          dist/Polinvest/polinvest --help
+
+      - name: Zip portátil e instalador (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\Polinvest -DestinationPath "dist\Polinvest-$env:VERSION-windows-portatil.zip"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" packaging\polinvest.iss
+      - name: Pacote (Linux)
+        if: runner.os == 'Linux'
+        run: tar -C dist -czf "dist/Polinvest-$VERSION-linux-x86_64.tar.gz" Polinvest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polinvest-${{ runner.os }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          prerelease: ${{ contains(github.ref, '-') }}
+          generate_release_notes: true
+          body: |
+            **Windows:** baixe o instalador (`…-windows-setup.exe`) ou o zip portátil (descompacte e abra `Polinvest.exe`). Ainda sem assinatura digital: o Windows pode mostrar "o Windows protegeu o computador" → *Mais informações* → *Executar assim mesmo*.
+            **Linux:** descompacte o `.tar.gz` e rode `Polinvest/Polinvest`.
+            Na primeira execução o app baixa a base histórica das fontes públicas (20–60 min, em segundo plano).
+            Software livre (AGPL-3.0). Não é recomendação de investimento.

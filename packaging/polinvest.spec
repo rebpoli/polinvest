@@ -1,0 +1,64 @@
+# -*- mode: python ; coding: utf-8 -*-
+# Empacotamento com PyInstaller (modo pasta): `pyinstaller packaging/polinvest.spec`.
+# Gera dist/Polinvest/ com o app (Polinvest, sem console) e o comando de terminal (polinvest).
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+ROOT = Path(SPECPATH).parent
+WIN = sys.platform == "win32"
+
+hidden = collect_submodules("polinvest") + collect_submodules("pyqtgraph")
+datas = collect_data_files("pyqtgraph") + [
+    (str(ROOT / "LICENSE"), "."),
+    (str(ROOT / "DISCLAIMER.md"), "."),
+    (str(ROOT / "README.md"), "."),
+]
+# o pyqtgraph tenta outros bindings do Qt; só usamos o PySide6
+excludes = ["PyQt5", "PyQt6", "PySide2", "tkinter", "matplotlib", "IPython", "pytest"]
+
+
+def analysis(script):
+    return Analysis(
+        [str(ROOT / "packaging" / script)],
+        pathex=[str(ROOT / "src")],
+        hiddenimports=hidden,
+        datas=datas,
+        excludes=excludes,
+        noarchive=False,
+    )
+
+
+gui_a = analysis("polinvest_gui.py")
+cli_a = analysis("polinvest_cli.py")
+MERGE((gui_a, "polinvest_gui", "Polinvest"), (cli_a, "polinvest_cli", "polinvest"))
+
+gui_exe = EXE(
+    PYZ(gui_a.pure),
+    gui_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="Polinvest",
+    console=False,
+    upx=False,
+)
+cli_exe = EXE(
+    PYZ(cli_a.pure),
+    cli_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="polinvest" if not WIN else "polinvest-cli",
+    console=True,
+    upx=False,
+)
+COLLECT(
+    gui_exe,
+    gui_a.binaries,
+    gui_a.datas,
+    cli_exe,
+    cli_a.binaries,
+    cli_a.datas,
+    name="Polinvest",
+    upx=False,
+)

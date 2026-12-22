@@ -22,6 +22,24 @@ A ideia do projeto é **dar transparência a todos os processos**: nada de caixa
 - **Erros são esperados e corrigíveis**: transparência não garante acerto; serve para que os erros
   apareçam. Achou um? [Abra uma issue](CONTRIBUTING.md).
 
+## Baixar e usar (Windows e Linux)
+
+Na página [Releases](https://github.com/rebpoli/polinvest/releases):
+
+- **Windows:** o instalador `Polinvest-…-windows-setup.exe` (não pede administrador) ou o zip
+  portátil (descompacte e abra `Polinvest.exe`). Ainda sem assinatura digital: se o Windows
+  mostrar "o Windows protegeu o computador", clique em *Mais informações* → *Executar assim mesmo*.
+- **Linux:** descompacte o `.tar.gz` e rode `Polinvest/Polinvest`.
+
+Nada mais precisa ser instalado. Na primeira execução o app baixa a base histórica das fontes
+públicas, em 3 etapas e em segundo plano (de 20 a 60 minutos, conforme a conexão). A base fica em
+`%LOCALAPPDATA%\polinvest` (Windows) ou `~/.local/share/polinvest` (Linux).
+
+**Gerar um release:** empurre uma tag `vX.Y.Z` (ex.: `git tag v0.1.0 && git push origin v0.1.0`).
+O GitHub Actions (`.github/workflows/release.yml`) testa, empacota com PyInstaller
+(`packaging/polinvest.spec`), monta o instalador (Inno Setup, `packaging/polinvest.iss`) e publica
+tudo no Release. Tags com sufixo (`v0.1.0-rc1`) saem como pré-release.
+
 ## Rodando (Linux / WSL2)
 ```bash
 python3 -m venv .venv

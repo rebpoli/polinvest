@@ -48,7 +48,32 @@ def _pick_platform() -> None:
     os.environ["QT_QPA_PLATFORM"] = "xcb;wayland" if has_xcb_cursor else "wayland;xcb"
 
 
+def smoke_test() -> int:
+    """Abre a janela principal sem tela, numa pasta de dados temporária, e sai: o build confere
+    que o executável empacotado tem tudo de que precisa (``Polinvest --smoke-test``)."""
+    import tempfile
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["POLINVEST_DATA_DIR"] = tmp
+        app = QApplication(sys.argv[:1])
+        app.setStyleSheet(STYLESHEET)
+        window = MainWindow(Settings(), persist=False, auto_refresh=False)
+        window.show()
+        for name in ("chart", "funds", "profile", "simulator", "optimizer", "status"):
+            window.set_session(name)
+            app.processEvents()
+        from polinvest.data.sources import cvm_docs
+
+        print("ok: janela aberta; leitor de PDF:", "sim" if cvm_docs.pdf_available() else "não")
+        window.close()
+        workers.wait_all(10000)
+    return 0
+
+
 def main() -> int:
+    if "--smoke-test" in sys.argv:
+        return smoke_test()
     _pick_platform()
     from polinvest.data.maintenance import AppLock
     from polinvest.data.store import default_db_path

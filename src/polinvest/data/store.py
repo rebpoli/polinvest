@@ -275,6 +275,13 @@ class DataStoreBusy(RuntimeError):
     """A base está aberta para escrita por outro processo (ex.: 'polinvest data update')."""
 
 
+def _is_busy(exc: Exception) -> bool:
+    """A base está aberta por outro processo (Linux: "lock"; Windows: "used by another
+    process" / "already open")."""
+    text = str(exc).lower()
+    return any(k in text for k in ("lock", "another process", "already open"))
+
+
 def _connect(path: Path, wait_seconds: float) -> duckdb.DuckDBPyConnection:
     """Abre a base; se outro processo a estiver usando, tenta de novo por alguns segundos."""
     deadline = time.monotonic() + wait_seconds
@@ -282,7 +289,7 @@ def _connect(path: Path, wait_seconds: float) -> duckdb.DuckDBPyConnection:
         try:
             return duckdb.connect(str(path))
         except duckdb.IOException as exc:
-            if "lock" not in str(exc).lower():
+            if not _is_busy(exc):
                 raise
             if time.monotonic() >= deadline:
                 pid = str(exc).split("PID ")[-1].split(")")[0] if "PID " in str(exc) else "?"
