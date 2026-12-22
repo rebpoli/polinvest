@@ -95,7 +95,9 @@ WITH raw AS (
     FROM norm WHERE quota > 0
 )
 SELECT fund_id, date, quota, pl, holders, inflow, outflow
-FROM kept WHERE max_holders >= 2 OR list_contains(?, split_part(fund_id, '-', 1))
+FROM kept
+WHERE max_holders >= 2
+   OR split_part(fund_id, '-', 1) IN (SELECT id FROM keep_ids)  -- junção por hash, não lista
 """
 
 
@@ -130,7 +132,8 @@ def parse_daily(content: bytes, keep: Iterable[str] = ()) -> pd.DataFrame:
         _union_columns(paths)
         con = duckdb.connect()
         try:
-            return con.execute(_DAILY_SQL, [[str(p) for p in paths], sorted(set(keep))]).df()
+            con.register("keep_ids", pd.DataFrame({"id": sorted(set(keep))}, dtype=str))
+            return con.execute(_DAILY_SQL, [[str(p) for p in paths]]).df()
         finally:
             con.close()
 
@@ -417,6 +420,12 @@ def _bucket(block: int, aplic: str, ativo: str) -> str | None:
     return None  # derivativos, termo, empréstimo de ações tomado, valores a pagar/receber, swaps
 
 
+_LABEL_COLS = (
+    "TP_APLIC", "TP_TITPUB", "DT_VENC", "NM_FUNDO_CLASSE_SUBCLASSE_COTA", "CD_ATIVO",
+    "DS_ATIVO", "TP_ATIVO", "EMISSOR", "DS_ATIVO_EXTERIOR",
+)  # fmt: skip
+
+
 def _label(block: int, row: dict[str, str]) -> str:
     g = row.get
     if block == 1:
@@ -458,7 +467,6 @@ def parse_cda(content: bytes) -> pd.DataFrame:
             if df.empty or "CNPJ_FUNDO_CLASSE" not in df:
                 continue
             value = pd.to_numeric(df["VL_MERC_POS_FINAL"], errors="coerce")
-            records = df.to_dict("records")
             aplic = df.get("TP_APLIC", pd.Series("", index=df.index))
             ativo = df.get("TP_ATIVO", pd.Series("", index=df.index))
             bucket: list[str | None]
@@ -467,7 +475,9 @@ def parse_cda(content: bytes) -> pd.DataFrame:
                 label = ["Posição confidencial (" + a + ")" for a in aplic]
             else:
                 bucket = [_bucket(block, a, t) for a, t in zip(aplic, ativo, strict=True)]
-                label = [_label(block, r) for r in records]
+                # só as colunas do rótulo: converter o arquivo inteiro em dicts levava ~15 s/mês
+                cols = [c for c in _LABEL_COLS if c in df.columns]
+                label = [_label(block, r) for r in df[cols].to_dict("records")]
             child = (
                 _digits(df["CNPJ_FUNDO_CLASSE_COTA"])
                 if "CNPJ_FUNDO_CLASSE_COTA" in df
