@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from polinvest import fmt
 from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.market import exposure as expo
 from polinvest.market import profile as pf
 from polinvest.market.profile import LABELS, Bands
 
@@ -252,6 +253,59 @@ class ValueField(QWidget):
     def _changed(self, _v: int) -> None:
         self._show()
         self.changed.emit()
+
+
+class AversionGrid(QWidget):
+    """Aversão a riscos: um nível (evitar / pouca / moderada / sem limite) por risco, em duas
+    colunas compactas. Cada nível vira um teto de exposição da carteira (``exposure.CAPS``)."""
+
+    changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 2, 0, 2)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(3)
+        self.combos: dict[str, QComboBox] = {}
+        short = {"dolar": "Dólar/exterior", "rv_eua": "RV EUA", "duration_br": "Juros (duration)",
+                 "ipca": "IPCA (mínimo)"}  # fmt: skip
+        for i, key in enumerate(expo.ALL_KEYS):
+            title = short.get(key, expo.label_of(key))
+            lb = QLabel(title)
+            combo = QComboBox()
+            for lv in expo.levels_for(key):
+                combo.addItem(expo.LEVEL_TEXT[lv], lv)
+            explain = expo.CONCENTRATION_SHORT if key == expo.CONCENTRATION else next(
+                e.short for e in expo.EXPOSURES if e.key == key
+            )  # fmt: skip
+            what = {expo.CONCENTRATION: "peso máximo por ativo e por gestora",
+                    "duration_br": "duration máxima da carteira",
+                    "ipca": "mínimo da carteira"}.get(key, "teto da carteira")  # fmt: skip
+            tip = icons.tip(expo.label_of(key),
+                            f"{explain}<br>Nível → {what}: {expo.levels_text(key)}.",
+                            "O Otimizador descarta as carteiras fora do limite (exposição = soma "
+                            "dos pesos × exposição de cada ativo; dado faltando conta como "
+                            "exposto).")  # fmt: skip
+            lb.setToolTip(tip)
+            combo.setToolTip(tip)
+            combo.currentIndexChanged.connect(lambda _i: self.changed.emit())
+            row, col = divmod(i, 2)
+            grid.addWidget(lb, row, col * 2)
+            grid.addWidget(combo, row, col * 2 + 1)
+            self.combos[key] = combo
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+
+    def levels(self) -> dict[str, str]:
+        return {k: str(c.currentData()) for k, c in self.combos.items()}
+
+    def set_levels(self, levels: dict[str, str]) -> None:
+        lv = expo.normalize_levels(levels)
+        for k, c in self.combos.items():
+            c.blockSignals(True)
+            c.setCurrentIndex(max(0, c.findData(lv[k])))
+            c.blockSignals(False)
 
 
 def section(title: str) -> QLabel:
@@ -490,6 +544,19 @@ class ProfilePage(QWidget):
         col.addWidget(self.k)
         col.addWidget(self.horizon)
 
+        aversion_title = section("Aversão a riscos")
+        aversion_title.setToolTip(icons.tip(
+            "Aversão a riscos",
+            "Quanto de cada risco você aceita. Cada nível vira um teto da exposição da carteira "
+            "(evitar = 0%; a concentração é o peso máximo de um ativo). O rótulo traz níveis "
+            "padrão; mude à vontade.",
+            "Tetos por nível (sem limite = 100%):<br>"
+            + expo.caps_table_text().replace("\n", "<br>"),
+        ))  # fmt: skip
+        col.addWidget(aversion_title)
+        self.aversion = AversionGrid()
+        col.addWidget(self.aversion)
+
         cur_row = QHBoxLayout()
         cur_row.addWidget(QLabel("Moeda"))
         self.currency = QComboBox()
@@ -506,8 +573,8 @@ class ProfilePage(QWidget):
         col.addLayout(cur_row)
         self.reset_btn = icons.button("Voltar ao padrão do rótulo", "refresh",
                                       "Voltar ao padrão",
-                                      "Reposiciona todas as faixas no padrão do rótulo mais "
-                                      "próximo.")  # fmt: skip
+                                      "Reposiciona todas as faixas e os níveis de aversão a "
+                                      "riscos no padrão do rótulo mais próximo.")  # fmt: skip
         self.reset_btn.clicked.connect(lambda: self.choose_label(self._label))
         col.addWidget(self.reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
         col.addStretch(1)
@@ -651,6 +718,7 @@ class ProfilePage(QWidget):
         for w in (self.vol, self.dd, self.worst12, self.recovery, self.k,
                   self.horizon):  # fmt: skip
             w.changed.connect(self._from_widgets)
+        self.aversion.changed.connect(self._from_widgets)
         self.currency.currentTextChanged.connect(lambda _t: self._basis_changed())
         self.real_btn.toggled.connect(lambda _on: self._basis_changed())
         self.paths_btn.toggled.connect(lambda _on: self._refresh())
@@ -716,6 +784,7 @@ class ProfilePage(QWidget):
         self.recovery.set_value(None if b.recovery_months is None else float(b.recovery_months))
         self.k.set_value(float(b.k))
         self.horizon.set_value(float(b.horizon_years))
+        self.aversion.set_levels(pf.levels(b))
         for w in (self.currency, self.real_btn):
             w.blockSignals(True)
         self.currency.setCurrentText(b.currency)
@@ -733,6 +802,7 @@ class ProfilePage(QWidget):
             recovery_months=None if rec is None else int(rec),
             k=int(self.k.number()),
             horizon_years=int(self.horizon.number()),
+            aversion=expo.as_pairs(self.aversion.levels()),
         )
         self._label = LABELS[round(pf.label_position(self._bands))]
         self._refresh()
@@ -763,6 +833,7 @@ class ProfilePage(QWidget):
                 and d.k == b.k
                 and b.worst_12m is None
                 and b.recovery_months is None
+                and pf.levels(d) == pf.levels(b)
             )
             if same:
                 return label
@@ -1026,7 +1097,7 @@ class ProfilePage(QWidget):
     def _estimate_key(self) -> tuple[Any, ...]:
         b = self._bands
         return (*self._basis(), self._yahoo, b.k, round(b.vol[1], 4), round(b.max_dd, 4),
-                b.worst_12m, b.recovery_months, b.horizon_years)  # fmt: skip
+                b.worst_12m, b.recovery_months, b.horizon_years, b.aversion)  # fmt: skip
 
     def _request_estimate(self) -> None:
         """Retorno esperado = o máximo que o histórico permitiu dentro dos limites (em fundo)."""
@@ -1070,6 +1141,11 @@ class ProfilePage(QWidget):
         body = (f"Melhor carteira nos limites: {pf.describe_portfolio(est.weights, names)}. "
                 f"Pior janela de {n} {'ano' if n == 1 else 'anos'}: {pct(est.worst_horizon, 1)} "
                 f"a.a.; volatilidade {pct(est.vol, 1)}; pior queda {pct(abs(est.max_dd), 0)}.")  # fmt: skip
+        if est.binding:
+            lim = ", ".join(f"{expo.label_lower(k)} {expo.fmt_limit(k, est.caps[k])}"
+                            for k in est.binding if k in est.caps)  # fmt: skip
+            body += (f" <span style='color:{theme.MUTED}'>Limitada pela aversão a riscos: "
+                     f"{lim}.</span>")  # fmt: skip
         if not est.feasible:
             body = (
                 f"<span style='color:{WARN}'>Nenhuma carteira respeitou todos os limites; "

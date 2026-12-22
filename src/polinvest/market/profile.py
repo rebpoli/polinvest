@@ -20,11 +20,13 @@ Ideias principais (todas visíveis ao usuário na tela de Perfil):
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from polinvest.market import exposure
 
 LABELS = ["Ultraconservador", "Conservador", "Moderado", "Arrojado", "Agressivo"]
 
@@ -43,6 +45,18 @@ class Bands:
     currency: str = "BRL"
     real: bool = True
     horizon_years: int = 10
+    # aversão a riscos: (risco, nível) só dos riscos com limite (exposure.ALL_KEYS / LEVELS);
+    # vazio = sem limite em nenhum. Os rótulos trazem níveis padrão (exposure.LABEL_DEFAULTS).
+    aversion: tuple[tuple[str, str], ...] = ()
+
+
+def levels(bands: Bands) -> dict[str, str]:
+    """Nível de aversão de cada risco (todos os de ``exposure.ALL_KEYS``)."""
+    return exposure.normalize_levels(dict(bands.aversion))
+
+
+def with_levels(bands: Bands, lv: dict[str, str]) -> Bands:
+    return replace(bands, aversion=exposure.as_pairs(lv))
 
 
 # carteiras-modelo transparentes por rótulo (chaves do universo) — âncora e calibração.
@@ -134,7 +148,7 @@ def default_bands(
     real: bool = True,
     horizon_years: int = 10,
 ) -> Bands:
-    """Faixas padrão do rótulo. O potencial vem de ``calibration`` (mesma moeda e base
+    """Faixas (e níveis de aversão a riscos) padrão do rótulo. O potencial vem de ``calibration`` (mesma moeda e base
     nominal/real do painel calibrado) ou, sem ela, de ``DEFAULT_POTENTIAL`` (real; somada a
     inflação suposta em ``ASSUMED_INFLATION`` quando ``real`` é False)."""
     if label not in LABELS:
@@ -157,6 +171,7 @@ def default_bands(
         currency=currency,
         real=real,
         horizon_years=horizon_years,
+        aversion=exposure.as_pairs(exposure.default_levels(label)),
     )
 
 
@@ -371,6 +386,15 @@ def coherence(bands: Bands, frontier: pd.DataFrame | None = None) -> str | None:
             f"A perda em 12 meses ({_pct(bands.worst_12m)}) passa da pior queda permitida "
             f"({_pct(bands.max_dd)}): o limite de 12 meses não restringe nada."
         )
+    conc = levels(bands).get("concentracao", "sem_limite")
+    cap = exposure.limit(exposure.CONCENTRATION, conc)
+    if cap * bands.k < 1 - 1e-9:
+        msg_c = (
+            f"Com no máximo {bands.k} {'ativo' if bands.k == 1 else 'ativos'} e até "
+            f"{_pct(cap)} em cada um, só fecha 100% com caixa (CDI, Selic): aumente o nº de "
+            "ativos ou aceite mais concentração."
+        )
+        msgs.append(msg_c)
     if frontier is not None and not frontier.empty:
         msg = _frontier_check(bands, frontier)
         if msg:
@@ -417,6 +441,8 @@ class Estimate:
     feasible: bool  # False: nenhuma respeitou; é a mais próxima
     tested: int
     period: tuple[pd.Timestamp, pd.Timestamp] | None
+    binding: list[str] = field(default_factory=list)  # tetos de exposição em que ela encostou
+    caps: dict[str, float] = field(default_factory=dict)  # tetos ativos da aversão a riscos
 
 
 def estimate_best(panel: Any, bands: Bands, keys: list[str] | None = None) -> Estimate | None:
@@ -441,6 +467,8 @@ def estimate_best(panel: Any, bands: Bands, keys: list[str] | None = None) -> Es
         feasible=bool(row.get("in_bands", True)),
         tested=res.tested,
         period=res.period,
+        binding=list(res.exposure_binding),
+        caps=dict(res.exposure_caps),
     )
 
 
@@ -460,11 +488,13 @@ def to_dict(bands: Bands) -> dict[str, Any]:
     for key in ("vol", "potential", "fx"):
         if d[key] is not None:
             d[key] = [float(x) for x in d[key]]
+    d["aversion"] = levels(bands)  # todos os riscos, por extenso
     return d
 
 
 def from_dict(data: dict[str, Any]) -> Bands:
-    """Inverso de ``to_dict``; ignora chaves desconhecidas e usa o padrão das que faltam."""
+    """Inverso de ``to_dict``; ignora chaves desconhecidas e usa o padrão das que faltam (sem
+    a aversão a riscos, salva antes dela existir: os níveis padrão do rótulo mais próximo)."""
     base = default_bands("Moderado")
     d = to_dict(base)
     d.update({k: v for k, v in data.items() if k in d})
@@ -473,7 +503,7 @@ def from_dict(data: dict[str, Any]) -> Bands:
         a, b = v
         return float(a), float(b)
 
-    return Bands(
+    out = Bands(
         vol=pair(d["vol"]),
         max_dd=float(d["max_dd"]),
         potential=pair(d["potential"]),
@@ -485,3 +515,11 @@ def from_dict(data: dict[str, Any]) -> Bands:
         real=bool(d["real"]),
         horizon_years=int(d["horizon_years"]),
     )
+    raw = data.get("aversion")
+    if isinstance(raw, dict):
+        lv = exposure.normalize_levels(raw)
+    elif isinstance(raw, (list, tuple)):
+        lv = exposure.normalize_levels({str(a): str(b) for a, b in raw})
+    else:
+        lv = exposure.default_levels(LABELS[round(label_position(out))])
+    return with_levels(out, lv)
