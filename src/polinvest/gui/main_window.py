@@ -178,7 +178,7 @@ class MainWindow(QMainWindow):
 
         self.info = InfoDock(db_path, self)
         self.optimizer.details.connect(self.info.show_html)
-        self.simulator.focused.connect(lambda k: self.info.show_key(k, force=True))
+        self.simulator.details.connect(self.info.show_html)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
 
         workers.activity().log_file = (db_path or default_db_path()).parent / "atividades.log"

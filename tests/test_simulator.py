@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from PySide6.QtCore import Qt
 from pytestqt.qtbot import QtBot
 
 from polinvest.gui import simulator as sim
@@ -262,14 +263,34 @@ def test_only_portfolios_from_library(qtbot: QtBot, tmp_path: Path, fakes: None)
     n = len(page.editors)
     assert n == sim.MAX_PORTFOLIOS - 1
     assert not hasattr(page, "save_portfolio")  # não cria nem salva carteira aqui
-    page._fill_add_menu()
-    texts = [a.text() for a in page.add_menu.actions()]
-    assert not any("em branco" in t for t in texts) and any("Carteiras" in t for t in texts)
+    # todas as carteiras da sessão Carteiras aparecem na lista; as simuladas, marcadas
+    assert page.plist.count() == len(lib)
+    checked = [page.plist.item(i) for i in range(page.plist.count())
+               if page.plist.item(i).checkState() == Qt.CheckState.Checked]  # fmt: skip
+    assert len(checked) == n and all(" · " in it.text() for it in checked)
     shown = {e.pid for e in page.editors}
     other = next(p for p in lib if p.id not in shown)
     page.show_portfolio(other.id)
     assert len(page.editors) == n + 1 and page.editors[-1].pid == other.id
-    # mudou na sessão Carteiras → a aba acompanha; apagou → a aba sai
+    # marcar uma 5ª (já há 4) não entra
+    fifth = next(p for p in lib if p.id not in {e.pid for e in page.editors})
+    it5 = page._item_for(fifth.id)
+    assert it5 is not None
+    it5.setCheckState(Qt.CheckState.Checked)
+    assert fifth.id not in {e.pid for e in page.editors}
+    # desmarcar tira da simulação
+    it = page._item_for(other.id)
+    assert it is not None
+    it.setCheckState(Qt.CheckState.Unchecked)
+    assert other.id not in {e.pid for e in page.editors}
+    page.show_portfolio(other.id)
+    # selecionar na lista → composição (com pizza) no painel Sobre
+    seen: list[tuple[str, str]] = []
+    page.details.connect(lambda k, h: seen.append((k, h)))
+    page.plist.setCurrentRow(-1)
+    page.plist.setCurrentItem(page._item_for(other.id))
+    assert seen and seen[-1][0] == f"sim:{other.id}" and "data:image/png" in seen[-1][1]
+    # mudou na sessão Carteiras → acompanha; apagou → sai
     other.holdings[0].weight = 0.25
     other.holdings[1].weight = 0.75
     other.name = "Renomeada"
@@ -280,11 +301,17 @@ def test_only_portfolios_from_library(qtbot: QtBot, tmp_path: Path, fakes: None)
     lib.remove(other)
     page.refresh_from_library()
     assert other.id not in {e.pid for e in page.editors}
-    # pedir para editar → sinal com o id
+    # pedir para editar → sinal com o id da selecionada
     got: list[str] = []
     page.edit_portfolio.connect(got.append)
-    page.editors[0].edit_btn.click()
-    assert got == [page.editors[0].pid]
+    page.plist.setCurrentRow(0)
+    page.edit_btn.click()
+    assert got == [page.plist.item(0).data(Qt.ItemDataRole.UserRole)]
+
+
+def test_display_name_drops_composition() -> None:
+    assert sim.display_name("Otimizada #1: 55% BOVA11 · 45% CDI") == "Otimizada #1"
+    assert sim.display_name("Renda: fixa") == "Renda: fixa"
 
 
 def test_empty_library_shows_hint(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:

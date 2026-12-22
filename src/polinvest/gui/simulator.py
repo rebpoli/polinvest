@@ -10,6 +10,7 @@ O trabalho pesado (painel de retornos e simulações) roda fora da thread da int
 
 from __future__ import annotations
 
+import html
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -34,7 +35,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -121,7 +121,7 @@ FEW_INDEPENDENT = 3.0  # menos janelas independentes que isso: pouca evidência
 # --- parâmetros e cálculo (sem tela) ------------------------------------------------------------
 @dataclass(frozen=True)
 class SimParams:
-    """Parâmetros comuns a todas as carteiras."""
+    """Parâmetros da simulação (comuns a todas as carteiras)."""
 
     currency: str = "BRL"
     real: bool = False
@@ -594,89 +594,75 @@ def transparency_text(out: SimOutput, assets: dict[str, Asset], *, extra: str = 
 
 
 # --- carteira (somente leitura: definida na sessão Carteiras) ---------------------------------
-class PortfolioView(QWidget):
-    """Uma carteira da sessão Carteiras, só para ver: nome, pesos e um atalho para editar lá."""
+def display_name(name: str) -> str:
+    """Nome para rótulos e legendas: sem a composição que nomes antigos do Otimizador traziam
+    ("Otimizada #1: 55% BOVA11 · …" → "Otimizada #1")."""
+    head, sep, tail = name.partition(": ")
+    return head if sep and "%" in tail else name
 
-    edit_requested = Signal(str)  # id da carteira
-    focused = Signal(str)  # ativo selecionado → painel Sobre
+
+class Slot:
+    """Carteira da sessão Carteiras posta na simulação (letra e cor), com os nomes dos ativos."""
 
     def __init__(self, letter: str, pid: str, name: str, weights: dict[str, float],
                  labels: dict[str, str] | None = None) -> None:  # fmt: skip
-        super().__init__()
         self.letter = letter
         self.pid = pid
         self._name = name
         self._weights: dict[str, float] = {}
         self._labels: dict[str, str] = {}
-        self._full: dict[str, str] = {}  # nome da base (dica); o rótulo guardado pode ser apelido
-        self._keys: list[str] = []
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 6, 4, 4)
-        lay.setSpacing(4)
-        row = QHBoxLayout()
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {COLORS[LETTERS.index(letter)]}; font-size: 14pt;")
-        row.addWidget(dot)
-        self.title = QLabel()
-        self.title.setStyleSheet("font-weight: 600;")
-        row.addWidget(self.title, 1)
-        self.edit_btn = icons.button("Editar em Carteiras", "grid", "Editar em Carteiras",
-                                     "A carteira é definida na sessão Carteiras: abre lá para "
-                                     "mudar ativos e pesos.")  # fmt: skip
-        self.edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.pid))
-        row.addWidget(self.edit_btn)
-        lay.addLayout(row)
-        self.table = _table(0, 2)
-        self.table.setHorizontalHeaderLabels(["Peso", "Ativo"])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setMouseTracking(True)
-        self.table.currentCellChanged.connect(self._cell_changed)
-        lay.addWidget(self.table, 1)
+        self._full: dict[str, str] = {}  # nome da base (o rótulo guardado pode ser apelido)
         self.update_from(name, weights, labels)
-
-    def _cell_changed(self, row: int, *_a: int) -> None:
-        if 0 <= row < len(self._keys):
-            self.focused.emit(self._keys[row])
 
     def update_from(self, name: str, weights: dict[str, float],
                     labels: dict[str, str] | None = None) -> None:  # fmt: skip
         self._name = name
         self._weights = normalized(weights) if weights else {}
         self._labels = {k: v for k, v in (labels or {}).items() if v and v != k}
-        self.title.setText(name)
-        self._fill()
 
-    def refine_labels(self, labels: dict[str, str]) -> None:
-        """Nomes vindos da base (ex.: fundos guardados só com a chave FI:cnpj)."""
+    def refine_labels(self, labels: dict[str, str]) -> bool:
+        """Nomes vindos da base (fundos guardados só com a chave FI:cnpj, nome completo)."""
         known = {k: v for k, v in labels.items() if k in self._weights and v and v != k}
-        new = {k: v for k, v in known.items() if k not in self._labels}
-        if known != {k: self._full.get(k) for k in known} or new:
-            self._full.update(known)
-            self._labels.update(new)
-            self._fill()
+        changed = any(self._full.get(k) != v for k, v in known.items())
+        self._full.update(known)
+        for k, v in known.items():
+            self._labels.setdefault(k, v)
+        return changed
 
-    def _fill(self) -> None:
-        rows = sorted(self._weights.items(), key=lambda kv: (-kv[1], kv[0]))
-        self._keys = [k for k, _w in rows]
-        self.table.setRowCount(len(rows))
-        for i, (k, w) in enumerate(rows):
-            self.table.setItem(i, 0, _item(pct(w, decimals=1)))
-            full = self._labels.get(k, k)
-            if k.startswith(FUND_PREFIX):
-                text = fund_nickname(full) if full != k else k  # fundo: só o apelido
-            else:
-                text = full if full == k else f"{full} · {k}"
-            it = _item(text)
-            long = self._full.get(k, full)
-            it.setToolTip(f"{long}\n{k}" if long != k else k)
-            self.table.setItem(i, 1, it)
-        self.table.resizeColumnToContents(0)
+    def short(self, key: str) -> str:
+        """Rótulo curto (fundo: apelido)."""
+        full = self._labels.get(key, key)
+        if key.startswith(FUND_PREFIX):
+            return fund_nickname(full) if full != key else key
+        return full
+
+    def full(self, key: str) -> str:
+        return self._full.get(key) or self._labels.get(key, key)
 
     def display_name(self) -> str:
-        return self._name or f"Carteira {self.letter}"
+        return display_name(self._name) or f"Carteira {self.letter}"
 
     def weights(self) -> dict[str, float]:
         return dict(self._weights)
+
+
+def portfolio_html(title: str, weights: dict[str, float], short: Callable[[str], str],
+                   full: Callable[[str], str], note: str = "") -> str:  # fmt: skip
+    """Painel Sobre: composição de uma carteira com pizza e os nomes completos."""
+    import html as _html
+
+    from polinvest.gui.pie import pie_html
+
+    w = sorted(((k, v) for k, v in normalized(weights).items()), key=lambda kv: -kv[1])
+    pie = pie_html([(short(k), v) for k, v in w])
+    items = "".join(
+        f"<li><b>{fmt.num(v * 100, 1)}%</b> {_html.escape(full(k))}"
+        f"<br><span style='color:#8b949e'>{_html.escape(k)}</span></li>"
+        for k, v in w
+    )
+    extra = f"<p style='color:#8b949e'>{note}</p>" if note else ""
+    return (f"<h3>{_html.escape(title)}</h3>{pie}<p><b>Composição</b> ({len(w)} ativos)</p>"
+            f"<ul>{items}</ul>{extra}")  # fmt: skip
 
 
 def _money_spin(maximum: float = 1e10) -> QDoubleSpinBox:
@@ -755,7 +741,7 @@ class SimulatorPage(QWidget):
 
     manage_portfolios = Signal()  # ir para a sessão Carteiras
     edit_portfolio = Signal(str)  # id da carteira → editar na sessão Carteiras
-    focused = Signal(str)  # ativo selecionado numa carteira → painel Sobre
+    details = Signal(str, str)  # chave, HTML da carteira selecionada → painel Sobre
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -774,7 +760,8 @@ class SimulatorPage(QWidget):
         self._crisis_rows: list[CrisisRow] = []
         self._flow: tuple[tuple[pd.Timestamp, float], ...] = ()
         self._pending: list[str] = []  # ids pedidos antes de a tela abrir
-        self.editors: list[PortfolioView] = []
+        self.editors: list[Slot] = []  # carteiras na simulação (letra A–D)
+        self._focus = ""  # letra da carteira selecionada na lista (destaque nos gráficos)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(DEBOUNCE_MS)
@@ -842,41 +829,32 @@ class SimulatorPage(QWidget):
         lay.setSpacing(6)
         top = QHBoxLayout()
         sect0 = QLabel("Carteiras")
-        sect0.setStyleSheet("font-weight: 600;")
+        sect0.setStyleSheet("font-weight: 600; font-size: 11pt;")
         top.addWidget(sect0)
-        top.addWidget(_muted("as definidas na sessão Carteiras; até 4 lado a lado"), 1)
-        self.add_btn = icons.button(
-            "carteira",
-            "plus",
-            "Acrescentar carteira",
-            f"Uma das carteiras da sessão Carteiras (até {MAX_PORTFOLIOS} lado a lado).",
-        )
-        # o botão abre um menu com as carteiras da sessão Carteiras (só elas são simuladas)
-        self.add_menu = QMenu(self.add_btn)
-        self.add_menu.aboutToShow.connect(self._fill_add_menu)
-        self.add_btn.setMenu(self.add_menu)
-        self.add_btn.setToolTip(
-            icons.tip(
-                "Acrescentar carteira",
-                "Escolha uma das carteiras definidas na sessão Carteiras (para criar ou mudar uma, "
-                f"vá até lá). Até {MAX_PORTFOLIOS} lado a lado.",
-            )
-        )
-        top.addWidget(self.add_btn)
+        top.addStretch(1)
+        self.edit_btn = icons.button("Editar", "grid", "Editar em Carteiras",
+                                     "Abre a carteira selecionada na sessão Carteiras, onde se "
+                                     "criam e mudam as carteiras.")  # fmt: skip
+        self.edit_btn.clicked.connect(self._edit_current)
+        top.addWidget(self.edit_btn)
         lay.addLayout(top)
-        self.ptabs = QTabWidget()
-        self.ptabs.setDocumentMode(True)
-        self.ptabs.setTabsClosable(True)
-        self.ptabs.setElideMode(Qt.TextElideMode.ElideRight)
-        self.ptabs.setUsesScrollButtons(False)
-        self.ptabs.tabCloseRequested.connect(self.remove_portfolio)
-        self.ptabs.setMinimumHeight(260)
-        lay.addWidget(self.ptabs, 1)
+        lay.addWidget(_muted(f"Marque até {MAX_PORTFOLIOS} para comparar nos gráficos; clique numa "
+                             "para ver a composição (com a pizza) no painel Sobre."))  # fmt: skip
+        self.plist = QListWidget()
+        self.plist.setMinimumHeight(150)
+        self.plist.itemChanged.connect(self._check_changed)
+        self.plist.currentItemChanged.connect(lambda cur, _prev: self._current_changed(cur))
+        lay.addWidget(self.plist, 1)
         self.empty_note = QLabel()
         self.empty_note.setWordWrap(True)
         self.empty_note.setObjectName("muted")
         self.empty_note.hide()
         lay.addWidget(self.empty_note)
+        divider = QFrame()
+        divider.setFixedHeight(2)
+        divider.setStyleSheet(f"background: {theme.ACCENT}; border: none; margin-top: 6px;")
+        lay.addSpacing(6)
+        lay.addWidget(divider)
 
         params = QWidget()
         form = QFormLayout(params)
@@ -884,8 +862,8 @@ class SimulatorPage(QWidget):
         form.setVerticalSpacing(5)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self.form = form
-        sect = QLabel("Parâmetros comuns")
-        sect.setStyleSheet("font-weight: 600;")
+        sect = QLabel("Parâmetros da simulação")
+        sect.setStyleSheet("font-weight: 600; font-size: 11pt; padding-top: 4px;")
         form.addRow(sect)
 
         self.currency = QComboBox()
@@ -1172,10 +1150,6 @@ class SimulatorPage(QWidget):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
         bar = QHBoxLayout()
-        bar.addWidget(QLabel("Carteira"))
-        self.vol_pf = QComboBox()
-        self.vol_pf.currentIndexChanged.connect(lambda _i: self._draw_vol())
-        bar.addWidget(self.vol_pf)
         bar.addWidget(QLabel("Horizonte"))
         self.vol_years = QComboBox()
         for y in ROLLING_YEARS:
@@ -1188,52 +1162,53 @@ class SimulatorPage(QWidget):
         self.vol_info.setTextFormat(Qt.TextFormat.RichText)
         bar.addWidget(self.vol_info, 1)
         lay.addLayout(bar)
-        self.vol_charts = VolCharts(VolTexts(
-            center="retorno médio da carteira (a.a.)",
-            floor="pior queda no período",
-            paths_top="12 meses reais da carteira",
-            paths_bottom="média real desde cada início (janelas)",
-        ))  # fmt: skip
+        self.vol_charts = VolCharts(
+            VolTexts(center="retorno médio (selecionada)", floor="pior queda (selecionada)"),
+            window_paths=False,
+        )
         lay.addWidget(self.vol_charts.top, 1)
         lay.addWidget(self.vol_charts.bottom, 1)
         lay.addWidget(
             _muted(
-                "Em cima: o retorno de cada período de 12 meses da carteira, em volta do seu "
-                "retorno médio; faixas de ± 1 e ± 2 volatilidades medidas no período simulado. "
-                "Embaixo: o retorno médio por ano desde o início de cada janela do horizonte "
-                "escolhido — a faixa estreita com o prazo (± volatilidade ÷ √anos). Retornos "
-                "por cota (TWR): aportes e resgates não entram."
+                "Em cima: o retorno de 12 meses de cada carteira marcada, mês a mês. Embaixo: o "
+                "retorno médio por ano desde o início do período — tende a se acomodar com o "
+                "tempo. As faixas (± 1 e ± 2 volatilidades; embaixo ÷ √anos) são as da carteira "
+                "selecionada na lista, medidas no período simulado. Retornos por cota (TWR): "
+                "aportes e resgates não entram."
             )
         )
         return w
 
     def _draw_vol(self) -> None:
         out = self._out
-        letter = self.vol_pf.currentData()
-        if out is None or letter not in out.results:
+        if out is None or not out.results:
             return
-        r = out.results[letter]
-        m = r.metrics
-        mu, sig = float(m.get("twr_pa", m.get("cagr", 0.0))), float(m.get("vol_pa", 0.0))
-        dd = abs(float(m.get("max_dd", 0.0) or 0.0))
-        years = int(self.vol_years.currentData())
         ppy = out.ppy
-        level = (1.0 + r.twr.fillna(0.0)).cumprod()
-        level = pd.concat([pd.Series([1.0]), level.reset_index(drop=True)], ignore_index=True)
-        paths = volcharts.windows(level, years, ppy)
-        # histórico menor que o horizonte: mostra o período inteiro como uma trajetória só
-        shown = paths if not paths.empty else pd.DataFrame({0: level.to_numpy()})
-        # faixa discreta e a carteira em cor viva (âmbar contrasta com o azul das faixas)
-        self.vol_charts.set_style(VOL_PATH_COLOR, band_alpha=0.35)
-        self.vol_charts.show(mu, sig, years, floor=dd, paths=shown, ppy=ppy)
-        hist = len(r.twr) / ppy
-        note = (f"{paths.shape[1]} janelas de {years} anos" if not paths.empty else
-                f"histórico de {fmt.num(hist, 1)} anos (curto para janelas de {years} anos): "
-                "a linha fina é o período inteiro")  # fmt: skip
+        years = int(self.vol_years.currentData())
+        names = self._names()
+        letters = list(out.results)
+        series = []
+        for letter in letters:
+            r = out.results[letter]
+            m = r.metrics
+            level = (1.0 + r.twr.fillna(0.0)).cumprod()
+            level = pd.concat([pd.Series([1.0]), level.reset_index(drop=True)], ignore_index=True)
+            series.append(volcharts.Series(
+                names[letter], COLORS[LETTERS.index(letter)], level,
+                float(m.get("twr_pa", m.get("cagr", 0.0))), float(m.get("vol_pa", 0.0)),
+            ))  # fmt: skip
+        focus = letters.index(self._focus) if self._focus in letters else 0
+        fr = out.results[letters[focus]].metrics
+        dd = abs(float(fr.get("max_dd", 0.0) or 0.0))
+        self.vol_charts.set_style(None, band_alpha=0.35)
+        volcharts.show_multi(self.vol_charts, series, focus, years, floor=dd, ppy=ppy)
+        f = series[focus]
+        hist = (len(f.level) - 1) / ppy
         self.vol_info.setText(
-            f"Retorno médio <b>{pct(mu, decimals=1)}</b> a.a. · volatilidade <b>{pct(sig, decimals=1)}</b> → 2 em "
-            f"3 anos entre {pct(mu - sig, decimals=1)} e {pct(mu + sig, decimals=1)} · pior queda "
-            f"−{pct(dd, decimals=0)} · {note}"
+            f"Faixas de <b>{html.escape(f.name)}</b> (selecione outra na lista): retorno médio "
+            f"{pct(f.mu, decimals=1)} a.a., volatilidade {pct(f.sigma, decimals=1)} → 2 em 3 anos "
+            f"entre {pct(f.mu - f.sigma, decimals=1)} e {pct(f.mu + f.sigma, decimals=1)} · pior "
+            f"queda −{pct(dd, decimals=0)} · período de {fmt.num(hist, 1)} anos"
         )
 
     def _build_crisis_tab(self) -> QWidget:
@@ -1292,23 +1267,87 @@ class SimulatorPage(QWidget):
     def _saved(self) -> list[SavedPortfolio]:
         return list(self._library()) if self._library is not None else []
 
-    def _fill_add_menu(self) -> None:
-        menu = self.add_menu
-        menu.clear()
-        saved = self._saved()
-        shown = {e.pid for e in self.editors}
-        full = len(self.editors) >= MAX_PORTFOLIOS
-        if saved:
-            for sp in saved:
-                on = sp.id in shown
-                act = menu.addAction(f"{'✓ ' if on else ''}{sp.name}  ·  {len(sp.holdings)} ativos")
-                act.setEnabled(not on and not full)
-                act.triggered.connect(lambda _c=False, pid=sp.id: self.show_portfolio(pid))
-            menu.addSeparator()
+    # --- lista de carteiras -----------------------------------------------------------------
+    def _fill_list(self) -> None:
+        cur = self.plist.currentItem()
+        cur_pid = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        slots = {e.pid: e for e in self.editors}
+        self.plist.blockSignals(True)
+        self.plist.clear()
+        for sp in self._saved():
+            slot = slots.get(sp.id)
+            name = display_name(sp.name)
+            it = QListWidgetItem(f"{slot.letter} · {name}" if slot else name)
+            it.setData(Qt.ItemDataRole.UserRole, sp.id)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if slot else Qt.CheckState.Unchecked)
+            it.setToolTip(f"{sp.name}\n{len(sp.holdings)} ativos")
+            if slot is not None:
+                it.setForeground(QColor(COLORS[LETTERS.index(slot.letter)]))
+            self.plist.addItem(it)
+            if sp.id == cur_pid:
+                self.plist.setCurrentItem(it)
+        self.plist.blockSignals(False)
+        self.edit_btn.setEnabled(self.plist.currentItem() is not None)
+
+    def _item_for(self, pid: str) -> QListWidgetItem | None:
+        for i in range(self.plist.count()):
+            it = self.plist.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == pid:
+                return it
+        return None
+
+    def _check_changed(self, item: QListWidgetItem) -> None:
+        pid = str(item.data(Qt.ItemDataRole.UserRole))
+        on = item.checkState() == Qt.CheckState.Checked
+        slot = next((e for e in self.editors if e.pid == pid), None)
+        if on and slot is None:
+            sp = next((p for p in self._saved() if p.id == pid), None)
+            if sp is None or len(self.editors) >= MAX_PORTFOLIOS:
+                self.status.setText(f"No máximo {MAX_PORTFOLIOS} carteiras lado a lado: "
+                                    "desmarque uma antes.")  # fmt: skip
+                QTimer.singleShot(0, self._fill_list)
+                return
+            self.add_portfolio(sp)
+        elif not on and slot is not None:
+            self.remove_slot(pid)
+        QTimer.singleShot(0, self._fill_list)
+
+    def _current_changed(self, item: QListWidgetItem | None) -> None:
+        self.edit_btn.setEnabled(item is not None)
+        if item is None:
+            return
+        pid = str(item.data(Qt.ItemDataRole.UserRole))
+        slot = next((e for e in self.editors if e.pid == pid), None)
+        self._focus = slot.letter if slot else ""
+        if slot is not None:
+            for combo in (self.roll_pf,):
+                i = combo.findData(slot.letter)
+                if i >= 0:
+                    combo.setCurrentIndex(i)
+            if self._out is not None:
+                self._draw_wealth()
+                if self.rtabs.currentIndex() == 3:
+                    self._draw_vol()
+        self._emit_details(pid)
+
+    def _emit_details(self, pid: str) -> None:
+        sp = next((p for p in self._saved() if p.id == pid), None)
+        if sp is None:
+            return
+        slot = next((e for e in self.editors if e.pid == pid), None)
+        if slot is None:
+            slot = Slot("", sp.id, sp.name, sp.weights(), self._labels(sp))
+            note = "Fora da simulação: marque na lista para comparar nos gráficos."
         else:
-            menu.addAction("Nenhuma carteira definida ainda").setEnabled(False)
-        manage = menu.addAction(icons.icon("grid"), "Criar ou editar em Carteiras…")
-        manage.triggered.connect(self.manage_portfolios.emit)
+            note = f"Na simulação como <b>{slot.letter}</b>."
+        self.details.emit(f"sim:{pid}", portfolio_html(display_name(sp.name), slot.weights(),
+                                                       slot.short, slot.full, note))  # fmt: skip
+
+    def _edit_current(self) -> None:
+        it = self.plist.currentItem()
+        if it is not None:
+            self.edit_portfolio.emit(str(it.data(Qt.ItemDataRole.UserRole)))
 
     def show_portfolio(self, pid: str) -> None:
         """Põe na simulação a carteira ``pid`` da sessão Carteiras (se já há 4, troca a última)."""
@@ -1322,14 +1361,15 @@ class SimulatorPage(QWidget):
             return
         target = next((e for e in self.editors if e.pid == pid), None)
         if target is None and len(self.editors) >= MAX_PORTFOLIOS:
-            self.remove_portfolio(self.ptabs.indexOf(self.editors[-1]))
+            self.remove_slot(self.editors[-1].pid, run=False)
         if target is None:
-            target = self.add_portfolio(sp, run=False)
+            self.add_portfolio(sp, run=False)
         else:
             target.update_from(sp.name, sp.weights(), self._labels(sp))
-            self._portfolio_changed()
-        if target is not None:
-            self.ptabs.setCurrentWidget(target)
+        self._fill_list()
+        it = self._item_for(pid)
+        if it is not None:
+            self.plist.setCurrentItem(it)
         self.rtabs.setCurrentIndex(0)
         self.simulate()
 
@@ -1340,13 +1380,17 @@ class SimulatorPage(QWidget):
         for ed in list(self.editors):
             sp = saved.get(ed.pid)
             if sp is None:
-                self.remove_portfolio(self.ptabs.indexOf(ed))
+                self.remove_slot(ed.pid, run=False)
                 changed = True
-            elif sp.name != ed.display_name() or normalized(sp.weights()) != ed.weights():
+            elif (
+                display_name(sp.name) != ed.display_name()
+                or normalized(sp.weights()) != ed.weights()
+            ):
                 ed.update_from(sp.name, sp.weights(), self._labels(sp))
                 changed = True
         if changed:
-            self._portfolio_changed()
+            self._param_changed()
+        self._fill_list()
         self._update_empty()
 
     @staticmethod
@@ -1405,50 +1449,42 @@ class SimulatorPage(QWidget):
             self.simulate()
 
     # --- carteiras ----------------------------------------------------------------------------
-    def add_portfolio(self, sp: SavedPortfolio, *, run: bool = True) -> PortfolioView | None:
+    def add_portfolio(self, sp: SavedPortfolio, *, run: bool = True) -> Slot | None:
         if len(self.editors) >= MAX_PORTFOLIOS:
             self.status.setText(f"No máximo {MAX_PORTFOLIOS} carteiras lado a lado.")
             return None
         used = {e.letter for e in self.editors}
         letter = next(ch for ch in LETTERS if ch not in used)
-        ed = PortfolioView(letter, sp.id, sp.name, sp.weights(), self._labels(sp))
-        ed.edit_requested.connect(self.edit_portfolio.emit)
-        ed.focused.connect(self.focused.emit)
-        self.editors.append(ed)
+        slot = Slot(letter, sp.id, sp.name, sp.weights(), self._labels(sp))
+        self.editors.append(slot)
         self.editors.sort(key=lambda e: e.letter)
-        i = self.editors.index(ed)
-        self.ptabs.insertTab(i, ed, f"{letter}: {ed.display_name()}")
-        self.ptabs.setCurrentWidget(ed)
+        self._fill_list()
         self._update_empty()
         if run:
             self._param_changed()
-        return ed
+        return slot
 
     def _update_empty(self) -> None:
         empty = not self.editors
         self.empty_note.setVisible(empty)
         if empty:
             self.empty_note.setText(
-                "Nenhuma carteira na simulação. Escolha uma em <b>+ carteira</b>"
+                "Nenhuma carteira na simulação: marque uma na lista."
                 if self._saved()
                 else "Nenhuma carteira definida ainda: crie na sessão <b>Carteiras</b> e volte aqui."
             )
 
-    def remove_portfolio(self, index: int) -> None:
-        ed = self.ptabs.widget(index)
-        if not isinstance(ed, PortfolioView):
+    def remove_slot(self, pid: str, *, run: bool = True) -> None:
+        slot = next((e for e in self.editors if e.pid == pid), None)
+        if slot is None:
             return
-        self.ptabs.removeTab(index)
-        self.editors.remove(ed)
-        ed.deleteLater()
-        self._param_changed()
-
-    def _portfolio_changed(self) -> None:
-        for i in range(self.ptabs.count()):
-            ed = self.ptabs.widget(i)
-            if isinstance(ed, PortfolioView):
-                self.ptabs.setTabText(i, f"{ed.letter}: {ed.display_name()}")
-        self._param_changed()
+        self.editors.remove(slot)
+        if self._focus == slot.letter:
+            self._focus = ""
+        self._fill_list()
+        self._update_empty()
+        if run:
+            self._param_changed()
 
     def portfolios(self) -> list[Portfolio]:
         return [Portfolio(e.letter, e.display_name(), e.weights()) for e in self.editors]
@@ -1634,22 +1670,16 @@ class SimulatorPage(QWidget):
             if p.letter in out.results:
                 self.roll_pf.addItem(p.name, p.letter)
         self.roll_pf.blockSignals(False)
-        prev = self.vol_pf.currentData()
-        self.vol_pf.blockSignals(True)
-        self.vol_pf.clear()
-        for p in out.portfolios:
-            if p.letter in out.results:
-                self.vol_pf.addItem(p.name, p.letter)
-        i = self.vol_pf.findData(prev)
-        self.vol_pf.setCurrentIndex(max(0, i))
-        self.vol_pf.blockSignals(False)
         self._draw_wealth()
         self._fill_table()
         self._refresh_tab()
         full = {k: n.split(" — ")[0] for k, n in panel.notes.items()
                 if k.startswith(FUND_PREFIX) and " — " in n}  # fmt: skip
-        for view in self.editors:
-            view.refine_labels({**dict(panel.labels), **full})
+        names = {**dict(panel.labels), **full}
+        if any([slot.refine_labels(names) for slot in self.editors]):
+            cur = self.plist.currentItem()
+            if cur is not None:
+                self._emit_details(str(cur.data(Qt.ItemDataRole.UserRole)))
 
     # --- resultados: patrimônio ----------------------------------------------------------------
     def _names(self) -> dict[str, str]:
@@ -1706,7 +1736,8 @@ class SimulatorPage(QWidget):
         for letter, res in out.results.items():
             color = COLORS[LETTERS.index(letter)]
             wv = res.wealth.reindex(dates).to_numpy(float)
-            self.plot.plot(x, y_of(wv), pen=pg.mkPen(color, width=1.8), name=names[letter],
+            width = 3.2 if letter == self._focus else 1.8  # selecionada na lista: destaque
+            self.plot.plot(x, y_of(wv), pen=pg.mkPen(color, width=width), name=names[letter],
                            connect="finite")  # fmt: skip
             series[names[letter]] = (res.wealth.astype(float), color)
             if not same_invested:

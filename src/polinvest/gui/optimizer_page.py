@@ -1651,7 +1651,8 @@ class OptimizerPage(QWidget):
         w = {k: v / total for k, v in w.items()}
         name = str(row["name"])
         if not row["_compare"]:
-            name = f"Otimizada {name}: {row['weights']}"
+            uni = self.universe_combo.currentText().lstrip("◆ ").strip()
+            name = f"Otimizada {name}" + (f" ({uni})" if uni else "")
         return w, name
 
 

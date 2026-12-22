@@ -109,7 +109,8 @@ class _Bands:
 class VolCharts:
     """Os dois gráficos (``top`` e ``bottom``); quem usa decide onde pôr cada um."""
 
-    def __init__(self, texts: VolTexts | None = None, *, relative: bool = False) -> None:
+    def __init__(self, texts: VolTexts | None = None, *, relative: bool = False,
+                 window_paths: bool = True) -> None:  # fmt: skip
         """``relative``: em torno da média (centro = 0; não precisa do retorno esperado). As
         trajetórias reais entram descontada a média de cada uma."""
         tx = texts or VolTexts()
@@ -121,20 +122,24 @@ class VolCharts:
         self._b2 = _Bands(self.bottom)
         line = pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1))
         self._line = line
+        self._lg1, self._lg2 = lg1, lg2
+        self._multi: list[tuple[pg.PlotWidget, pg.PlotDataItem]] = []
         lg1.addItem(self._b1.center, tx.center)
         lg1.addItem(_swatch(95), "± 1 volatilidade: 2 em 3 anos")
         lg1.addItem(_swatch(40), "± 2 volatilidades: 19 em 20 anos")
         lg1.addItem(self._b1.floor, tx.floor)
         if not relative:
             lg1.addItem(self._b1.zero, "0%: perder dinheiro no ano")
-        lg1.addItem(line, tx.paths_top)
+        if window_paths:
+            lg1.addItem(line, tx.paths_top)
         lg2.addItem(self._b2.center, tx.center.replace(" (a.a.)", ""))
         lg2.addItem(_swatch(95), "± 1 volatilidade ÷ √anos")
         lg2.addItem(_swatch(40), "± 2 volatilidades ÷ √anos")
         if not relative:
             lg2.addItem(self._b2.zero, "0%: terminar perdendo")
         self._line2 = pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1))
-        lg2.addItem(self._line2, tx.paths_bottom)
+        if window_paths:
+            lg2.addItem(self._line2, tx.paths_bottom)
 
     def set_style(self, path_color: str | None = None, band_alpha: float = 1.0) -> None:
         """Cor das trajetórias (ex.: a da carteira) e intensidade das faixas (1 = padrão)."""
@@ -206,3 +211,51 @@ def windows(index_level: pd.Series, years: int, ppy: int = 12) -> pd.DataFrame:
         return pd.DataFrame()
     cols = {i: v[i : i + n + 1] / v[i] for i in range(len(v) - n)}
     return pd.DataFrame(cols)
+
+
+@dataclass(frozen=True)
+class Series:
+    """Uma carteira no gráfico de várias: patrimônio por cota (TWR) do período inteiro."""
+
+    name: str
+    color: str
+    level: pd.Series  # começa em 1
+    mu: float
+    sigma: float
+
+
+def show_multi(vc: VolCharts, series: list[Series], focus: int, years: int, *,
+               floor: float | None = None, ppy: int = 12) -> None:  # fmt: skip
+    """Várias carteiras: cada uma na sua cor (retorno de 12 meses e média desde o início do
+    período); as faixas ± σ são as da carteira ``focus``."""
+    for plot, item in vc._multi:
+        plot.removeItem(item)
+        for lg in (vc._lg1, vc._lg2):
+            lg.removeItem(item)
+    vc._multi = []
+    if not series:
+        return
+    f = series[max(0, min(focus, len(series) - 1))]
+    span = max((len(s.level) - 1) / ppy for s in series)
+    n = max(1, int(np.ceil(max(years, span))))
+    vc.show(f.mu, f.sigma, n, floor=floor, paths=None, ppy=ppy)
+    lo1, hi1 = vc.top.getViewBox().viewRange()[1]
+    lo2, hi2 = vc.bottom.getViewBox().viewRange()[1]
+    for i, s in enumerate(series):
+        v = s.level.to_numpy(dtype=float)
+        if len(v) <= ppy:
+            continue
+        x = np.arange(ppy, len(v), dtype=float) / ppy
+        r12 = (v[ppy:] / v[:-ppy] - 1.0) * 100.0
+        avg = ((v[ppy:] / v[0]) ** (1.0 / x) - 1.0) * 100.0
+        width = 2.8 if i == focus else 1.8
+        for plot, y, lg in ((vc.top, r12, vc._lg1), (vc.bottom, avg, vc._lg2)):
+            item = pg.PlotDataItem(x, y, pen=pg.mkPen(s.color, width=width))
+            plot.addItem(item)
+            vc._multi.append((plot, item))
+            if lg is vc._lg1:
+                lg.addItem(item, s.name)
+        lo1, hi1 = min(lo1, float(np.nanmin(r12))), max(hi1, float(np.nanmax(r12)))
+        lo2, hi2 = min(lo2, float(np.nanmin(avg))), max(hi2, float(np.nanmax(avg)))
+    vc.top.setYRange(lo1, hi1, padding=0.03)
+    vc.bottom.setYRange(lo2, hi2, padding=0.03)
