@@ -8,6 +8,11 @@ voltam como carteiras do universo.
 Ficam num arquivo JSON legível (``carteiras.json`` na pasta de dados), fora da base DuckDB: dá
 para copiar, versionar ou editar à mão, e salvar não depende da base estar livre. A gravação é
 atômica (arquivo temporário + troca), para um travamento não corromper a lista.
+
+**Universos predefinidos** (``PREDEFINED``: só ETFs, PGBL XP, só índices) são definidos por uma
+regra e recalculados da base a cada uso (``market/universe_rules.py``): não são gravados como lista
+de ativos, só podem ser lidos (duplicar vira um universo comum, editável) e têm id estável
+(``pre:…``), que as carteiras criadas neles guardam em ``universe_id``.
 """
 
 from __future__ import annotations
@@ -46,12 +51,21 @@ class Universe:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
+    # regra que define o universo (predefinido): {"tipo": "etfs"|"prev_xp"|"indices", …}; os
+    # ativos vêm da base (universe_rules.resolve) e ``assets`` é só o último resultado, em memória
+    rule: dict[str, Any] | None = None
+
+    @property
+    def predefined(self) -> bool:
+        return self.rule is not None
 
     def asset_keys(self) -> list[str]:
         return [a.key for a in self.assets]
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("rule")  # só os universos comuns são gravados, e eles não têm regra
+        return d
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> Universe:
@@ -129,13 +143,43 @@ class SavedPortfolio:
         return p
 
 
+PREDEFINED_PREFIX = "pre:"
+
+
+def predefined_universes() -> list[Universe]:
+    """Universos definidos por regra (recalculados da base; só leitura)."""
+    stamp = "2026-01-01T00:00:00"
+    specs = [
+        ("pre:etfs", "Só ETFs", {"tipo": "etfs", "min_anos": 1.0, "min_anos_otim": 3.0},
+         "ETFs da B3: os curados (com índice de referência para alongar o histórico) e os mais "
+         "negociados nos últimos 3 meses, com pelo menos 1 ano de cotações."),
+        ("pre:prev_xp", "PGBL XP", {"tipo": "prev_xp", "min_anos": 0.0, "min_anos_otim": 1.0},
+         "Fundos de previdência da XP: nome com uma palavra que começa por PREV (PREV, "
+         "PREVIDÊNCIA, PREVIDENCIÁRIO…) e a palavra XP inteira (FLEXPREV não conta), em "
+         "funcionamento e com cotas recentes; fundos MASTER ficam de fora (entra o FIC, que é o "
+         "investível)."),
+        ("pre:indices", "Só índices", {"tipo": "indices", "min_anos": 0.0, "min_anos_otim": 10.0},
+         "Índices da base (Ibovespa, SMLL, IDIV, IFIX, família IMA, IRF-M, IDKA, IHFA, CDI, "
+         "Selic). Índices não são investíveis diretamente e aqui não têm custos: são uma "
+         "referência teórica."),
+    ]  # fmt: skip
+    return [
+        Universe(name, [], {}, notes, uid, stamp, stamp, dict(rule))
+        for uid, name, rule, notes in specs
+    ]
+
+
 class PortfolioLibrary:
-    """Lista de carteiras salvas, com persistência em JSON."""
+    """Lista de carteiras salvas, com persistência em JSON.
+
+    ``universes`` são os universos do usuário (gravados); ``predefined`` os definidos por regra
+    (não gravados); ``all_universes()`` lista os dois, predefinidos primeiro."""
 
     def __init__(self, path: Path | None) -> None:
         self.path = path  # None = só em memória (testes)
         self.items: list[SavedPortfolio] = []
         self.universes: list[Universe] = []
+        self.predefined: list[Universe] = predefined_universes()
         self.error = ""  # problema ao ler o arquivo (a lista começa vazia e o arquivo fica intacto)
         self.load()
 
@@ -154,7 +198,11 @@ class PortfolioLibrary:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             self.items = [SavedPortfolio.from_dict(d) for d in raw.get("carteiras", [])]
-            self.universes = [Universe.from_dict(d) for d in raw.get("universos", [])]
+            self.universes = [
+                Universe.from_dict(d)
+                for d in raw.get("universos", [])
+                if not str(d.get("id", "")).startswith(PREDEFINED_PREFIX)
+            ]
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             self.error = f"não foi possível ler {self.path}: {exc}"
 
@@ -206,10 +254,15 @@ class PortfolioLibrary:
         return f"{base} ({n})"
 
     # universos ---------------------------------------------------------------------------------
+    def all_universes(self) -> list[Universe]:
+        return [*self.predefined, *self.universes]
+
     def universe(self, uid: str) -> Universe | None:
-        return next((u for u in self.universes if u.id == uid), None)
+        return next((u for u in self.all_universes() if u.id == uid), None)
 
     def put_universe(self, universe: Universe) -> None:
+        if universe.predefined:
+            raise ValueError("universo predefinido não é editável: duplique-o")
         universe.updated = _now()
         for i, u in enumerate(self.universes):
             if u.id == universe.id:
@@ -221,6 +274,8 @@ class PortfolioLibrary:
 
     def remove_universe(self, uid: str) -> None:
         """Apaga o universo; as carteiras dele continuam, como "sem universo"."""
+        if uid.startswith(PREDEFINED_PREFIX):
+            raise ValueError("universo predefinido não pode ser apagado")
         self.universes = [u for u in self.universes if u.id != uid]
         for p in self.items:
             if p.universe_id == uid:
@@ -228,13 +283,30 @@ class PortfolioLibrary:
         self.save()
 
     def portfolios_of(self, uid: str) -> list[SavedPortfolio]:
-        known = {u.id for u in self.universes}
+        known = {u.id for u in self.all_universes()}
         if uid == "":
             return [p for p in self.items if p.universe_id not in known]
         return [p for p in self.items if p.universe_id == uid]
 
+    def duplicate_universe(self, uid: str, name: str | None = None) -> Universe:
+        """Cópia comum (editável) com os ativos atuais; de um predefinido, a regra vira texto."""
+        u = self.universe(uid)
+        if u is None:
+            raise KeyError(uid)
+        notes = u.notes
+        if u.predefined:
+            notes = f"Cópia de “{u.name}” em {_now()[:10]} (lista fixa, não recalculada). {u.notes}"
+        copy = Universe(
+            name or self.unique_universe_name(f"{u.name} (cópia)"),
+            [Holding(h.key, 0.0, h.label, h.group) for h in u.assets],
+            {k: list(v) for k, v in u.subsets.items()},
+            notes,
+        )
+        self.put_universe(copy)
+        return copy
+
     def unique_universe_name(self, base: str) -> str:
-        names = {u.name for u in self.universes}
+        names = {u.name for u in self.all_universes()}
         if base not in names:
             return base
         n = 2

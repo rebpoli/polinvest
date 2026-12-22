@@ -310,7 +310,7 @@ def test_optimizer_universe_modes_and_subsets(
     page = page_mod.OptimizerPage()
     qtbot.addWidget(page)
     page.set_library(lib)
-    assert page.universe_combo.count() == 2  # padrão do sistema + o salvo
+    assert page.universe_combo.count() == 3 + len(lib.predefined)  # título + padrão + pré + o salvo
     page.select_universe(u.id)
     assert page.selected_keys() == keys
     assert not page.universe_list.isEnabled()  # modo "melhor subconjunto": usa todos
@@ -353,3 +353,66 @@ def test_window_cone_comes_from_the_portfolio_not_from_the_profile(qtbot: QtBot)
     assert b.potential == (0.11, 0.11) and b.vol == (0.07, 0.07)  # medidos, não a priori
     assert b.max_dd == 0.15 and b.k == 3
     assert page._cone_bands({"potential": float("nan"), "vol": 0.07}) is page._job_bands
+
+
+def test_extra_comparison_row_and_model_metrics() -> None:
+    p = _synthetic()
+    bands = Bands(vol=(0, 1), max_dd=1, potential=(0, 0), k=2)
+    res = opt.optimize(p, bands, top=3, reference_weights={"MEDIO": 1.0}, reference_name="t",
+                       extra_comparisons=[("Atual: X", {"BOM": 0.5, "RUIM": 0.5}),
+                                          ("Fora", {"NADA": 1.0})])  # fmt: skip
+    assert res.comparison is not None
+    assert list(res.comparison["kind"]) == ["1/N", "modelo", "atual"]
+    atual = res.comparison.iloc[2]
+    assert atual["name"] == "Atual: X" and atual["BOM"] == pytest.approx(0.5)
+    assert res.reference["potential"] == pytest.approx(res.comparison.iloc[1]["potential"])
+    assert any(n.startswith("Fora: fora da comparação") for n in res.notes)
+
+
+def test_optimizer_portfolio_mode_reallocates_weights(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polinvest.gui import optimizer_page as page_mod
+    from polinvest.market.portfolios import Holding, PortfolioLibrary, SavedPortfolio, Universe
+
+    panel = _synthetic()
+    asked: list[list[str]] = []
+
+    def load(_db: object, ks: list[str], _b: object, _y: object) -> FakePanel:
+        asked.append(list(ks))
+        return panel
+
+    monkeypatch.setattr(page_mod, "_load_panel", load)
+    lib = PortfolioLibrary(None)
+    u = Universe("U", [Holding(k, 0.0, k, "Teste") for k in panel.returns.columns])
+    lib.universes.append(u)
+    src = SavedPortfolio("Minha", [Holding("BOM", 0.2, "BOM"), Holding("RUIM", 0.5, "RUIM"),
+                                   Holding("VOLATIL", 0.3, "VOLATIL")], universe_id=u.id)  # fmt: skip
+    lib.items.append(src)
+    page = page_mod.OptimizerPage()
+    qtbot.addWidget(page)
+    page.set_library(lib)
+    texts = [page.universe_combo.itemText(i) for i in range(page.universe_combo.count())]
+    assert "Minha · 3 ativos" in texts and any("Carteiras" in t for t in texts)
+    page.select_portfolio(src.id)
+    assert page.selected_keys() == ["BOM", "RUIM", "VOLATIL"]  # exatamente os da carteira
+    assert page.k_spin.value() == 3 and not page.universe_list.isEnabled()
+    assert not page.mode_best.isVisibleTo(page) and "Realocar os pesos de “Minha”" in (
+        page.portfolio_label.text()
+    )
+    page.set_bands(Bands(vol=(0.0, 0.5), max_dd=0.6, potential=(-0.5, 0.5), k=2))
+    assert page.k_spin.value() == 3  # o perfil não muda k na realocação
+    page.run_sync()
+    assert asked[-1] == ["BOM", "RUIM", "VOLATIL"]
+    names = [r["name"] for r in page.rows if r["_compare"]]
+    assert "Atual: Minha" in names
+    assert all(set(r["_w"]) <= {"BOM", "RUIM", "VOLATIL"} for r in page.rows if not r["_compare"])
+    got: list[tuple[str, str, str]] = []
+    page.approved.connect(lambda _w, name, notes, uid: got.append((name, notes, uid)))
+    page.table.selectRow(len(names))
+    page.approve_selected()
+    assert got[0][0] == "Minha realocada #1" and got[0][2] == u.id
+    assert "carteira de origem “Minha”" in got[0][1]
+    assert lib.get(src.id).weights() == {"BOM": 0.2, "RUIM": 0.5, "VOLATIL": 0.3}  # type: ignore[union-attr]
+    page.select_universe(u.id)  # volta ao modo universo
+    assert page.portfolio_id == "" and page.mode_best.isVisibleTo(page)

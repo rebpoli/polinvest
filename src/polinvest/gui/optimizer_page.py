@@ -29,6 +29,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut, QShowE
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -104,6 +105,26 @@ def _universe(db_path: Path | None, enable_yahoo: bool) -> list[Any]:
 
     with DataStore(db_path) as store:
         return list(universe.available_universe(store, enable_yahoo=enable_yahoo))
+
+
+def _prepare_rule(
+    db_path: Path | None,
+    rule: dict[str, Any],
+    k: int,
+    min_years: float,
+    per_style: int,
+    enable_yahoo: bool,
+) -> tuple[Any, Any]:
+    """Universo por regra: ativos da base (``Resolved``) e o pré-filtro para o grid."""
+    from polinvest.market import universe_rules
+
+    with DataStore(db_path, wait_seconds=5) as store:
+        resolved = universe_rules.resolve(rule, store)
+        pref = universe_rules.prefilter_with_data(
+            resolved.members, store, k=k, min_years=min_years, per_style=per_style,
+            enable_yahoo=enable_yahoo,
+        )  # fmt: skip
+        return resolved, pref
 
 
 def _search(db_path: Path | None, text: str) -> list[Any]:
@@ -324,6 +345,14 @@ class OptimizerPage(QWidget):
         self.rows: list[dict[str, Any]] = []
         self.library: Any = None  # PortfolioLibrary (universos salvos), dado pela janela
         self.universe_id = ""  # "" = padrão do sistema
+        self.portfolio_id = ""  # carteira cujos pesos são realocados ("" = modo universo)
+        self.rule_kept: list[str] | None = None  # universo por regra: chaves do pré-filtro
+        self.prefiltered: Any = None  # universe_rules.Prefiltered do universo por regra
+        self._rule_token = 0  # descarta resultados de pré-filtro velhos
+        self._rule_timer = QTimer(self)
+        self._rule_timer.setSingleShot(True)
+        self._rule_timer.setInterval(350)
+        self._rule_timer.timeout.connect(self._run_prefilter)
         pg.setConfigOptions(antialias=True, background="#16191d", foreground="#c9d1d9")
 
         root = QHBoxLayout(self)
@@ -365,17 +394,23 @@ class OptimizerPage(QWidget):
         ))  # fmt: skip
         lay.addWidget(self.bands_label)
 
-        lay.addWidget(self._section("Universo"))
+        lay.addWidget(self._section("Universo ou carteira"))
         self.universe_combo = QComboBox()
         self.universe_combo.setToolTip(icons.tip(
-            "Universo",
-            "Os universos que você definiu na sessão Carteiras, ou o padrão do sistema (um ativo "
-            "por classe, com histórico longo).",
+            "Universo ou carteira",
+            "Um universo (o padrão do sistema, os predefinidos ou os que você definiu na sessão "
+            "Carteiras): o otimizador escolhe os ativos e os pesos. Uma carteira: os ativos ficam "
+            "os dela e o otimizador só realoca os pesos.",
         ))  # fmt: skip
-        self.universe_combo.activated.connect(
-            lambda _i: self.select_universe(str(self.universe_combo.currentData()))
-        )
+        self.universe_combo.activated.connect(lambda _i: self._source_chosen())
         lay.addWidget(self.universe_combo)
+        self.portfolio_label = QLabel("")
+        self.portfolio_label.setWordWrap(True)
+        self.portfolio_label.setTextFormat(Qt.TextFormat.RichText)
+        self.portfolio_label.setVisible(False)
+        lay.addWidget(self.portfolio_label)
+        self.rule_box = self._build_rule_box()
+        lay.addWidget(self.rule_box)
         self.mode_best = QRadioButton("Achar o melhor subconjunto")
         self.mode_best.setToolTip(icons.tip(
             "Melhor subconjunto",
@@ -433,6 +468,7 @@ class OptimizerPage(QWidget):
                             "universo.")  # fmt: skip
         find.clicked.connect(self._search)
         add.addWidget(find)
+        self.add_button = find
         lay.addLayout(add)
 
         lay.addWidget(self._section("Parâmetros"))
@@ -445,7 +481,7 @@ class OptimizerPage(QWidget):
             "Simplicidade", "Número máximo de ativos por carteira. Em empate, o otimizador prefere "
             "a mais simples.",
         ))  # fmt: skip
-        self.k_spin.valueChanged.connect(lambda _v: self._update_count())
+        self.k_spin.valueChanged.connect(lambda _v: self._k_changed())
         row.addWidget(self.k_spin)
         row.addStretch(1)
         lay.addLayout(row)
@@ -484,6 +520,47 @@ class OptimizerPage(QWidget):
         self.progress_label.setWordWrap(True)
         lay.addWidget(self.progress_label)
         return left
+
+    def _build_rule_box(self) -> QWidget:
+        """Pré-filtro dos universos por regra (grandes demais para a busca exaustiva)."""
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Histórico mín."))
+        self.min_years = QDoubleSpinBox()
+        self.min_years.setRange(0.0, 30.0)
+        self.min_years.setSingleStep(0.5)
+        self.min_years.setDecimals(1)
+        self.min_years.setSuffix(" anos")
+        self.min_years.setToolTip(icons.tip(
+            "Histórico mínimo",
+            "Ativos com menos dados que isso ficam fora do grid. Mais anos = período comum mais "
+            "longo (mais crises no teste), menos ativos.",
+        ))  # fmt: skip
+        self.min_years.valueChanged.connect(lambda _v: self._rule_timer.start())
+        row.addWidget(self.min_years)
+        row.addWidget(QLabel("Por estilo"))
+        self.per_style = QSpinBox()
+        self.per_style.setRange(0, 9)
+        self.per_style.setValue(1)
+        self.per_style.setSpecialValueText("livre")
+        self.per_style.setToolTip(icons.tip(
+            "Por estilo",
+            "No máximo quantos ativos do mesmo estilo (fundos: estilo medido na tela Fundos; "
+            "ETFs curados: índice de referência). Fica o maior (PL ou volume).",
+        ))  # fmt: skip
+        self.per_style.valueChanged.connect(lambda _v: self._rule_timer.start())
+        row.addWidget(self.per_style)
+        lay.addLayout(row)
+        self.prefilter_label = QLabel(" ")
+        self.prefilter_label.setObjectName("muted")
+        self.prefilter_label.setWordWrap(True)
+        self.prefilter_label.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(self.prefilter_label)
+        box.setVisible(False)
+        return box
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -617,16 +694,19 @@ class OptimizerPage(QWidget):
     def set_bands(self, bands: Bands) -> None:
         """Faixas vindas do Perfil (moeda, base real/nominal e k incluídos)."""
         self.bands = bands
-        self.k_spin.blockSignals(True)
-        self.k_spin.setValue(max(1, min(8, bands.k)))
-        self.k_spin.blockSignals(False)
+        if not self.portfolio_id:  # na realocação, k = nº de ativos da carteira
+            self.k_spin.blockSignals(True)
+            self.k_spin.setValue(max(1, min(8, bands.k)))
+            self.k_spin.blockSignals(False)
         self._show_bands()
         self._update_count()
 
     def set_enable_yahoo(self, on: bool) -> None:
         if on != self._yahoo:
             self._yahoo = on
-            if self._loaded_universe:
+            if self._rule_params() is not None:
+                self._run_prefilter()
+            elif self._loaded_universe and not self.universe_id:
                 self.reload_universe()
 
     def showEvent(self, event: QShowEvent) -> None:
@@ -741,7 +821,11 @@ class OptimizerPage(QWidget):
         text = (f"{n} ativos, até {k} por carteira → <b>{opt.fmt_int(total)}</b> carteiras no "
                 "grid de 5%")  # fmt: skip
         if total > opt.MAX_GRID:
-            text += f"<br><span style='color:{theme.DOWN}'>demais para a busca exaustiva: reduza k ou o universo</span>"
+            hint = ("reduza k ou escolha um subconjunto (modo “Otimizar num subconjunto que eu "
+                    "escolho”)") if self.mode_best.isChecked() else "reduza k ou desmarque ativos"  # fmt: skip
+            text += (
+                f"<br><span style='color:{theme.DOWN}'>demais para a busca exaustiva: {hint}</span>"
+            )
         elif total > 3_000_000:
             text += "<br>pode levar alguns minutos"
         self.count_label.setText(text)
@@ -759,13 +843,15 @@ class OptimizerPage(QWidget):
         every = int(self.rebalance.currentData())
         db, yahoo = self._db_path, self._yahoo
         self._job_bands = bands
+        src = self._portfolio()
+        extra = [(f"Atual: {src.name}", src.weights())] if src is not None else None
 
         def work(progress_cb: Any) -> tuple[Any, opt.OptimizeResult]:
             progress_cb("Carregando o painel de retornos…")
             panel = _load_panel(db, keys, bands, yahoo)
             res = opt.optimize(panel, bands, objective=objective, top=20, keys=keys,
                                rebalance_every=every, windows=WINDOWS, progress=progress_cb,
-                               stop=lambda: self._stop)  # fmt: skip
+                               stop=lambda: self._stop, extra_comparisons=extra)  # fmt: skip
             return panel, res
 
         return work
@@ -1077,6 +1163,9 @@ class OptimizerPage(QWidget):
     def _approved_name(self, row: dict[str, Any]) -> str:
         bands = self._job_bands or self.bands
         label = profile.nearest_label(bands)
+        src = self._portfolio()
+        if src is not None and not row.get("_compare"):
+            return f"{src.name} realocada {row['name']}"
         if row.get("_compare"):
             return f"{row['name']} ({label})"
         return f"{label} {row['name']} — {row['weights']}"
@@ -1097,9 +1186,15 @@ class OptimizerPage(QWidget):
         adh = ", ".join(f"{y} anos {num(f'adh_{y}', 'pct0')}" for y in WINDOWS
                         if isinstance(row.get(f"adh_{y}"), (int, float)))  # fmt: skip
         u = self._universe()
+        src = self._portfolio()
         where = f"universo “{u.name}”" if u is not None else "universo padrão do sistema"
         mode = "melhor subconjunto" if self.mode_best.isChecked() else "subconjunto escolhido"
+        if src is not None:
+            where = f"carteira de origem “{src.name}” ({describe(src.weights())})"
+            mode = "só realocação dos pesos (a carteira de origem não foi alterada)"
         universe_keys = f"{where}, {mode}: " + ", ".join(self.selected_keys())
+        if self.prefiltered is not None and self.mode_best.isChecked():
+            universe_keys += f" (pré-filtro: {self.prefiltered.criteria})"
         return (
             f"Aprovada no Otimizador em {pd.Timestamp.now():%d/%m/%Y %H:%M}.\n"
             f"Perfil ({profile.nearest_label(bands)}): {bands_summary(bands)}.\n"
@@ -1120,19 +1215,96 @@ class OptimizerPage(QWidget):
         self.refresh_universes()
 
     def refresh_universes(self) -> None:
+        """Combo em dois grupos: universos (padrão, predefinidos, salvos) e carteiras."""
         combo = self.universe_combo
         combo.blockSignals(True)
         combo.clear()
+        self._combo_header("Universos")
         combo.addItem("Padrão do sistema", "")
-        for u in self.library.universes if self.library is not None else []:
-            combo.addItem(f"{u.name} ({len(u.assets)} ativos)", u.id)
-        i = combo.findData(self.universe_id)
+        for u in self.library.all_universes() if self.library is not None else []:
+            if u.predefined:
+                combo.addItem(f"◆ {u.name} (predefinido)", u.id)
+            else:
+                combo.addItem(f"{u.name} ({len(u.assets)} ativos)", u.id)
+        items = list(self.library.items) if self.library is not None else []
+        if items:
+            self._combo_header("Carteiras (realocar os pesos)")
+            for p in items:
+                n = len(p.holdings)
+                combo.addItem(f"{p.name} · {n} ativo{'s' if n != 1 else ''}", f"pf:{p.id}")
+        if self.portfolio_id and self._portfolio() is None:  # a carteira foi apagada
+            combo.blockSignals(False)
+            self.select_universe(self.universe_id if self._universe() is not None else "")
+            return
+        i = combo.findData(f"pf:{self.portfolio_id}" if self.portfolio_id else self.universe_id)
         if i < 0:  # o universo escolhido foi apagado
             self.universe_id = ""
-            i = 0
+            i = combo.findData("")
         combo.setCurrentIndex(i)
         combo.blockSignals(False)
         self._fill_subsets()
+
+    def _combo_header(self, text: str) -> None:
+        combo = self.universe_combo
+        combo.addItem(f"— {text} —", None)
+        model = combo.model()
+        item = model.item(combo.count() - 1) if hasattr(model, "item") else None
+        if item is not None:
+            item.setEnabled(False)  # título do grupo, não se escolhe
+
+    def _source_chosen(self) -> None:
+        data = self.universe_combo.currentData()
+        if isinstance(data, str) and data.startswith("pf:"):
+            self.select_portfolio(data.removeprefix("pf:"))
+        elif isinstance(data, str):
+            self.select_universe(data)
+
+    def _portfolio(self) -> Any:
+        if self.library is None or not self.portfolio_id:
+            return None
+        return self.library.get(self.portfolio_id)
+
+    def select_portfolio(self, pid: str) -> None:
+        """Modo realocação: os ativos são os da carteira e só os pesos mudam (k = nº de ativos);
+        os pesos atuais entram como linha de comparação. A aprovada vira uma carteira nova, no
+        universo da de origem."""
+        p = self.library.get(pid) if self.library is not None else None
+        if p is None or not p.holdings:
+            return
+        from polinvest.market.universe import Asset, asset_for
+
+        self.portfolio_id = pid
+        self.universe_id = p.universe_id if self.library.universe(p.universe_id) else ""
+        i = self.universe_combo.findData(f"pf:{pid}")
+        if i >= 0:
+            self.universe_combo.setCurrentIndex(i)
+        self.rule_kept = None
+        self.prefiltered = None
+        self.rule_box.setVisible(False)
+        assets = []
+        for h in p.holdings:
+            try:
+                a = asset_for(h.key)
+            except Exception:  # chave desconhecida: rótulo guardado na carteira
+                a = Asset(h.key, h.label or h.key, h.group or "Outros", "BRL")
+            if a.label == a.key and h.label:
+                a = Asset(h.key, h.label, h.group or a.group, a.currency, a.proxy,
+                          a.proxy_fee, a.note)  # fmt: skip
+            assets.append(a)
+        self.assets = []
+        self._loaded_universe = True
+        self._fill_universe(assets)
+        n = len(assets)
+        self.k_spin.blockSignals(True)
+        self.k_spin.setMaximum(max(8, n))
+        self.k_spin.setValue(n)
+        self.k_spin.blockSignals(False)
+        self.portfolio_label.setText(
+            f"<b>Realocar os pesos de “{p.name}”</b> ({n} ativos): mesmos ativos, pesos em "
+            "múltiplos de 5% (pode zerar algum). Os pesos atuais aparecem como comparação."
+        )
+        self._fill_subsets()
+        self._mode_changed()
 
     def _universe(self) -> Any:
         if self.library is None or not self.universe_id:
@@ -1141,15 +1313,32 @@ class OptimizerPage(QWidget):
 
     def select_universe(self, uid: str) -> None:
         """Troca o universo da lista de ativos (todos marcados)."""
+        if self.portfolio_id:  # sai do modo realocação
+            self.portfolio_id = ""
+            self.k_spin.blockSignals(True)
+            self.k_spin.setMaximum(8)
+            self.k_spin.setValue(max(1, min(8, self.bands.k)))
+            self.k_spin.blockSignals(False)
         self.universe_id = uid
         i = self.universe_combo.findData(uid)
         if i >= 0:
             self.universe_combo.setCurrentIndex(i)
         u = self._universe()
+        self.rule_kept = None
+        self.prefiltered = None
+        self.rule_box.setVisible(u is not None and u.predefined)
         if u is None:
             self.universe_id = ""
             self._loaded_universe = True
             self.reload_universe()
+        elif u.predefined:
+            self.assets = []
+            self.universe_list.clear()
+            self._loaded_universe = True
+            self.min_years.blockSignals(True)
+            self.min_years.setValue(float((u.rule or {}).get("min_anos_otim", 0.0)))
+            self.min_years.blockSignals(False)
+            self._run_prefilter()
         else:
             from polinvest.market.universe import Asset, asset_for
 
@@ -1177,17 +1366,163 @@ class OptimizerPage(QWidget):
         for name, keys in u.subsets.items() if u is not None else []:
             self.subset_combo.addItem(f"{name} ({len(keys)})", keys)
         self.subset_combo.setEnabled(u is not None and bool(u.subsets))
-        self.save_subset_btn.setEnabled(u is not None)
+        self.save_subset_btn.setEnabled(u is not None and not u.predefined)
+        self.save_subset_btn.setToolTip(
+            "Universo predefinido: duplique-o em Carteiras para salvar subconjuntos."
+            if u is not None and u.predefined
+            else "Guarda os ativos marcados com um nome, neste universo."
+        )
 
     def _mode_changed(self) -> None:
+        realloc = bool(self.portfolio_id)
+        self.portfolio_label.setVisible(realloc)
+        self.search_edit.setEnabled(not realloc)  # realocação: só os ativos da carteira
+        self.add_button.setEnabled(not realloc)
+        for w in (self.mode_best, self.mode_subset):
+            w.setVisible(not realloc)
+        if realloc:  # todos os ativos da carteira, sem subconjuntos
+            self._check_all(True)
+            self.universe_list.setEnabled(False)
+            for b in self.sel_buttons:
+                b.setEnabled(False)
+            self.subset_box.setVisible(False)
+            self._update_count()
+            return
         best = self.mode_best.isChecked()
-        if best:
+        if best and self.rule_kept is not None:
+            self._check_keys(set(self.rule_kept))
+        elif best:
             self._check_all(True)
         self.universe_list.setEnabled(not best)
         for b in self.sel_buttons:
             b.setEnabled(not best)
         self.subset_box.setVisible(not best)
         self._update_count()
+
+    def _check_keys(self, keys: set[str]) -> None:
+        self.universe_list.blockSignals(True)
+        for i in range(self.universe_list.count()):
+            it = self.universe_list.item(i)
+            on = it.data(Qt.ItemDataRole.UserRole) in keys
+            it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.universe_list.blockSignals(False)
+        self._update_count()
+
+    # ---------------------------------------------------------- universos por regra
+    def _k_changed(self) -> None:
+        self._update_count()
+        if self._rule_params() is not None:
+            self._rule_timer.start()  # o limite de ativos do pré-filtro depende de k
+
+    def _rule_params(self) -> tuple[dict[str, Any], int, float, int] | None:
+        u = self._universe()
+        if u is None or not u.predefined or u.rule is None:
+            return None
+        return dict(u.rule), self.k_spin.value(), self.min_years.value(), self.per_style.value()
+
+    def _run_prefilter(self, sync: bool = False) -> None:
+        """Recalcula o universo por regra e o pré-filtro (fora da thread da interface)."""
+        params = self._rule_params()
+        if params is None:
+            return
+        rule, k, years, per = params
+        self._rule_token += 1
+        token, db, yahoo = self._rule_token, self._db_path, self._yahoo
+        self.prefilter_label.setText("Lendo o universo na base e aplicando o pré-filtro…")
+        if sync:
+            self._rule_ready(token, _prepare_rule(db, rule, k, years, per, yahoo))
+            return
+        job = workers.Job(
+            lambda _p: _prepare_rule(db, rule, k, years, per, yahoo),
+            "otimizador: universo predefinido",
+            owner=self,
+        )
+        job.signals.done.connect(lambda out: self._rule_ready(token, out))
+        job.signals.failed.connect(
+            lambda m: self.prefilter_label.setText(f"<span style='color:{theme.DOWN}'>{m}</span>")
+        )
+        workers.start(job)
+
+    def _rule_ready(self, token: int, out: object) -> None:
+        if token != self._rule_token or not isinstance(out, tuple):
+            return  # resultado de um pedido anterior
+        from polinvest.market.universe import _KNOWN, Asset
+
+        resolved, pref = out
+        u = self._universe()
+        if u is not None and u.predefined:
+            u.assets = resolved.holdings()  # em memória: a sessão Carteiras vê o mesmo
+        self.prefiltered = pref
+        self.rule_kept = [m.key for m in pref.kept]
+        why = {m.key: reason for m, reason in pref.dropped}
+        order = [*pref.kept, *(m for m, _r in pref.dropped)]
+        seen = {m.key for m in order}
+        order += [m for m in resolved.members if m.key not in seen]
+        assets = []
+        for m in order:
+            base = _KNOWN.get(m.key)
+            note = m.note + (f" · desde {m.start:%m/%Y}" if m.start else "")
+            if m.size > 0:
+                note += f" · {'PL' if m.key.startswith('FI:') else 'volume'} R$ {fmt.num(m.size / 1e6, 0)} mi"
+            if m.style:
+                note += f" · estilo {m.style}"
+            if m.key in why:
+                note += f"<br><b>fora do grid:</b> {why[m.key]}"
+            if base is not None:
+                assets.append(dataclasses.replace(base, note=note))
+            else:
+                assets.append(Asset(m.key, m.label, m.group, "BRL", note=note))
+        self.assets = []
+        self.universe_list.blockSignals(True)
+        self.universe_list.clear()
+        self.assets = assets
+        for a in assets:
+            self._add_item(a, a.key in set(self.rule_kept))
+            if a.key in why:
+                self.universe_list.item(self.universe_list.count() - 1).setForeground(
+                    QColor(theme.MUTED)
+                )
+        self.universe_list.blockSignals(False)
+        self._show_prefilter(resolved, pref)
+        self._mode_changed()
+
+    def _show_prefilter(self, resolved: Any, pref: Any) -> None:
+        from polinvest.market import universe_rules as ur
+
+        counts: dict[str, int] = {}
+        for _m, reason in pref.dropped:
+            kind = reason.split(" (")[0]
+            kind = ("histórico curto" if kind.startswith("histórico") else
+                    "mesmo estilo" if "estilo" in kind else
+                    "quase iguais" if kind.startswith("quase") else
+                    "além do limite")  # fmt: skip
+            counts[kind] = counts.get(kind, 0) + 1
+        out = ", ".join(f"{v} {k}" for k, v in counts.items())
+        start, end = pref.period()
+        period = ur.fmt_period(start, end)
+        n_all = len(resolved.members)
+        text = (
+            f"<b>Pré-filtro: {len(pref.kept)} de {n_all}</b> ativos vão para o grid "
+            f"({pref.criteria}). Período comum: <b>{period}</b>."
+        )
+        if out:
+            text += f" Fora: {out} (passe o mouse)."
+        if not pref.kept:
+            text += (f"<br><span style='color:{theme.DOWN}'>nenhum ativo sobrou: reduza o "
+                     "histórico mínimo</span>")  # fmt: skip
+        elif start is not None and end is not None and (end - start).days < 3 * 365:
+            text += ("<br><span style='color:#e3b341'>histórico curto: poucas janelas para "
+                     "medir risco; trate o resultado como indicativo</span>")  # fmt: skip
+        if resolved.notes:
+            text += "<br>" + "; ".join(resolved.notes) + "."
+        self.prefilter_label.setText(text)
+        rows = [f"<b>{m.key}</b> {m.label}: {r}" for m, r in pref.dropped[:60]]
+        more = f"<br>… e mais {len(pref.dropped) - 60}" if len(pref.dropped) > 60 else ""
+        self.prefilter_label.setToolTip(
+            "<div style='max-width:640px'>Fora do grid:<br>" + "<br>".join(rows) + more + "</div>"
+            if rows
+            else ""
+        )
 
     def _apply_subset(self) -> None:
         keys = self.subset_combo.currentData()

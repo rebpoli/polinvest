@@ -126,6 +126,7 @@ class MainWindow(QMainWindow):
         self.optimizer.save_subset.connect(self.portfolios.save_subset)
         self.portfolios.library_changed.connect(self.optimizer.refresh_universes)
         self.portfolios.optimize_universe.connect(self._optimize_universe)
+        self.portfolios.optimize_portfolio.connect(self._optimize_portfolio)
         for page in (self.portfolios, self.simulator, self.profile, self.optimizer):
             page.set_enable_yahoo(self.settings.enable_yahoo)
         self.optimizer.set_bands(self.profile.current_bands())
@@ -612,6 +613,12 @@ class MainWindow(QMainWindow):
         """Carteiras → Otimizador com o universo escolhido."""
         self.optimizer.refresh_universes()
         self.optimizer.select_universe(universe_id)
+        self.set_session("optimizer")
+
+    def _optimize_portfolio(self, portfolio_id: str) -> None:
+        """Carteiras → Otimizador realocando os pesos de uma carteira."""
+        self.optimizer.refresh_universes()
+        self.optimizer.select_portfolio(portfolio_id)
         self.set_session("optimizer")
 
     def _simulate_current(self, _weights: dict[str, float], _name: str) -> None:

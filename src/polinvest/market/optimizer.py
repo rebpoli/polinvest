@@ -302,6 +302,7 @@ def optimize(
     reference_weights: dict[str, float] | None = None,  # padrão: REFERENCE_PORTFOLIOS do rótulo
     reference_name: str | None = None,
     seed: int = 0,
+    extra_comparisons: list[tuple[str, dict[str, float]]] | None = None,  # ex.: pesos atuais
 ) -> OptimizeResult:
     """Busca exaustiva no grid de 5% (até k ativos): entre as carteiras que respeitam os limites
     de risco do perfil (volatilidade, pior queda, k, opcionais), as de maior retorno esperado no
@@ -545,6 +546,19 @@ def optimize(
                 in_bands({k2: np.array([v]) for k2, v in ref_metrics.items()}, bands)[0]
             )
             comp_rows.append(ref_row)
+    for cname, cw in extra_comparisons or []:  # ex.: "Atual: <carteira>" (realocação)
+        miss = [kx for kx, v in cw.items() if v > 0 and kx not in comp_cols]
+        wv = np.array([max(float(cw.get(nm, 0.0)), 0.0) for nm in comp_cols])
+        if miss or wv.sum() <= 0:
+            notes.append(f"{cname}: fora da comparação (sem {', '.join(miss) or 'pesos'}).")
+            continue
+        wv = wv / wv.sum()
+        em = _metrics_row(wv, comp_rets.to_numpy(float), rebalance_every, ppy, cash, hz)
+        ex_row: dict[str, object] = {nm: float(wv[j]) for j, nm in enumerate(comp_cols)}
+        ex_row.update(em, n_assets=int(np.count_nonzero(wv)), kind="atual", name=cname,
+                      rank_reason=f"comparação: {cname}")  # fmt: skip
+        ex_row["in_bands"] = bool(in_bands({k2: np.array([v]) for k2, v in em.items()}, bands)[0])
+        comp_rows.append(ex_row)
     comparison = pd.DataFrame(comp_rows)
     comparison[comp_cols] = comparison.reindex(columns=comp_cols).fillna(0.0)
     try:
@@ -554,8 +568,9 @@ def optimize(
         notes.append(f"Aderência das comparações indisponível: {exc}")
     eq_d = {kx: float(v) for kx, v in comparison.iloc[0].items()
             if kx in METRICS or str(kx).startswith("adh_")}  # fmt: skip
-    if len(comparison) > 1:
-        ref_metrics = {kx: float(v) for kx, v in comparison.iloc[1].items()
+    model = comparison[comparison["kind"] == "modelo"]
+    if len(model):
+        ref_metrics = {kx: float(v) for kx, v in model.iloc[0].items()
                        if kx in METRICS or str(kx).startswith("adh_")}  # fmt: skip
 
     # ---------- amostra para o gráfico + fronteira

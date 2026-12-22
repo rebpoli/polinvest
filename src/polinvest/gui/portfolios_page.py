@@ -19,6 +19,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -58,6 +59,7 @@ from polinvest.gui.overview import heat_color, squarify
 from polinvest.market.catalog import KIND_TIPS, KINDS, CatalogItem, build_catalog
 from polinvest.market.portfolios import Holding, PortfolioLibrary, SavedPortfolio, Universe
 from polinvest.market.universe import DEFAULT_UNIVERSE, NOT_INVESTABLE, Asset
+from polinvest.market.universe_rules import Resolved, describe_rule, fmt_period
 
 COLOR_SCALE = 0.30  # retorno em 12 meses que satura a cor
 SAVE_DELAY_MS = 600
@@ -289,6 +291,19 @@ def catalog_from_base(db_path: Path | None) -> CatalogLoader:
     return load
 
 
+RuleResolver = Callable[[dict[str, Any]], Resolved]
+
+
+def resolver_from_base(db_path: Path | None) -> RuleResolver:
+    def resolve(rule: dict[str, Any]) -> Resolved:
+        from polinvest.market.universe_rules import resolve as resolve_rule
+
+        with DataStore(db_path, wait_seconds=5) as store:
+            return resolve_rule(rule, store)
+
+    return resolve
+
+
 class PortfoliosPage(QWidget):
     """Sessão Carteiras: universos (conjuntos de ativos de interesse) e as carteiras de cada um.
 
@@ -296,6 +311,7 @@ class PortfoliosPage(QWidget):
 
     simulate = Signal(dict, str)
     optimize_universe = Signal(str)
+    optimize_portfolio = Signal(str)  # id da carteira: Otimizador realoca os pesos dela
     library_changed = Signal()
 
     def __init__(
@@ -304,12 +320,16 @@ class PortfoliosPage(QWidget):
         *,
         library: PortfolioLibrary | None = None,
         catalog: CatalogLoader | None = None,
+        resolver: RuleResolver | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._db_path = db_path
         self.library = library or PortfolioLibrary(PortfolioLibrary.default_path())
         self._catalog_fn = catalog or catalog_from_base(db_path)
+        self._resolver = resolver or resolver_from_base(db_path)
+        self._resolved: dict[str, Resolved] = {}  # universos por regra já lidos da base
+        self._resolving: set[str] = set()
         self._yahoo = False
         self._loaded_for: bool | None = None
         self._catalog: dict[str, CatalogItem] = {}
@@ -511,10 +531,11 @@ class PortfoliosPage(QWidget):
         self.u_name.setStyleSheet("font-size: 13pt; font-weight: 600;")
         self.u_name.editingFinished.connect(self._universe_renamed)
         lay.addWidget(self.u_name)
-        hint = QLabel("Ativos de interesse: clique no mosaico para pôr ou tirar, ou busque.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        self.u_hint = QLabel("Ativos de interesse: clique no mosaico para pôr ou tirar, ou busque.")
+        self.u_hint.setObjectName("muted")
+        self.u_hint.setWordWrap(True)
+        self.u_hint.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(self.u_hint)
         self.u_search = QLineEdit()
         self.u_search.setPlaceholderText("Acrescentar: código, índice, fundo (nome ou CNPJ)…")
         self.u_search.setClearButtonEnabled(True)
@@ -528,9 +549,10 @@ class PortfoliosPage(QWidget):
         self.u_count = QLabel("")
         self.u_count.setObjectName("muted")
         row.addWidget(self.u_count, 1)
-        rm = icons.button("Tirar", "clear", "Tirar do universo", "Remove o ativo selecionado.")
-        rm.clicked.connect(self._remove_universe_asset)
-        row.addWidget(rm)
+        self.u_rm_btn = icons.button("Tirar", "clear", "Tirar do universo",
+                                     "Remove o ativo selecionado.")  # fmt: skip
+        self.u_rm_btn.clicked.connect(self._remove_universe_asset)
+        row.addWidget(self.u_rm_btn)
         lay.addLayout(row)
         self.u_bar = GroupBar()
         lay.addWidget(self.u_bar)
@@ -618,6 +640,12 @@ class PortfoliosPage(QWidget):
             "Abre o Simulador com esta carteira (história real, aportes, crises).",
         )
         self.sim_btn.clicked.connect(self._simulate)
+        self.opt_pf_btn = icons.button("Otimizar pesos", "grid", "Otimizar os pesos",
+                                       "Abre o Otimizador com os ativos desta carteira: ele só "
+                                       "realoca os pesos e compara com os atuais. A aprovada "
+                                       "vira uma carteira nova; esta não muda.")  # fmt: skip
+        self.opt_pf_btn.clicked.connect(self._optimize_portfolio_clicked)
+        bottom.addWidget(self.opt_pf_btn)
         bottom.addWidget(self.sim_btn)
         lay.addLayout(bottom)
         return box
@@ -660,11 +688,15 @@ class PortfoliosPage(QWidget):
             extra.update({h.key: h for h in self.universe.assets})
         if self.current is not None:
             extra.update({h.key: h for h in self.current.holdings})
+        res = self._resolved.get(self.universe.id) if self.universe is not None else None
+        sizes = {m.key: m.size for m in res.members} if res is not None else {}
         for key, h in extra.items():
             if key not in self._catalog:
-                kind = "Fundos" if key.startswith("FI:") else "Índices"
+                etf = res is not None and res.rule.get("tipo") == "etfs" and key in sizes
+                kind = "Fundos" if key.startswith("FI:") else "ETFs" if etf else "Índices"
                 asset = Asset(key, h.label or key, h.group or "Outros", "BRL")
-                items.append(CatalogItem(asset, kind, 0.0, None, "fora do catálogo do mosaico"))
+                note = "fora do catálogo do mosaico"
+                items.append(CatalogItem(asset, kind, sizes.get(key, 0.0), None, note))
         self.mosaic.set_items(items)
         self._apply_filter()
         self._sync_selection()
@@ -707,7 +739,7 @@ class PortfoliosPage(QWidget):
             self.current is not None
             and self.universe is not None
             and self.only_universe.isChecked()
-        )
+        ) or (self.current is None and self.universe is not None and self.universe.predefined)
         self.mosaic.allowed = (
             set(self.universe.asset_keys()) if restrict and self.universe else None
         )
@@ -716,11 +748,21 @@ class PortfoliosPage(QWidget):
     # universos ---------------------------------------------------------------------------------
     def _fill_universes(self) -> None:
         self.u_list.clear()
-        for u in self.library.universes:
+        for u in self.library.all_universes():
             n_pf = len(self.library.portfolios_of(u.id))
-            it = QListWidgetItem(f"{u.name}\n{len(u.assets)} ativos · {n_pf} carteiras")
+            if u.predefined:
+                n = f"{len(u.assets)} ativos" if u.id in self._resolved else "regra"
+                it = QListWidgetItem(f"◆ {u.name}\npredefinido · {n} · {n_pf} carteiras")
+                it.setForeground(QColor(theme.ACCENT))
+                it.setToolTip(icons.tip(
+                    f"{u.name} (predefinido)",
+                    f"{u.notes}<br><br>Recalculado da base a cada uso; só leitura (duplique "
+                    "para editar uma cópia fixa).",
+                ))  # fmt: skip
+            else:
+                it = QListWidgetItem(f"{u.name}\n{len(u.assets)} ativos · {n_pf} carteiras")
+                it.setToolTip(", ".join(a.label or a.key for a in u.assets[:20]))
             it.setData(Qt.ItemDataRole.UserRole, u.id)
-            it.setToolTip(", ".join(a.label or a.key for a in u.assets[:20]))
             self.u_list.addItem(it)
             if self.universe is not None and u.id == self.universe.id:
                 self.u_list.setCurrentItem(it)
@@ -734,7 +776,7 @@ class PortfoliosPage(QWidget):
                 self.u_list.setCurrentItem(it)
         has = self.universe is not None
         self.u_dup_btn.setEnabled(has)
-        self.u_del_btn.setEnabled(has)
+        self.u_del_btn.setEnabled(has and not self.universe.predefined)  # type: ignore[union-attr]
 
     def select_universe(self, uid: str) -> None:
         """Mostra o universo (editor do universo) e a lista das carteiras dele."""
@@ -745,6 +787,40 @@ class PortfoliosPage(QWidget):
         self._fill_list()
         self._show_universe()
         self._refresh_mosaic_items()
+        if self.universe is not None and self.universe.predefined:
+            self._ensure_resolved(self.universe)
+
+    def _ensure_resolved(self, u: Universe, *, sync: bool = False) -> None:
+        """Lê da base os ativos do universo por regra (uma vez por sessão)."""
+        if u.rule is None or u.id in self._resolved or u.id in self._resolving:
+            return
+        rule, uid, fn = dict(u.rule), u.id, self._resolver
+        if sync:
+            self._rule_resolved(uid, fn(rule))
+            return
+        self._resolving.add(uid)
+        job = workers.Job(lambda _p: fn(rule), f"carteiras: universo “{u.name}”", owner=self)
+        job.signals.done.connect(lambda out: self._rule_resolved(uid, out))
+        job.signals.failed.connect(lambda m: self._rule_failed(uid, m))
+        workers.start(job)
+
+    def _rule_resolved(self, uid: str, out: object) -> None:
+        self._resolving.discard(uid)
+        u = self.library.universe(uid)
+        if u is None or not isinstance(out, Resolved):
+            return
+        self._resolved[uid] = out
+        u.assets = out.holdings()
+        self._fill_universes()
+        if self.universe is u:
+            if self.current is None:
+                self._show_universe()
+            self._refresh_mosaic_items()
+
+    def _rule_failed(self, uid: str, message: str) -> None:
+        self._resolving.discard(uid)
+        if self.universe is not None and self.universe.id == uid:
+            self.u_status.setText(f"⚠ não foi possível ler o universo: {message}")
 
     def new_universe(self, name: str = "", keys: list[Holding] | None = None) -> Universe:
         self.save_now()
@@ -756,21 +832,24 @@ class PortfoliosPage(QWidget):
         return u
 
     def duplicate_universe(self) -> None:
+        """Cópia comum e editável (de um predefinido: a lista de ativos de agora, fixa)."""
         u = self.universe
         if u is None:
             return
-        copy = Universe(
-            self.library.unique_universe_name(f"{u.name} (cópia)"),
-            [Holding(h.key, 0.0, h.label, h.group) for h in u.assets],
-            {k: list(v) for k, v in u.subsets.items()},
-            u.notes,
-        )
-        self._put_universe(copy)
+        if u.predefined and u.id not in self._resolved:
+            self.u_status.setText("Aguarde: o universo ainda está sendo lido da base.")
+            return
+        try:
+            copy = self.library.duplicate_universe(u.id)
+        except OSError as exc:
+            self.u_status.setText(f"⚠ não salvou: {exc}")
+            return
+        self.library_changed.emit()
         self.select_universe(copy.id)
 
     def delete_universe(self, *, confirm: bool = True) -> None:
         u = self.universe
-        if u is None:
+        if u is None or u.predefined:
             return
         if confirm:
             n = len(self.library.portfolios_of(u.id))
@@ -792,6 +871,8 @@ class PortfoliosPage(QWidget):
         self.library_changed.emit()
 
     def _put_universe(self, u: Universe) -> None:
+        if u.predefined:
+            return  # recalculado da base, nunca gravado
         try:
             self.library.put_universe(u)
         except OSError as exc:
@@ -811,25 +892,60 @@ class PortfoliosPage(QWidget):
             self._loading = False
         for w in (self.u_name, self.u_search, self.u_assets, self.u_notes, self.u_opt_btn):
             w.setEnabled(u is not None)
+        ro = u is not None and u.predefined
+        self.u_name.setReadOnly(ro)
+        self.u_notes.setReadOnly(ro)
+        self.u_search.setEnabled(u is not None and not ro)
+        self.u_rm_btn.setEnabled(u is not None and not ro)
+        self.u_hint.setText(self._rule_text(u) if ro and u is not None else
+                            "Ativos de interesse: clique no mosaico para pôr ou tirar, ou busque.")  # fmt: skip
         self._fill_universe_assets()
         if u is None:
             self.mode_label.setText(
                 "<b>Sem universo</b>: carteiras antigas ou cujo universo foi apagado. Abra uma "
                 "na lista abaixo para editar."
             )
+        elif ro:
+            self.mode_label.setText(
+                f"<b>Universo predefinido “{u.name}”</b>: os ativos saem da base por uma regra "
+                "(só leitura). Duplique para editar uma cópia, ou crie carteiras com ele."
+            )
         else:
             self.mode_label.setText(
                 f"<b>Universo “{u.name}”</b>: clique nos ativos para pôr ou tirar do universo."
             )
 
+    def _rule_text(self, u: Universe) -> str:
+        badge = (f"<span style='background:{theme.ACCENT}; color:white; padding:1px 4px;'>"
+                 "&nbsp;PREDEFINIDO&nbsp;</span>")  # fmt: skip
+        rule = describe_rule(u.rule or {})
+        res = self._resolved.get(u.id)
+        if res is None:
+            return f"{badge} {rule}.<br>Lendo os ativos na base…"
+        start, end = res.common_period()
+        text = (
+            f"{badge} {rule}.<br><b>{len(res.members)}</b> ativos hoje; período comum a todos: "
+            f"<b>{fmt_period(start, end)}</b> (cada ativo mostra o próprio início)."
+        )
+        if res.notes:
+            text += "<br>" + "; ".join(res.notes) + "."
+        return text
+
     def _fill_universe_assets(self) -> None:
         u = self.universe
         self.u_assets.clear()
         groups: dict[str, float] = {}
+        res = self._resolved.get(u.id) if u is not None else None
+        members = {m.key: m for m in res.members} if res is not None else {}
         for h in u.assets if u else []:
-            it = QListWidgetItem(f"{h.label or h.key}  ·  {h.key}")
+            m = members.get(h.key)
+            since = f"  ·  desde {m.start:%m/%Y}" if m is not None and m.start else ""
+            it = QListWidgetItem(f"{h.label or h.key}  ·  {h.key}{since}")
             it.setData(Qt.ItemDataRole.UserRole, h.key)
-            it.setToolTip(h.group or "")
+            tip = h.group or ""
+            if m is not None:
+                tip = f"<b>{m.label}</b><br>{m.note}" + (f"<br>estilo {m.style}" if m.style else "")
+            it.setToolTip(tip)
             self.u_assets.addItem(it)
             groups[h.group or "Outros"] = groups.get(h.group or "Outros", 0.0) + 1
         n = len(u.assets) if u else 0
@@ -853,6 +969,9 @@ class PortfoliosPage(QWidget):
         u = self.universe
         if u is None:
             return
+        if u.predefined:
+            self.u_status.setText("Universo predefinido: só leitura (duplique para editar).")
+            return
         if item.key in u.asset_keys():
             u.assets = [h for h in u.assets if h.key != item.key]
         else:
@@ -870,7 +989,7 @@ class PortfoliosPage(QWidget):
     def _remove_universe_asset(self) -> None:
         u = self.universe
         it = self.u_assets.currentItem()
-        if u is None or it is None:
+        if u is None or it is None or u.predefined:
             return
         key = str(it.data(Qt.ItemDataRole.UserRole))
         u.assets = [h for h in u.assets if h.key != key]
@@ -878,7 +997,7 @@ class PortfoliosPage(QWidget):
 
     def _universe_search(self) -> None:
         text = self.u_search.text().strip()
-        if len(text) < 2 or self.universe is None:
+        if len(text) < 2 or self.universe is None or self.universe.predefined:
             return
         have = set(self.universe.asset_keys())
         menu = QMenu(self)
@@ -902,7 +1021,7 @@ class PortfoliosPage(QWidget):
     def _universe_renamed(self) -> None:
         u = self.universe
         name = self.u_name.text().strip()
-        if u is None or not name or name == u.name:
+        if u is None or u.predefined or not name or name == u.name:
             return
         u.name = name
         self._universe_changed()
@@ -911,7 +1030,7 @@ class PortfoliosPage(QWidget):
 
     def _universe_notes_changed(self) -> None:
         u = self.universe
-        if u is None or self._loading:
+        if u is None or u.predefined or self._loading:
             return
         u.notes = self.u_notes.toPlainText()
         self._put_universe(u)
@@ -923,7 +1042,7 @@ class PortfoliosPage(QWidget):
     def save_subset(self, uid: str, name: str, keys: list[str]) -> None:
         """Otimizador → guarda um subconjunto com nome no universo."""
         u = self.library.universe(uid)
-        if u is None:
+        if u is None or u.predefined:
             return
         u.subsets[name] = list(keys)
         self._put_universe(u)
@@ -1065,7 +1184,7 @@ class PortfoliosPage(QWidget):
             else:
                 self.picker.add_asset(item.asset, 0.0)
                 u = self.universe
-                if u is not None and item.key not in u.asset_keys():
+                if u is not None and not u.predefined and item.key not in u.asset_keys():
                     u.assets.append(Holding(item.key, 0.0, item.asset.label, item.asset.group))
                     self._put_universe(u)
                     self._fill_universes()
@@ -1143,6 +1262,14 @@ class PortfoliosPage(QWidget):
             for k, v in sorted(groups.items(), key=lambda kv: -kv[1])
         ]
         self.group_label.setText(" &nbsp; ".join(parts))
+
+    def _optimize_portfolio_clicked(self) -> None:
+        self.save_now()
+        p = self.current
+        if p is None or not p.holdings:
+            self.saved_label.setText("Ponha ao menos um ativo para otimizar.")
+            return
+        self.optimize_portfolio.emit(p.id)
 
     def _simulate(self) -> None:
         self.save_now()
