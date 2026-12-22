@@ -256,7 +256,11 @@ class MainWindow(QMainWindow):
         self.restore_view_state(self.settings.view_state)
         self._apply_basis()  # moeda e nominal/real globais (também sem estado salvo)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
-        if auto_refresh and self.settings.auto_update and self._needs_daily_update():
+        if (
+            auto_refresh
+            and self.settings.auto_update
+            and (self._needs_daily_update() or self.settings.initial_load_pending)
+        ):
             # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela
             QTimer.singleShot(1500, self._auto_update)
 
@@ -512,9 +516,13 @@ class MainWindow(QMainWindow):
     def _base_is_empty(self) -> bool:
         return not any(st.last_date for st in self.data_page._statuses)
 
-    def _first_run(self) -> None:
+    def _first_run(self, resume: bool = False) -> None:
         """Primeira execução: base vazia. Carrega em etapas, do mais leve ao mais pesado, e
-        recarrega as telas ao fim de cada uma (o app fica útil em poucos minutos)."""
+        recarrega as telas ao fim de cada uma (o app fica útil em poucos minutos).
+
+        Interrompida (app fechado, queda de rede), retoma na próxima abertura (``resume``): as
+        etapas rodam de novo, mas o que já está na base é pulado (séries continuam da última
+        data; anos do COTAHIST e meses da CVM já importados não são baixados outra vez)."""
         from polinvest.data.catalog import SERIES
 
         self._stages: list[tuple[str, list[str]]] = [
@@ -523,6 +531,14 @@ class MainWindow(QMainWindow):
              ["COTAHIST", "PROVENTOS"]),
             ("fundos de investimento da CVM (cotas desde 2015, cadastro, lâminas)", ["FUNDOS"]),
         ]  # fmt: skip
+        self.settings.initial_load_pending = True
+        self._stage_failed = False
+        self._save()
+        self.data_page.update_finished.connect(self._next_stage)
+        if resume:
+            self.statusBar().showMessage("Retomando a carga inicial, de onde parou…")
+            self._next_stage("", False)
+            return
         box = QMessageBox(self)
         box.setWindowTitle("Bem-vindo ao Polinvest")
         box.setIcon(QMessageBox.Icon.Information)
@@ -538,15 +554,19 @@ class MainWindow(QMainWindow):
         box.setModal(False)
         box.open()
         self._welcome = box
-        self.data_page.update_finished.connect(self._next_stage)
         self._next_stage("", False)
 
-    def _next_stage(self, _msg: str, _failed: bool) -> None:
+    def _next_stage(self, _msg: str, failed: bool) -> None:
+        self._stage_failed = getattr(self, "_stage_failed", False) or failed
         stages = getattr(self, "_stages", [])
         if not stages:
             with contextlib.suppress(RuntimeError, TypeError):
                 self.data_page.update_finished.disconnect(self._next_stage)
             self.load_banner.hide()
+            # com falha (ex.: sem rede), a carga continua pendente: retoma na próxima abertura
+            self.settings.initial_load_pending = self._stage_failed
+            self.settings.last_auto_update = datetime.now(UTC).isoformat()
+            self._save()
             return
         title, ids = stages[0]
         self._show_load_banner(3 - len(stages) + 1, title, [i for _t, i in stages])
@@ -578,10 +598,8 @@ class MainWindow(QMainWindow):
     def _auto_update(self) -> None:
         if not self.data_page.update_btn.isEnabled():
             return  # já há uma atualização rodando
-        if self._base_is_empty():
-            self._first_run()
-            self.settings.last_auto_update = datetime.now(UTC).isoformat()
-            self._save()
+        if self._base_is_empty() or self.settings.initial_load_pending:
+            self._first_run(resume=not self._base_is_empty())
             return
         self.statusBar().showMessage(
             "Atualizando a base diária em segundo plano (a primeira vez baixa anos de histórico)…"

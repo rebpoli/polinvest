@@ -302,3 +302,28 @@ def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
     assert calls[1] == ["COTAHIST", "PROVENTOS"]
     assert calls[2] == ["FUNDOS"]
     w._welcome.close()
+
+
+def test_interrupted_first_run_resumes_on_next_open(qtbot: QtBot, tmp_path: Path) -> None:
+    """Carga inicial interrompida: a próxima abertura retoma as etapas (sem boas-vindas)."""
+    calls: list[list[str] | None] = []
+
+    def updater(
+        store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
+    ) -> list[UpdateResult]:
+        calls.append(ids)
+        return fake_updater(store, progress, ids)
+
+    db = tmp_path / "db.duckdb"
+    with DataStore(db) as store:  # 1ª etapa já tinha gravado algo
+        fake_updater(store, lambda _m: None, ["CDI"])
+    settings = Settings(initial_load_pending=True, last_auto_update="2999-01-01T00:00:00+00:00")
+    w = MainWindow(settings, fetcher=fake_fetcher, auto_refresh=False, persist=False,
+                   db_path=db, updater=updater)  # fmt: skip
+    qtbot.addWidget(w)
+    assert not w._base_is_empty()
+    w._auto_update()
+    assert not hasattr(w, "_welcome")
+    qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
+    assert calls[1] == ["COTAHIST", "PROVENTOS"] and calls[2] == ["FUNDOS"]
+    qtbot.waitUntil(lambda: not w.settings.initial_load_pending, timeout=5000)
