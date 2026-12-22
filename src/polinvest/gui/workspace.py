@@ -9,6 +9,7 @@ painel da direita da janela principal (sinal ``focused``).
 
 from __future__ import annotations
 
+import html
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from polinvest import fmt
 from polinvest.data.catalog import SERIES
 from polinvest.data.groups import is_advanced
 from polinvest.data.store import DataStore
@@ -52,6 +54,7 @@ from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.chart import CandlestickItem
 from polinvest.gui.flow import FlowLayout
 from polinvest.market import indicators as ind
+from polinvest.market.backtest import MonthlyContributions, monthly_contributions
 from polinvest.market.history import HISTORY
 from polinvest.market.items import Item, load_item
 from polinvest.quotes.catalog import INDICATORS
@@ -445,6 +448,8 @@ class Preset:
     colors: dict[str, str] = field(default_factory=dict)
     styles: dict[str, dict[str, Any]] = field(default_factory=dict)
     interval: str = "Auto"  # Auto | Diário | Semanal | Mensal
+    contributions: bool = False  # "Aportes mensais": saldo de quem aporta todo mês
+    contribution_amount: float = 1000.0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Preset:
@@ -577,6 +582,29 @@ class ChartWorkspace(QWidget):
             "Abre o ativo em foco numa janela com médias móveis, tendência, drawdown e comparações.",
         )  # fmt: skip
         self.detail_btn.clicked.connect(self._detail_focused)
+        self.dca_box = icons.toggle(
+            "Aportes mensais", "brl", "Aportes mensais",
+            "Cada série vira o saldo de quem aporta o valor ao lado todo mês naquele ativo, no 1º "
+            "pregão de cada mês, a partir do início do período. A linha tracejada é o total aportado.",
+            "Taxas de nível (juros, Selic meta) não são preço e ficam de fora.",
+        )  # fmt: skip
+        self.dca_amount = QDoubleSpinBox()
+        self.dca_amount.setRange(1.0, 10_000_000.0)
+        self.dca_amount.setDecimals(0)
+        self.dca_amount.setSingleStep(100.0)
+        self.dca_amount.setValue(1000.0)
+        self.dca_amount.setPrefix("R$ ")
+        self.dca_amount.setSuffix("/mês")
+        self.dca_amount.setKeyboardTracking(False)  # redesenha ao terminar de digitar
+        self.dca_amount.setToolTip(
+            icons.tip(
+                "Valor do aporte mensal",
+                "Na moeda de cada ativo (ativos em dólar recebem US$ do mesmo valor).",
+            )
+        )
+        self.dca_amount.setEnabled(False)
+        self.dca_amount.valueChanged.connect(self.redraw)
+        self.dca_box.toggled.connect(self._dca_toggled)
         for box in (self.log_box, self.candle_box, self.tr_box):
             box.toggled.connect(self.redraw)
         # quebra linha quando falta largura (não impõe largura mínima à janela)
@@ -588,6 +616,8 @@ class ChartWorkspace(QWidget):
             self.candle_box,
             self.interval,
             self.tr_box,
+            self.dca_box,
+            self.dca_amount,
             self.detail_btn,
             self.periods,
         ):
@@ -768,7 +798,7 @@ class ChartWorkspace(QWidget):
             name, list(self.keys), self.periods.current(), self.base.mode,
             self.log_box.isChecked(), self.candle_box.isChecked(), self.tr_box.isChecked(),
             dict(self.colors), {k: dict(v) for k, v in self.styles.items()},
-            self.interval.currentText(),
+            self.interval.currentText(), self.dca_box.isChecked(), self.dca_amount.value(),
         )  # fmt: skip
 
     def _save_preset_dialog(self) -> None:
@@ -809,6 +839,13 @@ class ChartWorkspace(QWidget):
         self.interval.blockSignals(True)
         self.interval.setCurrentIndex(max(0, self.interval.findText(preset.interval)))
         self.interval.blockSignals(False)
+        self.dca_amount.blockSignals(True)
+        self.dca_amount.setValue(float(preset.contribution_amount))
+        self.dca_amount.blockSignals(False)
+        self.dca_box.blockSignals(True)
+        self.dca_box.setChecked(bool(preset.contributions))
+        self.dca_box.blockSignals(False)
+        self._dca_enable(bool(preset.contributions))
         self.periods.select(preset.period)
         self.clear()
         for key in preset.keys:
@@ -822,6 +859,16 @@ class ChartWorkspace(QWidget):
     def _sync_views(self) -> None:
         self.vb2.setGeometry(self.pi.vb.sceneBoundingRect())
         self.vb2.linkedViewChanged(self.pi.vb, self.vb2.XAxis)
+
+    def _dca_enable(self, on: bool) -> None:
+        """Com aportes, base 100 e candles não se aplicam; o valor do aporte sim."""
+        self.dca_amount.setEnabled(on)
+        self.base.setEnabled(not on)
+        self.candle_box.setEnabled(not on)
+
+    def _dca_toggled(self, on: bool) -> None:
+        self._dca_enable(on)
+        self.redraw()
 
     def _close_of(self, item: Item) -> pd.Series:
         if self.tr_box.isChecked() and item.total_return is not None:
@@ -857,6 +904,9 @@ class ChartWorkspace(QWidget):
         end = max(i.close.index[-1] for i in items.values())
         levels = [k for k in ready if not items[k].is_rate]
         rates = [k for k in ready if items[k].is_rate]
+        if self.dca_box.isChecked():
+            self._redraw_contributions(items, levels, rates, end, problems, loading)
+            return
         mode = self.base.mode
         if len(levels) > 1 and mode == plotkit.BASE_NONE:
             mode = plotkit.BASE_PERIOD  # vários preços: precisa de base comum
@@ -972,6 +1022,112 @@ class ChartWorkspace(QWidget):
         if loading:
             parts.append("carregando " + ", ".join(loading) + "…")
         self.note.setText(" · ".join(parts))
+        self._refresh_chip_labels(items)
+
+    def _redraw_contributions(
+        self,
+        items: dict[str, Item],
+        levels: list[str],
+        rates: list[str],
+        end: pd.Timestamp,
+        problems: list[str],
+        loading: list[str],
+    ) -> None:
+        """Aportes mensais: saldo de cada ativo com aporte fixo no 1º pregão de cada mês, desde o
+        início do período (o mesmo para todos: o mais tardio entre o período e o começo de cada
+        série), e o total aportado tracejado."""
+        self.pi.hideAxis("right")
+        amount = float(self.dca_amount.value())
+        skipped = [items[k].label for k in rates]
+        fulls = {k: self._close_of(items[k]).dropna() for k in levels}
+        fulls = {k: s for k, s in fulls.items() if not s.empty}
+        notes: list[str] = []
+        if skipped:
+            notes.append("fora dos aportes (taxa, não preço): " + ", ".join(skipped))
+        if not fulls:
+            self.note.setText(
+                " · ".join(
+                    [
+                        "Aportes mensais: nenhum item com preço ou índice no gráfico",
+                        *notes,
+                        *problems,
+                    ]
+                )
+            )
+            return
+        days = self.periods.days
+        period_start = end - pd.Timedelta(days=days) if days else None
+        latest_first = max(s.index[0] for s in fulls.values())
+        start = max(period_start, latest_first) if period_start is not None else latest_first
+        if period_start is None or latest_first > period_start:
+            notes.append(f"início comum das séries: {latest_first:%d/%m/%Y}")
+        results: dict[str, MonthlyContributions] = {}
+        for k, s in fulls.items():
+            r = monthly_contributions(s, amount, start)
+            if len(r.balance):
+                results[k] = r
+        if not results:
+            self.note.setText("Sem dados no período escolhido.")
+            return
+        rule = ind.RULES[self.bar_interval()]
+
+        def resample(series: pd.Series) -> pd.Series:
+            return series if rule is None else series.resample(rule).last().dropna()
+
+        shown = {k: resample(r.balance) for k, r in results.items()}
+        invested = resample(
+            pd.concat([r.invested for r in results.values()], axis=1).ffill().max(axis=1)
+        )
+        dates = pd.DatetimeIndex(
+            sorted(set(invested.index).union(*(s.index for s in shown.values())))
+        )
+        axis = self.pi.getAxis("bottom")
+        if isinstance(axis, plotkit.SessionAxis):
+            axis.set_dates(dates)
+        log = self.log_box.isChecked()
+        drawn: dict[str, tuple[pd.Series, str]] = {}
+        for k, s in shown.items():
+            aligned = s.reindex(dates).ffill()
+            aligned = aligned[aligned.index >= s.index[0]]
+            x = plotkit.positions(pd.DatetimeIndex(aligned.index), dates)
+            self.pi.plot(x, aligned.to_numpy(), pen=self._pen(k), name=items[k].label)
+            drawn[items[k].label] = (s, self.colors[k])
+        inv = invested.reindex(dates).ffill().dropna()
+        self.pi.plot(
+            plotkit.positions(pd.DatetimeIndex(inv.index), dates),
+            inv.to_numpy(),
+            pen=pg.mkPen(theme.MUTED, width=1.2, style=Qt.PenStyle.DashLine),
+            name="Total aportado",
+        )
+        drawn["Total aportado"] = (invested, theme.MUTED)
+        self.pi.setLogMode(y=log)
+        self.cross.set_series(drawn)
+        self.cross.attach()
+        self.pi.enableAutoRange()
+        first = min(r.balance.index[0] for r in results.values())
+        lines = []
+        for k, r in results.items():
+            sym = "US$" if items[k].unit == "USD" else "R$"
+            gain_pct = r.gain / r.total_invested * 100 if r.total_invested else float("nan")
+            irr = f"{fmt.num(r.irr_pa * 100, 2)}% a.a." if np.isfinite(r.irr_pa) else "—"
+            lines.append(
+                f"<span style='color:{self.colors[k]}'><b>{html.escape(items[k].label)}</b></span>: "
+                f"saldo <b>{sym} {fmt.num(r.final, 0)}</b> · aportado {sym} "
+                f"{fmt.num(r.total_invested, 0)} ({len(r.contribution_dates)}×) · ganho "
+                f"{'−' if r.gain < 0 else '+'}{sym} {fmt.num(abs(r.gain), 0)} "
+                f"({fmt.signed_pct(gain_pct, 1)}) · TIR {irr}"
+            )
+        head = [
+            f"Aportes mensais de {fmt.num(amount, 0)} (1º pregão do mês) de {first:%d/%m/%Y} "
+            f"a {end:%d/%m/%Y}",
+            *notes,
+        ]
+        if self.tr_box.isChecked():
+            head.append("proventos reinvestidos onde a base tem")
+        head += problems
+        if loading:
+            head.append("carregando " + ", ".join(loading) + "…")
+        self.note.setText(html.escape(" · ".join(head)) + "<br>" + "<br>".join(lines))
         self._refresh_chip_labels(items)
 
     def _refresh_chip_labels(self, items: dict[str, Item]) -> None:

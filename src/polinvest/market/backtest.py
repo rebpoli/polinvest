@@ -363,6 +363,56 @@ def xirr(dates: pd.DatetimeIndex, flows: list[float]) -> float:
     return _xirr_core(_year_fractions(idx), c)
 
 
+# --- aportes mensais num único ativo (gráfico) -------------------------------------------------
+@dataclass(frozen=True)
+class MonthlyContributions:
+    """Aporte fixo no 1º pregão de cada mês, comprado ao preço daquele dia.
+
+    ``balance`` e ``invested`` são diários (mesmo índice dos preços, a partir de ``start``);
+    ``irr_pa`` é a TIR anual dos aportes contra o saldo da última data."""
+
+    balance: pd.Series
+    invested: pd.Series
+    contribution_dates: pd.DatetimeIndex
+    irr_pa: float
+
+    @property
+    def final(self) -> float:
+        return float(self.balance.iloc[-1]) if len(self.balance) else math.nan
+
+    @property
+    def total_invested(self) -> float:
+        return float(self.invested.iloc[-1]) if len(self.invested) else 0.0
+
+    @property
+    def gain(self) -> float:
+        return self.final - self.total_invested
+
+
+def monthly_contributions(
+    prices: pd.Series, amount: float, start: pd.Timestamp | None = None
+) -> MonthlyContributions:
+    """Saldo de quem aporta ``amount`` todo mês (1º pregão do mês, a partir de ``start``) num
+    ativo cujo preço (ou índice de retorno total) é ``prices``. Sem custos nem impostos."""
+    s = prices.dropna().astype(float)
+    s = s[s > 0].sort_index()
+    if start is not None:
+        s = s[s.index >= start]
+    if s.empty:
+        empty = pd.Series(dtype=float)
+        return MonthlyContributions(empty, empty, pd.DatetimeIndex([]), math.nan)
+    idx = pd.DatetimeIndex(s.index)
+    first_of_month = ~idx.to_period("M").duplicated()
+    paid = np.where(first_of_month, float(amount), 0.0)
+    units = np.cumsum(paid / s.to_numpy())
+    balance = pd.Series(units * s.to_numpy(), index=idx)
+    invested = pd.Series(np.cumsum(paid), index=idx)
+    when = idx[first_of_month]
+    flows = [-float(amount)] * len(when) + [float(balance.iloc[-1])]
+    irr = xirr(when.append(pd.DatetimeIndex([idx[-1]])), flows)
+    return MonthlyContributions(balance, invested, when, irr)
+
+
 # --- métricas ---------------------------------------------------------------------------------
 _METRIC_KEYS = (
     "final",
