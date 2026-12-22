@@ -59,6 +59,7 @@ from polinvest.market.universe import FUND_PREFIX, Asset, ReturnsPanel
 MAX_PORTFOLIOS = 4
 LETTERS = "ABCD"
 COLORS = ["#4c8dff", "#f0a040", "#c678dd", "#56c2c2"]
+VOL_PATH_COLOR = "#ffc533"  # linha da carteira na aba Volatilidade
 DEBOUNCE_MS = 700
 DISCLAIMER = (
     "Resultados antes do IR e sem custos além do informado. "
@@ -1222,6 +1223,8 @@ class SimulatorPage(QWidget):
         paths = volcharts.windows(level, years, ppy)
         # histórico menor que o horizonte: mostra o período inteiro como uma trajetória só
         shown = paths if not paths.empty else pd.DataFrame({0: level.to_numpy()})
+        # faixa discreta e a carteira em cor viva (âmbar contrasta com o azul das faixas)
+        self.vol_charts.set_style(VOL_PATH_COLOR, band_alpha=0.35)
         self.vol_charts.show(mu, sig, years, floor=dd, paths=shown, ppy=ppy)
         hist = len(r.twr) / ppy
         note = (f"{paths.shape[1]} janelas de {years} anos" if not paths.empty else

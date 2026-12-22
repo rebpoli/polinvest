@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import fmt
-from polinvest.data.store import DataStore
+from polinvest.data.store import DataStore, default_db_path
 from polinvest.data.update import REG_WORKERS
 from polinvest.gui import icons, multisort, theme, workers
 from polinvest.gui.flow import FlowLayout
@@ -1043,29 +1043,29 @@ class FundsPage(QWidget):
             self.reg_btn.setEnabled(False)
             return
         db_path = self._db_path
+        from polinvest.data.update import RegLock
+
+        data_dir = (db_path or default_db_path()).parent
+        lock = RegLock(data_dir)
+        if not lock.acquire():
+            self.message.emit(
+                "O robô de regulamentos já está rodando em outro processo (ex.: o comando "
+                "'polinvest data regulamentos' num terminal). As taxas lidas por ele aparecem "
+                "aqui ao recarregar a lista."
+            )
+            return
         self._reg_stop, self._reg_running = False, True
         self.reg_btn.setText("Parar leitura")
         self.reg_running.emit(True)
 
         def task(progress: Callable[[str], None]) -> dict[str, int]:
-            from polinvest.data.update import run_regulation_robot
+            from polinvest.data.update import run_regulation_loop
 
-            total: dict[str, int] = {}
-            while not self._reg_stop:
-                stats = run_regulation_robot(
-                    lambda: DataStore(db_path), progress, budget_s=3600, batch=REG_ROUND,
-                    stop=lambda: self._reg_stop,
-                )  # fmt: skip
-                for k, v in stats.items():
-                    total[k] = total.get(k, 0) + v
-                if not stats:
-                    break  # nada mais a ler
-                progress("Regulamentos: recalculando taxa total e notas…")
-                with DataStore(db_path) as store:
-                    store.compute_fee_total()
-                    store.rate_funds()
-                progress(REFRESH_MARK)
-            return total
+            try:
+                return run_regulation_loop(db_path, progress, stop=lambda: self._reg_stop,
+                                           on_round=lambda: progress(REFRESH_MARK))  # fmt: skip
+            finally:
+                lock.release()
 
         job = workers.Job(task, "lendo regulamentos na CVM")
         job.signals.progress.connect(self._reg_progress)

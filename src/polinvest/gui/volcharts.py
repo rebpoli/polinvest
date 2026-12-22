@@ -65,6 +65,8 @@ class _Bands:
         light.setAlpha(28)
         f_out = pg.FillBetweenItem(*self.outer, brush=light)
         f_in = pg.FillBetweenItem(*self.inner, brush=dark)
+        self.fills = (f_in, f_out)
+        self.path_color: tuple[int, int, int] | None = None  # None: cinza translúcido
         f_out.setZValue(-10)
         f_in.setZValue(-9)
         self.zero = pg.PlotDataItem(
@@ -95,8 +97,12 @@ class _Bands:
             return
         xs = np.concatenate([np.append(x, np.nan) for _ in range(y.shape[1])])
         ys = np.concatenate([np.append(y[:, j], np.nan) for j in range(y.shape[1])])
-        alpha = int(np.clip(2400 / max(1, y.shape[1]), 22, 110))
-        self.spaghetti.setPen(pg.mkPen((*SPAGHETTI[:3], alpha), width=1))
+        if self.path_color is not None:  # carteira: cor viva, mais forte
+            alpha = int(np.clip(4000 / max(1, y.shape[1]), 60, 230))
+            self.spaghetti.setPen(pg.mkPen((*self.path_color, alpha), width=1.6))
+        else:
+            alpha = int(np.clip(2400 / max(1, y.shape[1]), 22, 110))
+            self.spaghetti.setPen(pg.mkPen((*SPAGHETTI[:3], alpha), width=1))
         self.spaghetti.setData(xs, ys)
 
 
@@ -114,6 +120,7 @@ class VolCharts:
         self._b1 = _Bands(self.top)
         self._b2 = _Bands(self.bottom)
         line = pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1))
+        self._line = line
         lg1.addItem(self._b1.center, tx.center)
         lg1.addItem(_swatch(95), "± 1 volatilidade: 2 em 3 anos")
         lg1.addItem(_swatch(40), "± 2 volatilidades: 19 em 20 anos")
@@ -126,8 +133,27 @@ class VolCharts:
         lg2.addItem(_swatch(40), "± 2 volatilidades ÷ √anos")
         if not relative:
             lg2.addItem(self._b2.zero, "0%: terminar perdendo")
-        lg2.addItem(pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)),
-                    tx.paths_bottom)  # fmt: skip
+        self._line2 = pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1))
+        lg2.addItem(self._line2, tx.paths_bottom)
+
+    def set_style(self, path_color: str | None = None, band_alpha: float = 1.0) -> None:
+        """Cor das trajetórias (ex.: a da carteira) e intensidade das faixas (1 = padrão)."""
+        rgb = None
+        if path_color:
+            c = QColor(path_color)
+            rgb = (c.red(), c.green(), c.blue())
+        for b in (self._b1, self._b2):
+            b.path_color = rgb
+            for f, base in zip(b.fills, (55, 28), strict=True):
+                c = QColor(theme.ACCENT)
+                c.setAlpha(int(base * band_alpha))
+                f.setBrush(c)
+            c = QColor(theme.ACCENT)
+            c.setAlpha(int(255 * min(1.0, band_alpha + 0.2)))
+            for line in b.inner:
+                line.setPen(pg.mkPen(c, width=1))
+        self._line.setPen(pg.mkPen((*(rgb or (201, 209, 217)), 220), width=1.6 if rgb else 1))
+        self._line2.setPen(self._line.opts["pen"])
 
     def show(self, mu: float, sigma: float, years: int, *, floor: float | None = None,
              paths: pd.DataFrame | None = None, ppy: int = 12) -> None:  # fmt: skip

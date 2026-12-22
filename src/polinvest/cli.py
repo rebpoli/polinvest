@@ -54,6 +54,41 @@ def _cmd_data_update(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _cmd_data_regulations(args: argparse.Namespace) -> int:
+    """Robô de regulamentos da CVM fora do app: roda até ler tudo; com --continuo, volta a
+    verificar a cada --intervalo horas (Ctrl+C para)."""
+    import time
+
+    from polinvest.data.store import default_db_path
+    from polinvest.data.update import RegLock, run_regulation_loop
+
+    db = default_db_path()
+    lock = RegLock(db.parent)
+    if not lock.acquire():
+        print("O robô de regulamentos já está rodando (no app ou em outro terminal).")
+        return 1
+
+    def say(text: str) -> None:
+        print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
+
+    say(f"Base: {db} — Ctrl+C para parar (o que já foi lido fica gravado)")
+    try:
+        while True:
+            stats = run_regulation_loop(None, say)
+            n, ok = sum(stats.values()), stats.get("ok", 0)
+            say(f"Rodada completa: {n} fundos consultados, {ok} com taxa lida."
+                if n else "Nada novo para ler (todos lidos há menos de 120 dias).")  # fmt: skip
+            if not args.continuo:
+                return 0
+            say(f"Próxima verificação em {args.intervalo:g} h.")
+            time.sleep(args.intervalo * 3600)
+    except KeyboardInterrupt:
+        say("Parado pelo usuário.")
+        return 130
+    finally:
+        lock.release()
+
+
 def _cmd_data_check_b3(args: argparse.Namespace) -> int:
     from polinvest.data.b3_quality import JUMP, suspicious_jumps
     from polinvest.data.store import DataStore
@@ -181,6 +216,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="primeiro ano do COTAHIST da B3 (padrão 1994; mínimo 1986; anos recentes têm ~100 MB)",
     )
     up.set_defaults(func=_cmd_data_update)
+    rg = dsub.add_parser(
+        "regulamentos",
+        help="robô que lê na CVM os regulamentos dos fundos (taxas), fora do app",
+    )
+    rg.add_argument("--continuo", action="store_true",
+                    help="não termina: depois de ler tudo, verifica de novo a cada --intervalo")  # fmt: skip
+    rg.add_argument("--intervalo", type=float, default=6.0, metavar="HORAS",
+                    help="horas entre verificações no modo --continuo (padrão 6)")  # fmt: skip
+    rg.set_defaults(func=_cmd_data_regulations)
     ck = dsub.add_parser(
         "check-b3", help="saltos suspeitos nos preços da B3 após ajuste de eventos"
     )

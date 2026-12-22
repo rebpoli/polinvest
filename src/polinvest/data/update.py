@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
@@ -743,3 +745,78 @@ def update_all(
         if downloader is None:
             dl.close()
     return results
+
+
+# ---------------------------------------------------------------------------------------------
+# robô de regulamentos em laço (app ou comando ``polinvest data regulamentos``)
+
+REG_ROUND = 300  # fundos por lote (as taxas totais e notas são recalculadas ao fim de cada lote)
+REG_LOCK = "regulamentos.lock"
+
+
+class RegLock:
+    """Trava de arquivo (na pasta da base) para só um robô de regulamentos rodar por vez —
+    dois dividiriam o limite de pedidos da CVM e os dois ficariam lentos. Some sozinha se o
+    processo terminar (flock do sistema)."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.path = data_dir / REG_LOCK
+        self._fh: Any = None
+
+    def acquire(self) -> bool:
+        try:
+            import fcntl
+        except ImportError:  # Windows: sem trava (Linux é o alvo principal)
+            return True
+        fh = open(self.path, "a+")  # noqa: SIM115 — fica aberto enquanto a trava vale
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        self._fh = fh
+        return True
+
+    def release(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def held_elsewhere(self) -> bool:
+        """Outro processo está com a trava (sem tomá-la)."""
+        if self._fh is not None:
+            return False
+        if self.acquire():
+            self.release()
+            return False
+        return True
+
+
+def run_regulation_loop(
+    db_path: Path | None,
+    say: Callable[[str], None],
+    *,
+    stop: Callable[[], bool] = lambda: False,
+    on_round: Callable[[], None] = lambda: None,
+) -> dict[str, int]:
+    """Lotes do robô até não haver mais o que ler (ou ``stop``); depois de cada lote recalcula a
+    taxa total e as notas dos fundos."""
+    total: dict[str, int] = {}
+    while not stop():
+        stats = run_regulation_robot(
+            lambda: DataStore(db_path), say, budget_s=3600, batch=REG_ROUND, stop=stop
+        )
+        for k, v in stats.items():
+            total[k] = total.get(k, 0) + v
+        if not stats:
+            break  # nada mais a ler
+        say("Regulamentos: recalculando taxa total e notas…")
+        with DataStore(db_path) as store:
+            store.compute_fee_total()
+            store.rate_funds()
+        on_round()
+    return total
