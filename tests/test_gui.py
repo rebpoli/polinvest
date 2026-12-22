@@ -71,13 +71,16 @@ def test_yahoo_toggle_updates_settings_and_refreshes(qtbot: QtBot) -> None:
 
 
 def test_currency_and_real_toggles(qtbot: QtBot) -> None:
+    """Base de cálculo: mudar numa tela (Simulador) muda nas outras (Perfil, Otimizador)."""
     w = make(qtbot)
-    w.currency.setCurrentText("USD")
-    w.real_action.setChecked(True)
-    assert w.settings.currency == "USD"
-    assert w.settings.real_terms
-    w.nominal_action.setChecked(True)
-    assert not w.settings.real_terms
+    sim, prof, opt = w.basis_bars()
+    sim.currency.setCurrentText("USD")
+    sim.real.setCurrentIndex(1)
+    assert w.settings.currency == "USD" and w.settings.real_terms
+    assert prof.currency.currentText() == "USD" and opt.real.currentIndex() == 1
+    assert w.profile.currency.currentText() == "USD"
+    opt.real.setCurrentIndex(0)
+    assert not w.settings.real_terms and sim.real.currentIndex() == 0
 
 
 # --- painel não bloqueia a interface -------------------------------------------------------------

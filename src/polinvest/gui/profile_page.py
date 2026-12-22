@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from polinvest import fmt
 from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui.basis import BasisBar
 from polinvest.gui.volcharts import VolCharts, VolTexts
 from polinvest.market import exposure as expo
 from polinvest.market import profile as pf
@@ -528,6 +529,8 @@ class ProfilePage(QWidget):
         title = QLabel("Perfil")
         title.setObjectName("pageTitle")
         col.addWidget(title)
+        self.basis_bar = BasisBar(self)
+        col.addWidget(self.basis_bar)
         sub = QLabel("Diga quanto de oscilação e de queda você aceita, com quantos ativos e por "
                      "quanto tempo; o app calcula o maior retorno que o histórico permitiu nesses "
                      "limites.")  # fmt: skip

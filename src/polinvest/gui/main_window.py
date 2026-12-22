@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from polinvest import __version__
 from polinvest.data.store import DataStore, default_db_path
 from polinvest.gui import icons, workers
+from polinvest.gui.basis import BasisBar
 from polinvest.gui.chart import ChartWindow
 from polinvest.gui.curve import CurveWindow
 from polinvest.gui.data_page import DataPage, Updater, default_updater
@@ -268,6 +269,8 @@ class MainWindow(QMainWindow):
             self.settings.session = "status"
         self.restore_view_state(self.settings.view_state)
         self._apply_basis()  # moeda e nominal/real globais (também sem estado salvo)
+        for bar in self.basis_bars():
+            bar.changed.connect(self._on_basis)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
         if auto_refresh and self.settings.auto_update:
             # ao abrir e de hora em hora: atualiza em segundo plano o que estiver desatualizado
@@ -313,22 +316,6 @@ class MainWindow(QMainWindow):
             if key in _GROUP_ENDS:
                 bar.addSeparator()
         bar.addSeparator()
-
-        bar.addWidget(QLabel("Moeda:"))
-        self.currency = QComboBox()
-        self.currency.addItems(["BRL", "USD"])
-        self.currency.setCurrentText(self.settings.currency)
-        self.currency.currentTextChanged.connect(self._on_currency)
-        bar.addWidget(self.currency)
-
-        group = QActionGroup(self)
-        self.nominal_action = bar.addAction("Nominal")
-        self.real_action = bar.addAction("Real (descontada a inflação)")
-        for act in (self.nominal_action, self.real_action):
-            act.setCheckable(True)
-            group.addAction(act)
-        (self.real_action if self.settings.real_terms else self.nominal_action).setChecked(True)
-        self.real_action.toggled.connect(self._on_real)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -712,19 +699,20 @@ class MainWindow(QMainWindow):
         if self._persist:
             self.settings.save()
 
-    def _on_currency(self, value: str) -> None:
-        self.settings.currency = value
-        self._apply_basis()
-        self._save()
+    def basis_bars(self) -> list[BasisBar]:
+        return [self.profile.basis_bar, self.simulator.basis_bar, self.optimizer.basis_bar]
 
-    def _on_real(self, checked: bool) -> None:
-        self.settings.real_terms = checked
+    def _on_basis(self, currency: str, real: bool) -> None:
+        """Base de cálculo mudou numa das telas: vale para as três."""
+        self.settings.currency, self.settings.real_terms = currency, real
         self._apply_basis()
         self._save()
 
     def _apply_basis(self) -> None:
-        """Moeda e nominal/real são globais: valem para Perfil, Otimizador e Simulador."""
+        """Moeda e nominal/real: Perfil, Otimizador e Simulador (a barra de cada um mostra a mesma)."""
         cur, real = self.settings.currency, self.settings.real_terms
+        for bar in self.basis_bars():
+            bar.set_basis(cur, real)
         self.simulator.set_basis(cur, real)
         self.profile.set_currency(cur)
         self.profile.set_real(real)

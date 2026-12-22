@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, volcharts, workers
+from polinvest.gui.basis import BasisBar
 from polinvest.gui.volcharts import VolCharts, VolTexts
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, ContributionKind, Rebalance, Result
@@ -772,6 +773,8 @@ class SimulatorPage(QWidget):
         outer.setContentsMargins(14, 10, 14, 8)
         outer.setSpacing(6)
         outer.addLayout(self._build_header())
+        self.basis_bar = BasisBar(self)
+        outer.addWidget(self.basis_bar)
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(self._build_left())
         split.addWidget(self._build_results())

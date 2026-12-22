@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui.basis import BasisBar
 from polinvest.gui.pie import pie_html
 from polinvest.market import exposure as expo
 from polinvest.market import optimizer as opt
@@ -430,6 +431,8 @@ class OptimizerPage(QWidget):
         title = QLabel("Otimizador")
         title.setObjectName("pageTitle")
         lay.addWidget(title)
+        self.basis_bar = BasisBar(self)
+        lay.addWidget(self.basis_bar)
         self.bands_label = QLabel()
         self.bands_label.setWordWrap(True)
         self.bands_label.setTextFormat(Qt.TextFormat.RichText)
