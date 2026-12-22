@@ -269,22 +269,22 @@ def test_profile_page_aversion_section(qtbot: QtBot, monkeypatch: pytest.MonkeyP
     assert page.aversion.levels() == ex.default_levels("Moderado")
     got: list[Bands] = []
     page.bands_changed.connect(got.append)
-    combo = page.aversion.combos["bolsa"]
-    combo.setCurrentIndex(combo.findData("evitar"))
+    page.aversion.sliders["bolsa"].slider.setValue(0)  # evitar
     assert pf.levels(got[-1])["bolsa"] == "evitar"
     assert "(ajustado)" in page.label_view.text()
     assert not page.label_buttons["Moderado"].isChecked()
     # IPCA tem níveis de mínimo
-    ipca = page.aversion.combos["ipca"]
-    assert [ipca.itemData(i) for i in range(ipca.count())] == list(ex.MIN_LEVELS)
-    ipca.setCurrentIndex(ipca.findData("boa"))
+    ipca = page.aversion.sliders["ipca"]
+    assert ipca.levels == list(ex.MIN_LEVELS)
+    ipca.slider.setValue(ex.MIN_LEVELS.index("boa"))
+    assert ipca.risk_index() == 1  # mínimo: mais exigência = mais protegido (verde)
     assert pf.levels(got[-1])["ipca"] == "boa"
     # rótulo traz os níveis dele
     page.choose_label("Conservador")
     assert page.aversion.levels() == ex.default_levels("Conservador")
     assert pf.levels(got[-1]) == ex.default_levels("Conservador")
     # mexer e voltar ao padrão do rótulo restaura os níveis
-    page.aversion.combos["dolar"].setCurrentIndex(0)
+    page.aversion.sliders["dolar"].slider.setValue(0)
     assert pf.levels(got[-1])["dolar"] == "evitar"
     page.reset_btn.click()
     assert page.aversion.levels() == ex.default_levels("Conservador")
@@ -294,5 +294,5 @@ def test_profile_page_aversion_section(qtbot: QtBot, monkeypatch: pytest.MonkeyP
     assert page.aversion.levels()["liquidez"] == "evitar"
     assert page.aversion.levels()["bolsa"] == ex.NO_LIMIT
     # a dica traz a tabela nível → limite
-    assert "pouca ≤ 15%" in page.aversion.combos["bolsa"].toolTip()
-    assert "anos" in page.aversion.combos["duration_br"].toolTip()
+    assert "pouca ≤ 15%" in page.aversion.sliders["bolsa"].toolTip()
+    assert "anos" in page.aversion.sliders["duration_br"].toolTip()

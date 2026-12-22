@@ -8,6 +8,7 @@ ficaram dentro da faixa. Tudo com período, fontes e premissas à vista.
 
 from __future__ import annotations
 
+import html
 import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -256,9 +257,74 @@ class ValueField(QWidget):
         self.changed.emit()
 
 
+# verde (protegido) → vermelho (exposto), por nível de permissividade 0..3
+LEVEL_COLORS = ("#3fb27f", "#a3c44a", "#e3a33b", "#e5534b")
+
+
+class LevelSlider(QWidget):
+    """Barra de 4 posições para o nível de um risco, colorida do verde (mais protegido) ao
+    vermelho (mais exposto). No IPCA (mínimo), a ordem de risco é a inversa dos níveis."""
+
+    changed = Signal()
+
+    def __init__(self, key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.key = key
+        self.levels = list(expo.levels_for(key))
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, len(self.levels) - 1)
+        self.slider.setPageStep(1)
+        self.slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider.setTickInterval(1)
+        self.slider.setMinimumWidth(90)
+        self.value = QLabel()
+        self.value.setMinimumWidth(140)
+        h.addWidget(self.slider, 1)
+        h.addWidget(self.value)
+        self.slider.valueChanged.connect(self._moved)
+        self._paint()
+
+    def risk_index(self) -> int:
+        """0 = mais protegido … 3 = mais exposto."""
+        i = self.slider.value()
+        return (len(self.levels) - 1 - i) if expo.is_floor(self.key) else i
+
+    def level(self) -> str:
+        return self.levels[self.slider.value()]
+
+    def set_level(self, level: str) -> None:
+        i = self.levels.index(level) if level in self.levels else 0
+        self.slider.blockSignals(True)
+        self.slider.setValue(i)
+        self.slider.blockSignals(False)
+        self._paint()
+
+    def _moved(self, _v: int) -> None:
+        self._paint()
+        self.changed.emit()
+
+    def _paint(self) -> None:
+        color = LEVEL_COLORS[min(self.risk_index(), len(LEVEL_COLORS) - 1)]
+        self.slider.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 4px; background: #3a414a; "
+            f"border-radius: 2px; }}"
+            f"QSlider::sub-page:horizontal {{ background: {color}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ background: {color}; width: 12px; margin: -5px 0; "
+            f"border-radius: 6px; }}"
+        )
+        lv = self.level()
+        v = expo.limit(self.key, lv)
+        restricts = v > 0 if expo.is_floor(self.key) else math.isfinite(v)
+        text = expo.LEVEL_TEXT[lv] + (f" · {expo.fmt_limit(self.key, v)}" if restricts else "")
+        self.value.setText(f"<span style='color:{color}'>{html.escape(text)}</span>")
+
+
 class AversionGrid(QWidget):
-    """Aversão a riscos: um nível (evitar / pouca / moderada / sem limite) por risco, em duas
-    colunas compactas. Cada nível vira um teto de exposição da carteira (``exposure.CAPS``)."""
+    """Aversão a riscos: uma barra de nível (evitar / pouca / moderada / sem limite) por risco.
+    Cada nível vira um limite de exposição da carteira (``exposure.LIMITS``)."""
 
     changed = Signal()
 
@@ -266,17 +332,14 @@ class AversionGrid(QWidget):
         super().__init__(parent)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 2, 0, 2)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(3)
-        self.combos: dict[str, QComboBox] = {}
-        short = {"dolar": "Dólar/exterior", "rv_eua": "RV EUA", "duration_br": "Juros (duration)",
-                 "ipca": "IPCA (mínimo)"}  # fmt: skip
-        for i, key in enumerate(expo.ALL_KEYS):
-            title = short.get(key, expo.label_of(key))
-            lb = QLabel(title)
-            combo = QComboBox()
-            for lv in expo.levels_for(key):
-                combo.addItem(expo.LEVEL_TEXT[lv], lv)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(2)
+        self.sliders: dict[str, LevelSlider] = {}
+        short = {"dolar": "Dólar / exterior", "rv_eua": "Renda variável EUA",
+                 "duration_br": "Juros (duration)", "ipca": "Inflação (IPCA, mínimo)"}  # fmt: skip
+        for row, key in enumerate(expo.ALL_KEYS):
+            lb = QLabel(short.get(key, expo.label_of(key)))
+            sl = LevelSlider(key)
             explain = expo.CONCENTRATION_SHORT if key == expo.CONCENTRATION else next(
                 e.short for e in expo.EXPOSURES if e.key == key
             )  # fmt: skip
@@ -285,28 +348,24 @@ class AversionGrid(QWidget):
                     "ipca": "mínimo da carteira"}.get(key, "teto da carteira")  # fmt: skip
             tip = icons.tip(expo.label_of(key),
                             f"{explain}<br>Nível → {what}: {expo.levels_text(key)}.",
-                            "O Otimizador descarta as carteiras fora do limite (exposição = soma "
-                            "dos pesos × exposição de cada ativo; dado faltando conta como "
-                            "exposto).")  # fmt: skip
+                            "Verde = mais protegido, vermelho = mais exposto. O Otimizador "
+                            "descarta as carteiras fora do limite (exposição = soma dos pesos × "
+                            "exposição de cada ativo; dado faltando conta como exposto).")  # fmt: skip
             lb.setToolTip(tip)
-            combo.setToolTip(tip)
-            combo.currentIndexChanged.connect(lambda _i: self.changed.emit())
-            row, col = divmod(i, 2)
-            grid.addWidget(lb, row, col * 2)
-            grid.addWidget(combo, row, col * 2 + 1)
-            self.combos[key] = combo
+            sl.setToolTip(tip)
+            sl.changed.connect(self.changed.emit)
+            grid.addWidget(lb, row, 0)
+            grid.addWidget(sl, row, 1)
+            self.sliders[key] = sl
         grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
 
     def levels(self) -> dict[str, str]:
-        return {k: str(c.currentData()) for k, c in self.combos.items()}
+        return {k: s.level() for k, s in self.sliders.items()}
 
     def set_levels(self, levels: dict[str, str]) -> None:
         lv = expo.normalize_levels(levels)
-        for k, c in self.combos.items():
-            c.blockSignals(True)
-            c.setCurrentIndex(max(0, c.findData(lv[k])))
-            c.blockSignals(False)
+        for k, s in self.sliders.items():
+            s.set_level(lv[k])
 
 
 def section(title: str) -> QLabel:
@@ -518,8 +577,9 @@ class ProfilePage(QWidget):
         for w in (self.vol, self.dd, self.worst12, self.recovery):
             col.addWidget(w)
 
-        col.addWidget(section("Retorno esperado (resultado)"))
-        self.result_label = QLabel("calculando…")
+        # retorno esperado: calculado (usado no cone e no Otimizador), mas fora do painel
+        self.result_label = QLabel("calculando…", self)
+        self.result_label.hide()
         self.result_label.setWordWrap(True)
         self.result_label.setTextFormat(Qt.TextFormat.RichText)
         self.result_label.setToolTip(icons.tip(
@@ -528,11 +588,10 @@ class ProfilePage(QWidget):
             "acima (volatilidade, pior queda, nº de ativos e horizonte), procurando entre os "
             "ativos das carteiras-modelo. Mediana das janelas do tamanho do horizonte.",
         ))  # fmt: skip
-        col.addWidget(self.result_label)
-        self.calib_note = QLabel()
+        self.calib_note = QLabel(self)
         self.calib_note.setObjectName("muted")
         self.calib_note.setWordWrap(True)
-        col.addWidget(self.calib_note)
+        self.calib_note.hide()
 
         col.addWidget(section("Simplicidade e horizonte"))
         self.k = ValueField("Nº máximo de ativos", 1, 8, 1,
@@ -558,20 +617,17 @@ class ProfilePage(QWidget):
         self.aversion = AversionGrid()
         col.addWidget(self.aversion)
 
-        cur_row = QHBoxLayout()
-        cur_row.addWidget(QLabel("Moeda"))
-        self.currency = QComboBox()
+        # moeda e nominal/real vêm da barra global da janela (set_currency/set_real)
+        self.currency = QComboBox(self)
         self.currency.addItems(["BRL", "USD"])
         self.currency.setToolTip(icons.tip("Moeda", "Moeda em que os retornos são medidos. O "
                                            "potencial muda com a moeda (e com o período)."))  # fmt: skip
-        cur_row.addWidget(self.currency)
-        cur_row.addSpacing(10)
+        self.currency.hide()
         self.real_btn = icons.toggle("Real", "original", "Descontar a inflação",
                                      "Ligado: retornos acima da inflação (IPCA em reais, CPI em "
                                      "dólares). Desligado: nominais.", checked=True)  # fmt: skip
-        cur_row.addWidget(self.real_btn)
-        cur_row.addStretch(1)
-        col.addLayout(cur_row)
+        self.real_btn.setParent(self)
+        self.real_btn.hide()
         self.reset_btn = icons.button("Voltar ao padrão do rótulo", "refresh",
                                       "Voltar ao padrão",
                                       "Reposiciona todas as faixas e os níveis de aversão a "

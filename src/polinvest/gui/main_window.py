@@ -236,6 +236,7 @@ class MainWindow(QMainWindow):
         if self.settings.session == "data":  # a antiga sessão Dados agora faz parte de Status
             self.settings.session = "status"
         self.restore_view_state(self.settings.view_state)
+        self._apply_basis()  # moeda e nominal/real globais (também sem estado salvo)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
         if auto_refresh and self.settings.auto_update and self._needs_daily_update():
             # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela

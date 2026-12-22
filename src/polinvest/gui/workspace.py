@@ -869,27 +869,32 @@ class ChartWorkspace(QWidget):
         def resample(series: pd.Series) -> pd.Series:
             return series if rule is None else series.resample(rule).last().dropna()
 
-        # 1) séries recortadas e na base escolhida
+        # 1) séries inteiras (para navegar além do período), na base escolhida; o período só
+        #    define a janela visível e o ponto da base "100 no período"
         lines: list[tuple[str, pd.Series, bool]] = []  # (chave, série, é taxa)
         scales: dict[str, float] = {}
+        view_start: pd.Timestamp | None = None
         for k in levels:
             full = self._close_of(items[k])
-            s = resample(plotkit.clip_period(full, self.periods.days, end))
-            if s.empty:
+            clip = resample(plotkit.clip_period(full, self.periods.days, end))
+            if clip.empty:
                 continue
+            s = resample(full)
             scale = 1.0
             if mode == plotkit.BASE_PERIOD:
-                scale = 100.0 / float(s.iloc[0])
+                scale = 100.0 / float(clip.iloc[0])
             elif mode == plotkit.BASE_SERIES:
                 scale = 100.0 / float(full.iloc[0])
             scales[k] = scale
             lines.append((k, s * scale, False))
+            view_start = clip.index[0] if view_start is None else min(view_start, clip.index[0])
             if log and not bool((s > 0).all()):
                 log = False
         for k in rates:
-            s = resample(plotkit.clip_period(items[k].close, self.periods.days, end))
-            if not s.empty:
-                lines.append((k, s, True))
+            clip = resample(plotkit.clip_period(items[k].close, self.periods.days, end))
+            if not clip.empty:
+                lines.append((k, resample(items[k].close), True))
+                view_start = clip.index[0] if view_start is None else min(view_start, clip.index[0])
         if not lines:
             self.note.setText("Sem dados no período escolhido.")
             return
@@ -911,8 +916,7 @@ class ChartWorkspace(QWidget):
                 if k == candle_key:
                     o = items[k].ohlc
                     assert o is not None
-                    clip = plotkit.clip_period(o["close"], self.periods.days, end)
-                    o = ind.resample_ohlc(o.loc[clip.index], bar).reindex(s.index)
+                    o = ind.resample_ohlc(o, bar).reindex(s.index)
                     sc = scales[k]
                     # em escala log o gráfico trabalha em log10(y): o candle vai já convertido
                     conv = (
@@ -944,8 +948,13 @@ class ChartWorkspace(QWidget):
             self.pi.hideAxis("right")
         self.cross.set_series(drawn)
         self.cross.attach()
-        self.pi.enableAutoRange()
-        first = min((s.index[0] for s, _ in drawn.values()), default=end)
+        # janela visível = período escolhido; o resto da série fica carregado (arrastar/zoom)
+        first = view_start if view_start is not None else dates[0]
+        x0 = float(min(dates.searchsorted(first), len(dates) - 1))
+        x1 = float(len(dates) - 1)
+        self.pi.getViewBox().setAutoVisible(y=True)
+        self.pi.setXRange(x0, x1 + max(1.0, (x1 - x0) * 0.01), padding=0)
+        self.pi.enableAutoRange(axis="y")
         parts = [f"{first:%d/%m/%Y} a {end:%d/%m/%Y}"]
         if levels and mode != plotkit.BASE_NONE:
             parts.append(
@@ -966,7 +975,7 @@ class ChartWorkspace(QWidget):
         self._refresh_chip_labels(items)
 
     def _refresh_chip_labels(self, items: dict[str, Item]) -> None:
-        for i in range(self.chips_lay.count() - 1):
+        for i in range(self.chips_lay.count()):
             layout_item = self.chips_lay.itemAt(i)
             chip = layout_item.widget() if layout_item is not None else None
             if isinstance(chip, Chip) and chip.key in items:

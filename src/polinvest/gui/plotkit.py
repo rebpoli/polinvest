@@ -15,6 +15,44 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 from polinvest import fmt
 from polinvest.gui import icons
 
+# --- navegação mais suave em todos os gráficos ------------------------------------------------
+# pyqtgraph: arrastar com o botão direito dá zoom de 2% por pixel, e a roda 1/8 por passo; aqui
+# ficam em um terço e na metade.
+DRAG_ZOOM_PER_PX = 0.02 / 3
+WHEEL_SCALE = -1.0 / 16
+
+_orig_drag = pg.ViewBox.mouseDragEvent
+_orig_init = pg.ViewBox.__init__
+
+
+def _soft_drag(self: pg.ViewBox, ev: object, axis: int | None = None) -> None:
+    if not (ev.button() & Qt.MouseButton.RightButton):  # type: ignore[attr-defined]
+        _orig_drag(self, ev, axis)
+        return
+    ev.accept()  # type: ignore[attr-defined]
+    mask = np.array(self.state["mouseEnabled"], dtype=float)
+    if axis is not None:
+        mask[1 - axis] = 0.0
+    if self.state["aspectLocked"] is not False:
+        mask[0] = 0.0
+    d = ev.screenPos() - ev.lastScreenPos()  # type: ignore[attr-defined]
+    dif = np.array([-d.x(), d.y()])
+    sc = (mask * DRAG_ZOOM_PER_PX + 1.0) ** dif
+    tr = pg.functions.invertQTransform(self.childGroup.transform())
+    center = pg.Point(tr.map(ev.buttonDownPos(Qt.MouseButton.RightButton)))  # type: ignore[attr-defined]
+    self._resetTarget()
+    self.scaleBy(x=sc[0] if mask[0] else None, y=sc[1] if mask[1] else None, center=center)
+    self.sigRangeChangedManually.emit(self.state["mouseEnabled"])
+
+
+def _soft_init(self: pg.ViewBox, *args: object, **kwargs: object) -> None:
+    _orig_init(self, *args, **kwargs)
+    self.state["wheelScaleFactor"] = WHEEL_SCALE
+
+
+pg.ViewBox.mouseDragEvent = _soft_drag
+pg.ViewBox.__init__ = _soft_init
+
 PERIODS: list[tuple[str, int]] = [
     ("1M", 31),
     ("3M", 92),
