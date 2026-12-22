@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QToolBar,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -229,7 +230,22 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([1000, 320])
         splitter.setCollapsible(0, False)
-        self.setCentralWidget(splitter)
+        # aviso da carga inicial: o que só funciona por inteiro depois dela
+        self.load_banner = QLabel()
+        self.load_banner.setObjectName("loadBanner")
+        self.load_banner.setWordWrap(True)
+        self.load_banner.setStyleSheet(
+            "QLabel#loadBanner { background: #4a3a12; color: #f3d48a; padding: 6px 10px; "
+            "border-bottom: 1px solid #6b5418; }"
+        )
+        self.load_banner.hide()
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.load_banner)
+        cl.addWidget(splitter, 1)
+        self.setCentralWidget(central)
 
         self._build_view_bar()
         self._on_data_changed()
@@ -530,12 +546,34 @@ class MainWindow(QMainWindow):
         if not stages:
             with contextlib.suppress(RuntimeError, TypeError):
                 self.data_page.update_finished.disconnect(self._next_stage)
+            self.load_banner.hide()
             return
-        title, ids = stages.pop(0)
+        title, ids = stages[0]
+        self._show_load_banner(3 - len(stages) + 1, title, [i for _t, i in stages])
+        stages.pop(0)
         n = 3 - len(stages)
         self.statusBar().showMessage(f"Carga inicial {n}/3: {title}…")
         if not self.data_page.start_update(ids):
             stages.insert(0, (title, ids))  # já havia uma rodando: tenta ao fim dela
+
+    def _show_load_banner(self, n: int, title: str, pending: list[list[str]]) -> None:
+        """Gráficos buscam sozinhos o que falta; o que vem em arquivos do mercado inteiro
+        (cotações da B3, fundos da CVM) só fica completo ao fim da carga: avisa para esperar."""
+        ids = {i for group in pending for i in group}
+        waits = []
+        if "COTAHIST" in ids:
+            waits.append("ações, ETFs e FIIs (cotações da B3)")
+        if "FUNDOS" in ids:
+            waits.append("a aba Fundos e os fundos nas carteiras (CVM)")
+        text = f"<b>Carga inicial {n}/3: {html.escape(title)}…</b> "
+        if waits:
+            text += (
+                "Aguarde para usar " + " e ".join(waits) + ": vêm em arquivos do mercado "
+                "inteiro e só ficam completos ao fim da carga (Simulador e Otimizador dependem "
+                "deles). Índices, juros e câmbio os gráficos buscam sozinhos na hora."
+            )
+        self.load_banner.setText(text)
+        self.load_banner.show()
 
     def _auto_update(self) -> None:
         if not self.data_page.update_btn.isEnabled():

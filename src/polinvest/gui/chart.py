@@ -32,6 +32,7 @@ from polinvest.data.store import DataStore
 from polinvest.data.update import update_all
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.market import indicators as ind
+from polinvest.market import ondemand
 from polinvest.market.history import (
     HISTORY,
     History,
@@ -423,10 +424,13 @@ class ChartWindow(QWidget):
             )
             self.footer.setText("Yahoo: fonte não oficial, desligada por padrão (decisão D-10).")
         elif (
-            isinstance(exc, MissingSeries) and exc.series_id in SERIES and not self._tried_download
+            isinstance(exc, MissingSeries)
+            and (ids := ondemand.fetch_ids(self.key, exc.series_id))
+            and not self._tried_download
         ):
+            # busca só esta série, em paralelo com qualquer carga geral em andamento
             self._tried_download = True
-            sid = exc.series_id
+            sid = ids[-1]
             self.show_message(
                 f"Primeiro acesso: baixando {SERIES[sid].name} da fonte oficial ({SERIES[sid].source.upper()})…"
             )
@@ -434,7 +438,7 @@ class ChartWindow(QWidget):
 
             def download(progress: Callable[[str], None]) -> object:
                 with DataStore(db_path) as store:
-                    return update_all(store, [sid], progress=progress)
+                    return update_all(store, ids, progress=progress)
 
             job = workers.Job(download, f"baixando {sid}")
             job.signals.progress.connect(lambda m: self.footer.setText(m))
@@ -443,6 +447,12 @@ class ChartWindow(QWidget):
                 lambda m: self.show_message(f"Falha ao baixar a série: {m}", retry=True)
             )
             workers.start(job)
+        elif isinstance(exc, MissingSeries):
+            self.show_message(
+                f"{self.spec.label}: {ondemand.waiting_reason(self.key)}.\n"
+                "Não dá para buscar só este ativo: a fonte entrega o mercado inteiro de uma vez.",
+                retry=True,
+            )
         else:
             self.show_message(f"Não foi possível carregar: {exc}", retry=True)
 

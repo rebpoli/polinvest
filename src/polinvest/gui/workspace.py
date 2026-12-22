@@ -56,11 +56,13 @@ from polinvest.gui.flow import FlowLayout
 from polinvest.market import indicators as ind
 from polinvest.market.backtest import MonthlyContributions, monthly_contributions
 from polinvest.market.history import HISTORY
-from polinvest.market.items import Item, load_item
+from polinvest.market.items import Item
 from polinvest.quotes.catalog import INDICATORS
 
 DAY = 86_400.0
+MA_COLORS = ["#f0b429", "#c678dd", "#56b6c2", "#e5c07b"]  # como no gráfico detalhado
 WAITING = "aguardando a carga da base (aparece sozinho quando a série chegar)"
+WAITING_PREFIX = "\x00aguardando:"  # resultado do job: "não é falha, espera a carga geral"
 
 PALETTE = ["#58a6ff", "#f0883e", "#3fb950", "#d2a8ff", "#ff7b72", "#e3b341", "#39c5cf",
            "#f778ba", "#a5d6ff", "#7ee787", "#ffa657", "#bc8cff"]  # fmt: skip
@@ -452,6 +454,9 @@ class Preset:
     interval: str = "Auto"  # Auto | Diário | Semanal | Mensal
     contributions: bool = False  # "Aportes mensais": saldo de quem aporta todo mês
     contribution_amount: float = 1000.0
+    moving_averages: bool = False  # médias móveis do ativo em foco
+    ma_periods: str = "50, 200"
+    ma_type: str = "MMS"  # MMS | MME
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Preset:
@@ -464,8 +469,10 @@ ItemLoader = Callable[[str], Item]
 
 def default_item_loader(db_path: Path | None, enable_yahoo: Callable[[], bool]) -> ItemLoader:
     def load(key: str) -> Item:
+        from polinvest.market.ondemand import load_or_fetch
+
         with DataStore(db_path) as store:
-            return load_item(key, store, enable_yahoo=enable_yahoo())
+            return load_or_fetch(key, store, enable_yahoo=enable_yahoo())
 
     return load
 
@@ -607,6 +614,32 @@ class ChartWorkspace(QWidget):
         self.dca_amount.setEnabled(False)
         self.dca_amount.valueChanged.connect(self.redraw)
         self.dca_box.toggled.connect(self._dca_toggled)
+        self.ma_box = icons.toggle(
+            "Médias", "average", "Médias móveis",
+            "Desenha as médias móveis do ativo em foco (o último clicado), nos períodos ao lado, "
+            "contados em barras do intervalo escolhido (ex.: 50, 200 no diário).",
+            "Cruzamentos de médias são descritivos, não previsões.",
+        )  # fmt: skip
+        self.ma_edit = QLineEdit("50, 200")
+        self.ma_edit.setFixedWidth(80)
+        self.ma_edit.setToolTip(
+            icons.tip(
+                "Períodos das médias", "Até 4, separados por vírgula. Ex.: <b>21, 50, 200</b>."
+            )
+        )
+        self.ma_type = QComboBox()
+        self.ma_type.addItems(["MMS", "MME"])
+        self.ma_type.setToolTip(
+            icons.tip(
+                "Tipo de média",
+                "<b>MMS</b>: média simples, peso igual para todas as barras.<br>"
+                "<b>MME</b>: média exponencial, dá mais peso às barras recentes e reage mais rápido.",
+            )
+        )
+        self.ma_box.toggled.connect(self._ma_toggled)
+        self.ma_edit.editingFinished.connect(self.redraw)
+        self.ma_type.currentIndexChanged.connect(self.redraw)
+        self._ma_enable(False)
         for box in (self.log_box, self.candle_box, self.tr_box):
             box.toggled.connect(self.redraw)
         # quebra linha quando falta largura (não impõe largura mínima à janela)
@@ -618,6 +651,9 @@ class ChartWorkspace(QWidget):
             self.candle_box,
             self.interval,
             self.tr_box,
+            self.ma_box,
+            self.ma_edit,
+            self.ma_type,
             self.dca_box,
             self.dca_amount,
             self.detail_btn,
@@ -663,6 +699,8 @@ class ChartWorkspace(QWidget):
         self.focused_key = key
         self.focused.emit(key)
         if key in self.keys:
+            if self.ma_box.isChecked():
+                self.redraw()  # as médias seguem o ativo em foco
             return
         self.keys.append(key)
         used = set(self.colors.values())
@@ -683,11 +721,15 @@ class ChartWorkspace(QWidget):
         loader = self._loader
 
         def task(_progress: Callable[[str], None]) -> Item | str:
+            from polinvest.market.ondemand import WaitForLoad
+
             try:
                 return loader(key)
+            except WaitForLoad as exc:
+                return f"{WAITING_PREFIX}{exc}"  # tenta de novo ao fim da próxima atualização
             except LookupError as exc:
                 if "ainda não está na base" in str(exc):
-                    return WAITING  # carga da base em andamento: tenta de novo ao fim dela
+                    return f"{WAITING_PREFIX}{WAITING}"
                 raise
 
         job = workers.Job(task, f"carregando {label_of(key)}")
@@ -700,8 +742,8 @@ class ChartWorkspace(QWidget):
         if isinstance(item, Item):
             self.items[key] = item
             self.errors.pop(key, None)
-        elif item == WAITING:
-            self.errors[key] = WAITING
+        elif isinstance(item, str) and item.startswith(WAITING_PREFIX):
+            self.errors[key] = item.removeprefix(WAITING_PREFIX)
         self.redraw()
 
     def reload_after_update(self) -> None:
@@ -758,6 +800,8 @@ class ChartWorkspace(QWidget):
         self.focused.emit(key)
         self._refresh_chips()
         self.setFocus()  # atalhos c / Shift+C
+        if self.ma_box.isChecked():
+            self.redraw()  # as médias seguem o ativo em foco
 
     # cores e estilo ---------------------------------------------------------------------------
     def cycle_color(self, step: int = 1) -> None:
@@ -797,6 +841,8 @@ class ChartWorkspace(QWidget):
         if key in self.keys:  # item da aba que já está no gráfico: c / Shift+C valem para ele
             self.focused_key = key
             self._refresh_chips()
+            if self.ma_box.isChecked():
+                self.redraw()
         self.focused.emit(key)
 
     def _detail_focused(self) -> None:
@@ -808,6 +854,29 @@ class ChartWorkspace(QWidget):
         if key:
             self.open_detail.emit(key)
 
+    # médias móveis --------------------------------------------------------------------------
+    def _ma_enable(self, on: bool) -> None:
+        self.ma_edit.setEnabled(on)
+        self.ma_type.setEnabled(on)
+
+    def _ma_toggled(self, on: bool) -> None:
+        self._ma_enable(on)
+        self.redraw()
+
+    def ma_periods(self) -> list[int]:
+        out = []
+        for part in self.ma_edit.text().replace(";", ",").split(","):
+            part = part.strip()
+            if part.isdigit() and 1 < int(part) < 2000:
+                out.append(int(part))
+        return out[:4]
+
+    def _ma_target(self, levels: list[str]) -> str | None:
+        """Ativo cujas médias aparecem: o em foco, se for preço; senão o primeiro preço."""
+        if not levels:
+            return None
+        return self.focused_key if self.focused_key in levels else levels[0]
+
     # presets ------------------------------------------------------------------------------
     def current_preset(self, name: str) -> Preset:
         return Preset(
@@ -815,6 +884,7 @@ class ChartWorkspace(QWidget):
             self.log_box.isChecked(), self.candle_box.isChecked(), self.tr_box.isChecked(),
             dict(self.colors), {k: dict(v) for k, v in self.styles.items()},
             self.interval.currentText(), self.dca_box.isChecked(), self.dca_amount.value(),
+            self.ma_box.isChecked(), self.ma_edit.text(), self.ma_type.currentText(),
         )  # fmt: skip
 
     def _save_preset_dialog(self) -> None:
@@ -862,6 +932,14 @@ class ChartWorkspace(QWidget):
         self.dca_box.setChecked(bool(preset.contributions))
         self.dca_box.blockSignals(False)
         self._dca_enable(bool(preset.contributions))
+        for w in (self.ma_box, self.ma_edit, self.ma_type):
+            w.blockSignals(True)
+        self.ma_box.setChecked(bool(preset.moving_averages))
+        self.ma_edit.setText(preset.ma_periods)
+        self.ma_type.setCurrentIndex(max(0, self.ma_type.findText(preset.ma_type)))
+        for w in (self.ma_box, self.ma_edit, self.ma_type):
+            w.blockSignals(False)
+        self._ma_enable(bool(preset.moving_averages))
         self.periods.select(preset.period)
         self.clear()
         for key in preset.keys:
@@ -1005,6 +1083,7 @@ class ChartWorkspace(QWidget):
                 (self.vb2 if on_right else self.pi).addItem(curve)
                 self.legend.addItem(curve, label)
             drawn[label] = (s, color)
+        ma_note = self._draw_moving_averages(levels, lines, dates, items, drawn)
         self.pi.setLogMode(y=log)
         if on_right and rates:
             self.pi.showAxis("right")
@@ -1028,6 +1107,8 @@ class ChartWorkspace(QWidget):
             )
         if rates and levels:
             parts.append("taxas (tracejadas) no eixo da direita, em %")
+        if ma_note:
+            parts.append(ma_note)
         if self.tr_box.isChecked():
             with_tr = [items[k].label for k in levels if items[k].total_return is not None]
             parts.append(
@@ -1039,6 +1120,40 @@ class ChartWorkspace(QWidget):
             parts.append("carregando " + ", ".join(loading) + "…")
         self.note.setText(" · ".join(parts))
         self._refresh_chip_labels(items)
+
+    def _draw_moving_averages(
+        self,
+        levels: list[str],
+        lines: list[tuple[str, pd.Series, bool]],
+        dates: pd.DatetimeIndex,
+        items: dict[str, Item],
+        drawn: dict[str, tuple[pd.Series, str]],
+    ) -> str:
+        """Médias móveis do ativo em foco, calculadas sobre a série inteira (sem buraco no
+        início do período) e na mesma base da linha do ativo."""
+        periods = self.ma_periods()
+        drawn_levels = [k for k, _s, is_rate in lines if not is_rate]
+        key = self._ma_target(drawn_levels) if self.ma_box.isChecked() else None
+        if key is None or not periods:
+            return ""
+        series = next(s for k, s, _r in lines if k == key)  # já na base e no intervalo
+        kind = self.ma_type.currentText()
+        fn = ind.sma if kind == "MMS" else ind.ema
+        for color, n in zip(MA_COLORS, periods, strict=False):
+            ma = fn(series, n).dropna()
+            if ma.empty:
+                continue
+            aligned = ma.reindex(dates).ffill()
+            aligned = aligned[(aligned.index >= ma.index[0]) & (aligned.index <= ma.index[-1])]
+            label = f"{kind} {n} · {items[key].label}"
+            self.pi.plot(
+                plotkit.positions(pd.DatetimeIndex(aligned.index), dates),
+                aligned.to_numpy(),
+                pen=pg.mkPen(color, width=1.1),
+                name=label,
+            )
+            drawn[label] = (ma, color)
+        return f"médias ({kind} {', '.join(map(str, periods))}) de {items[key].label}"
 
     def _redraw_contributions(
         self,

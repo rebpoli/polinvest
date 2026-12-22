@@ -349,3 +349,30 @@ def test_etf_missing_names_the_etf_not_the_index(tmp_path: Path) -> None:
     with DataStore(tmp_path / "t.duckdb") as store, pytest.raises(MissingSeries) as exc:
         load_history("BOVA11", store, refresh=False)
     assert exc.value.series_id == "BOVA11"
+
+
+def test_load_or_fetch_downloads_missing_series_on_demand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gráfico pede série que não está na base: baixa só ela, em vez de esperar a carga geral."""
+    import pandas as pd
+
+    from polinvest.market import ondemand
+
+    asked: list[list[str]] = []
+
+    def fake_update(store: DataStore, ids: list[str]) -> list[object]:
+        asked.append(list(ids))
+        days = pd.bdate_range("2024-01-01", periods=30)
+        store.upsert_observations(
+            ids[-1], pd.DataFrame({"date": days, "value": range(100, 130)}), None
+        )
+        return []
+
+    monkeypatch.setattr(ondemand, "update_all", fake_update)
+    with DataStore(tmp_path / "t.duckdb") as store:
+        item = ondemand.load_or_fetch("BOVA11", store)  # ETF sem cotações: busca o índice
+        assert asked == [["IBOV"]] and len(item.close) == 30
+        with pytest.raises(ondemand.WaitForLoad, match="cotações da B3"):
+            ondemand.load_or_fetch("PETR4", store)  # só com o COTAHIST
+        assert asked == [["IBOV"]]

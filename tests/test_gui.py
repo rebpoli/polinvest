@@ -295,7 +295,9 @@ def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
     assert w._base_is_empty()
     w._auto_update()
     assert "Primeira execução" in w._welcome.text()
+    assert not w.load_banner.isHidden() and "Aguarde" in w.load_banner.text()
     qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
+    qtbot.waitUntil(lambda: w.load_banner.isHidden(), timeout=5000)  # fim da carga: some
     assert calls[0] is not None and "CDI" in calls[0] and "TESOURO" in calls[0]
     assert calls[1] == ["COTAHIST", "PROVENTOS"]
     assert calls[2] == ["FUNDOS"]

@@ -14,7 +14,7 @@ import pandas as pd
 from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore
 from polinvest.data.transforms import accumulate
-from polinvest.market.history import HISTORY, load_history
+from polinvest.market.history import HISTORY, MissingSeries, load_history
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,7 @@ def _from_series(key: str, store: DataStore) -> Item:
     spec = SERIES[key]
     s = store.get_series(key)
     if s.empty:
-        raise LookupError(f"série {key} ainda não está na base local")
+        raise MissingSeries(key)
     if spec.kind.compounds:
         s = s[s.index >= "1994-07-01"]  # acumular a hiperinflação distorce qualquer escala
         return Item(
@@ -61,7 +61,7 @@ def _from_fund(key: str, store: DataStore) -> Item:
     fund_id = key.removeprefix(FUND_PREFIX)
     q = store.get_fund_quota(fund_id)
     if q.empty:
-        raise LookupError(f"fundo {fund_id} sem cotas na base (rode a atualização de FUNDOS)")
+        raise LookupError(f"fundo {fund_id} ainda não está na base local")
     info = store.fund_info(fund_id)
     note = "cota diária informada à CVM (já líquida de taxas de administração e performance)"
     full = str(info.get("registry.name") or "")

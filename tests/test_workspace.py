@@ -305,3 +305,35 @@ def test_waits_for_series_still_loading_and_retries(qtbot: QtBot) -> None:
     ws.reload_after_update()
     qtbot.waitUntil(lambda: "IBOV" in ws.items, timeout=3000)
     assert "IBOV" not in ws.errors
+
+
+def test_moving_averages_follow_focused_item(qtbot: QtBot) -> None:
+    ws = _workspace(qtbot)
+    ws.add_key("IBOV")
+    ws.add_key("BOVA11")
+    qtbot.waitUntil(lambda: {"IBOV", "BOVA11"} <= set(ws.items), timeout=3000)
+    ws.ma_edit.setText("5, 20")
+    assert not ws.ma_edit.isEnabled()
+    ws.ma_box.setChecked(True)
+    assert ws.ma_edit.isEnabled() and ws.ma_periods() == [5, 20]
+    names = [i.name() for i in ws.pi.listDataItems()]
+    assert "MMS 5 · Item BOVA11" in names and "MMS 20 · Item BOVA11" in names
+    ws._focus("IBOV")
+    ws.ma_type.setCurrentText("MME")
+    names = [i.name() for i in ws.pi.listDataItems()]
+    assert "MME 5 · Item IBOV" in names and not any(
+        "BOVA11" in (n or "") and "MM" in (n or "") for n in names
+    )
+    assert "médias (MME 5, 20)" in ws.note.text()
+    p = ws.current_preset("x")
+    assert p.moving_averages and p.ma_periods == "5, 20" and p.ma_type == "MME"
+
+
+def test_on_demand_fetch_ids() -> None:
+    from polinvest.market.ondemand import fetch_ids, waiting_reason
+
+    assert fetch_ids("CDI", "CDI") == ["CDI"]
+    assert fetch_ids("BOVA11", "BOVA11") == ["IBOV"]  # ETF: mostra o índice até as cotações
+    assert fetch_ids("PETR4", "PETR4") == []  # só com o COTAHIST (mercado inteiro)
+    assert fetch_ids("IPCA_6", "IPCA_6") == ["IPCA", "IPCA_6"]
+    assert "CVM" in waiting_reason("FI:123") and "B3" in waiting_reason("PETR4")

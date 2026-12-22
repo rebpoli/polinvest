@@ -384,6 +384,8 @@ def _load_history(
         hist = b3_history(key, spec, store)
         if hist is not None:
             return hist
+        if spec.provider == "b3":
+            raise MissingSeries(key)  # ticker da B3 ainda sem cotações na base (COTAHIST)
     if spec.provider == "yahoo" and not enable_yahoo:
         if spec.fallback_local:
             local = replace(spec, provider="local", symbol=spec.fallback_local, ohlc=False)
