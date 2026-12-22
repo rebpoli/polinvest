@@ -36,7 +36,14 @@ OTHER_TTL = timedelta(hours=24)
 class Plan:
     groups: list[tuple[str, list[str]]] = field(default_factory=list)  # (título, ids) em ordem
     incomplete: set[str] = field(default_factory=set)  # sem dados ou sem anos antigos
-    empty: bool = False  # base vazia (primeira execução)
+    empty: bool = False  # base vazia (primeira execução): nenhuma série nem conjunto grande
+
+    @property
+    def needs_seed(self) -> bool:
+        """Cotações da B3 ou fundos da CVM incompletos: vale baixar a base pronta (minutos) em vez
+        de montar das fontes (uma hora ou mais). Não depende de a base estar vazia: o gráfico e o
+        painel já gravam o OHLC dos indicadores segundos depois de abrir o app."""
+        return bool(self.incomplete & set(FIRST_YEAR))
 
     @property
     def ids(self) -> list[str]:
@@ -60,7 +67,8 @@ def plan(store: DataStore, now: datetime | None = None) -> Plan:
     now = now or datetime.now()
     statuses = {st.series_id: st for st in [*store.status(), *store.dataset_status()]}
     checks = store.checks()
-    out = Plan(empty=not any(st.n_obs for st in statuses.values()))
+    # vazia = sem nada além do OHLC dos indicadores (que o painel baixa sozinho ao abrir)
+    out = Plan(empty=not any(st.n_obs for k, st in statuses.items() if k != "OHLC"))
 
     def stale(item_id: str) -> bool:
         if _incomplete(item_id, statuses.get(item_id)):

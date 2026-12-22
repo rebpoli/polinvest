@@ -534,10 +534,12 @@ class MainWindow(QMainWindow):
             return
         if not plan.groups:
             return
-        if plan.empty and not self._seed_tried:
-            # base vazia: baixa a base pronta (um arquivo) e depois atualiza só o que mudou
+        if plan.needs_seed and not self._seed_tried:
+            # B3/CVM incompletos (1ª execução, carga interrompida): baixa a base pronta (um
+            # arquivo) e depois atualiza só o que mudou; o que já está na base local fica
             self._seed_tried = True
-            self._welcome_dialog()
+            if plan.empty:
+                self._welcome_dialog()
             self._install_seed()
             return
         self._stages = list(plan.groups)

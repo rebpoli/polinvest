@@ -31,6 +31,17 @@ def yahoo_off_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_prebuilt_base_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A base pronta vem do GitHub: nos testes, "indisponível" (quem precisa passa a sua)."""
+    from polinvest.gui import main_window
+
+    def unavailable(_store: object, _say: object) -> object:
+        raise RuntimeError("base pronta indisponível nos testes")
+
+    monkeypatch.setattr(main_window, "_default_seeder", unavailable)
+
+
+@pytest.fixture(autouse=True)
 def no_leftover_jobs() -> Iterator[None]:
     """Tarefas em segundo plano de um teste (calibração do Perfil, universo do Simulador…)
     não podem continuar rodando no teste seguinte nem no fim da sessão."""
