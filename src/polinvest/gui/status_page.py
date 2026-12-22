@@ -77,6 +77,28 @@ class Card(QFrame):
         self.body.setText("<br>".join(lines))
 
 
+REPO_URL = "https://github.com/rebpoli/polinvest"
+
+
+def about_label() -> QLabel:
+    """Rodapé: versão, licença, código-fonte, privacidade e crédito da assinatura de código."""
+    from polinvest import __version__
+
+    link = f'style="color:{theme.ACCENT}"'
+    label = QLabel(
+        f"Polinvest {__version__} · software livre (AGPL-3.0) · "
+        f'<a {link} href="{REPO_URL}">código-fonte</a> · '
+        f'<a {link} href="{REPO_URL}/blob/main/PRIVACY.md">privacidade</a> (não coleta '
+        "nem envia dados seus) · assinatura de código gratuita por "
+        f'<a {link} href="https://about.signpath.io/">SignPath.io</a>, certificado da '
+        f'<a {link} href="https://signpath.org/">SignPath Foundation</a>'
+    )
+    label.setObjectName("muted")
+    label.setOpenExternalLinks(True)
+    label.setWordWrap(True)
+    return label
+
+
 class StatusPage(QWidget):
     open_funds = Signal()
 
@@ -141,6 +163,7 @@ class StatusPage(QWidget):
         self.tabs.addTab(self.activity, "Atividades")
         self.tabs.addTab(data_page, "Séries da base")
         lay.addWidget(self.tabs, 1)
+        lay.addWidget(about_label())
 
         workers.activity().changed.connect(self.refresh_view)
         workers.activity().logged.connect(self._logged)

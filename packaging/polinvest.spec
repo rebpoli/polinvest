@@ -19,6 +19,8 @@ datas = collect_data_files("pyqtgraph") + [
     (str(ROOT / "LICENSE"), "."),
     (str(ROOT / "DISCLAIMER.md"), "."),
     (str(ROOT / "README.md"), "."),
+    (str(ROOT / "PRIVACY.md"), "."),
+    (str(ROOT / "CODE_SIGNING_POLICY.md"), "."),
 ]
 # o pyqtgraph tenta outros bindings do Qt; só usamos o PySide6
 excludes = ["PyQt5", "PyQt6", "PySide2", "tkinter", "matplotlib", "IPython", "pytest",

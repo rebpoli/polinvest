@@ -368,3 +368,13 @@ def test_first_run_uses_prebuilt_base_then_updates_only_the_rest(
     flat = [i for c in calls for i in (c or [])]
     assert "CDI" not in flat and "FUNDOS" in flat  # só o que faltou
     w._welcome.close()
+
+
+def test_status_footer_credits_signing_and_links_privacy(qtbot: QtBot) -> None:
+    from polinvest.gui.status_page import about_label
+
+    label = about_label()
+    qtbot.addWidget(label)
+    text = label.text()
+    assert "SignPath Foundation" in text and "PRIVACY.md" in text and "AGPL" in text
+    assert label.openExternalLinks()

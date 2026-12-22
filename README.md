@@ -78,6 +78,14 @@ sudo apt install -y libxcb-cursor0     # recomendado para a GUI no WSL
 - Simulações sobre dados históricos reais (Brasil e exterior), em BRL ou USD, guardados numa base local auditável.
 - Seus dados ficam na sua máquina.
 
+## Privacidade e assinatura de código
+
+- **Privacidade:** o app não coleta nem envia dados seus; só baixa dados públicos de mercado.
+  Detalhes e lista de servidores em [PRIVACY.md](PRIVACY.md).
+- **Assinatura:** assinatura de código gratuita fornecida por [SignPath.io](https://about.signpath.io/),
+  com certificado emitido pela [SignPath Foundation](https://signpath.org/). Política, papéis e
+  como conferir em [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+
 ## Licença e aviso legal
 Copyright © 2026 Renato Poli e colaboradores.
 
