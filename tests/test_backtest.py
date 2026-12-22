@@ -423,3 +423,46 @@ def test_crisis_replay_cuts_window_and_reports() -> None:
     late = rets.loc["2009-06-30":]
     with pytest.raises(ValueError):
         bt.crisis_replay(late, {"A": 1.0}, gfc)
+
+
+# --- aportes mensais num ativo (sessão Gráfico) --------------------------------------------------
+def test_monthly_contributions_constant_price_keeps_what_was_paid() -> None:
+    idx = pd.bdate_range("2023-01-02", "2023-12-29")
+    r = bt.monthly_contributions(pd.Series(50.0, index=idx), 1000.0)
+    assert len(r.contribution_dates) == 12
+    assert all(d == idx[idx.to_period("M") == d.to_period("M")][0] for d in r.contribution_dates)
+    assert r.total_invested == pytest.approx(12_000.0)
+    assert np.allclose(r.balance.to_numpy(), r.invested.to_numpy())
+    assert r.gain == pytest.approx(0.0, abs=1e-9)
+    assert r.irr_pa == pytest.approx(0.0, abs=1e-6)
+
+
+def test_monthly_contributions_asset_that_doubles() -> None:
+    # preço 10 em janeiro e 20 de fevereiro em diante: o aporte de janeiro dobra, os outros não
+    idx = pd.bdate_range("2024-01-01", "2024-03-29")
+    price = pd.Series(np.where(idx.month == 1, 10.0, 20.0), index=idx)
+    r = bt.monthly_contributions(price, 1000.0)
+    assert r.total_invested == pytest.approx(3000.0)
+    assert r.final == pytest.approx(4000.0)  # 100 + 50 + 50 cotas × 20
+    assert r.gain == pytest.approx(1000.0)
+    assert r.balance.loc["2024-01-31"] == pytest.approx(1000.0)
+    assert r.irr_pa > 1.0  # dobrar em 1 mês: TIR anual altíssima
+
+
+def test_monthly_contributions_start_and_irr_against_closed_form() -> None:
+    # 1% ao mês, cotado no 1º dia útil; o aporte começa em `start`
+    idx = pd.bdate_range("2020-01-01", "2022-12-30")
+    months = (idx.year - 2020) * 12 + idx.month - 1
+    price = pd.Series(100 * 1.01 ** months.to_numpy(dtype=float), index=idx)
+    r = bt.monthly_contributions(price, 500.0, pd.Timestamp("2021-01-01"))
+    assert r.balance.index[0] >= pd.Timestamp("2021-01-01")
+    assert len(r.contribution_dates) == 24
+    expected = 500.0 * sum(1.01**j for j in range(24))  # o 1º rende 23 meses, o último nada
+    assert r.final == pytest.approx(expected, rel=1e-9)
+    assert r.irr_pa == pytest.approx(1.01**12 - 1, abs=0.01)
+
+
+def test_monthly_contributions_empty_after_start() -> None:
+    idx = pd.bdate_range("2020-01-01", periods=10)
+    r = bt.monthly_contributions(pd.Series(1.0, index=idx), 100.0, pd.Timestamp("2030-01-01"))
+    assert r.balance.empty and math.isnan(r.irr_pa) and r.total_invested == 0.0

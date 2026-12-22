@@ -249,3 +249,36 @@ def plotkit_none() -> str:
     from polinvest.gui import plotkit
 
     return plotkit.BASE_NONE
+
+
+def test_monthly_contributions_toggle(qtbot: QtBot) -> None:
+    from polinvest.gui.workspace import Preset
+
+    ws = _workspace(qtbot)
+    for k in ("IBOV", "PETR4", "BR10Y"):
+        ws.add_key(k)
+    qtbot.waitUntil(lambda: all(k in ws.items for k in ("IBOV", "PETR4", "BR10Y")), timeout=3000)
+    ws.periods.select("Máx")
+    assert not ws.dca_amount.isEnabled()
+    ws.dca_box.setChecked(True)
+    assert ws.dca_amount.isEnabled() and not ws.base.isEnabled()
+    labels = set(ws.cross.series)
+    assert labels == {"Item IBOV", "Item PETR4", "Total aportado"}  # a taxa fica de fora
+    assert "fora dos aportes" in ws.note.text() and "Item BR10Y" in ws.note.text()
+    assert "TIR" in ws.note.text() and "Aportes mensais de 1.000" in ws.note.text()
+    balance, _c = ws.cross.series["Item IBOV"]
+    invested, _c = ws.cross.series["Total aportado"]
+    assert balance.iloc[-1] > invested.iloc[-1] > 0  # preço subindo: saldo acima do aportado
+    assert not ws.pi.getAxis("right").isVisible()
+    ws.dca_amount.setValue(2000.0)
+    assert ws.cross.series["Total aportado"][0].iloc[-1] == pytest.approx(2 * invested.iloc[-1])
+    # preset guarda e restaura
+    p = ws.current_preset("dca")
+    assert p.contributions is True and p.contribution_amount == 2000.0
+    ws.dca_box.setChecked(False)
+    assert "Total aportado" not in ws.cross.series and ws.base.isEnabled()
+    ws.apply_preset(p)
+    assert ws.dca_box.isChecked() and ws.dca_amount.value() == 2000.0
+    # presets antigos (sem os campos) continuam valendo, com aportes desligados
+    old = Preset.from_dict({"name": "velho", "keys": ["IBOV"]})
+    assert old.contributions is False and old.contribution_amount == 1000.0
