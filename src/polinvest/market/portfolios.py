@@ -158,6 +158,10 @@ def predefined_universes() -> list[Universe]:
          "PREVIDÊNCIA, PREVIDENCIÁRIO…) e a palavra XP inteira (FLEXPREV não conta), em "
          "funcionamento e com cotas recentes; fundos MASTER ficam de fora (entra o FIC, que é o "
          "investível)."),
+        ("pre:prev_xp_trend", "PGBL XP TREND",
+         {"tipo": "prev_xp", "palavras": ["TREND"], "min_anos": 0.0, "min_anos_otim": 1.0},
+         "Fundos de previdência da XP da família TREND: nome com uma palavra que começa por "
+         "PREV, a palavra XP e a palavra TREND (inteiras), em funcionamento; MASTER fora."),
         ("pre:indices", "Só índices", {"tipo": "indices", "min_anos": 0.0, "min_anos_otim": 10.0},
          "Índices da base (Ibovespa, SMLL, IDIV, IFIX, família IMA, IRF-M, IDKA, IHFA, CDI, "
          "Selic). Índices não são investíveis diretamente e aqui não têm custos: são uma "

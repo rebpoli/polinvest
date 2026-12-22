@@ -90,6 +90,25 @@ def test_resolve_prev_xp_on_synthetic_base(tmp_path: Path) -> None:
     st.close()
 
 
+def test_resolve_prev_xp_trend_requires_the_word(tmp_path: Path) -> None:
+    st = _fund_store(tmp_path / "t.duckdb")
+    st.con.execute(
+        "INSERT INTO fund_registry (fund_id, name, situacao) VALUES "
+        "('888', 'TRENDY XP PREV FIC', 'Em Funcionamento Normal')"
+    )  # TRENDY não é a palavra TREND
+    st.con.execute(
+        "INSERT INTO fund_stats (fund_id, first_date, last_date, pl) VALUES "
+        "('888', DATE '2025-01-02', DATE '2026-12-18', 1e9)"
+    )
+    res = ur.resolve({"tipo": "prev_xp", "palavras": ["TREND"]}, st)
+    assert [m.key for m in res.members] == ["FI:111"]
+    assert "TREND" in ur.describe_rule({"tipo": "prev_xp", "palavras": ["trend"]})
+    lib = PortfolioLibrary(None)
+    u = lib.universe("pre:prev_xp_trend")
+    assert u is not None and u.name == "PGBL XP TREND"
+    st.close()
+
+
 def test_resolve_indices_excludes_reference_and_rates(tmp_path: Path) -> None:
     st = DataStore(tmp_path / "i.duckdb")
     days = pd.bdate_range("2010-01-04", "2012-12-31")
@@ -121,7 +140,9 @@ def test_old_json_still_loads_and_predefined_are_not_saved(tmp_path: Path) -> No
     path.write_text(json.dumps(old), encoding="utf-8")
     lib = PortfolioLibrary(path)
     assert not lib.error and [u.name for u in lib.universes] == ["Meu"]
-    assert [u.id for u in lib.all_universes()][:3] == ["pre:etfs", "pre:prev_xp", "pre:indices"]
+    assert [u.id for u in lib.all_universes()][:4] == [
+        "pre:etfs", "pre:prev_xp", "pre:prev_xp_trend", "pre:indices",
+    ]  # fmt: skip
     pre = lib.universe("pre:prev_xp")
     mine = lib.universe("u1")
     assert pre is not None and pre.predefined and mine is not None and not mine.predefined

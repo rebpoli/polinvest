@@ -120,8 +120,10 @@ def describe_rule(rule: dict[str, Any]) -> str:
     if tipo == "etfs":
         return "ETFs da B3 curados (alongados pelo índice) + os mais negociados" + extra
     if tipo == "prev_xp":
+        words = "".join(f", {w}" for w in _extra_words(rule))
         return (
-            "fundos com PREV… e XP (palavra inteira) no nome, em funcionamento, sem MASTER" + extra
+            f"fundos com PREV… e XP{words} (palavras inteiras) no nome, em funcionamento, sem "
+            "MASTER" + extra
         )
     if tipo == "indices":
         return "índices e taxas da base (teóricos: não investíveis, sem custos)" + extra
@@ -148,7 +150,7 @@ def resolve(rule: dict[str, Any], store: DataStore) -> Resolved:
     if tipo == "etfs":
         members, notes = _etfs(store)
     elif tipo == "prev_xp":
-        members, notes = _prev_xp(store)
+        members, notes = _prev_xp(store, _extra_words(rule))
     else:
         members, notes = _indices(store)
     min_years = float(rule.get("min_anos", 0) or 0)
@@ -223,7 +225,13 @@ def _etfs(store: DataStore) -> tuple[list[Member], list[str]]:
     return members, notes if not_etf else []
 
 
-def _prev_xp(store: DataStore) -> tuple[list[Member], list[str]]:
+def _extra_words(rule: dict[str, Any]) -> list[str]:
+    """Palavras inteiras que também têm de estar no nome (ex.: ["TREND"])."""
+    return [_norm(str(w)) for w in rule.get("palavras", []) or [] if str(w).strip()]
+
+
+def _prev_xp(store: DataStore, words: list[str] | None = None) -> tuple[list[Member], list[str]]:
+    must = [re.compile(rf"\b{re.escape(w)}\b") for w in words or []]
     try:
         rows = store.con.execute(
             """SELECT s.fund_id, r.name, coalesce(nullif(l.fantasy_name, ''), r.name),
@@ -245,7 +253,7 @@ def _prev_xp(store: DataStore) -> tuple[list[Member], list[str]]:
     masters = 0
     for fid, name, label, style, classe, pl, first, last in rows:
         name = str(name or "")
-        if not _prev_and_xp(name):
+        if not _prev_and_xp(name) or not all(m.search(_norm(name)) for m in must):
             continue
         if is_master(name):
             masters += 1

@@ -656,5 +656,8 @@ def _scrolling(page: QWidget) -> QScrollArea:
     area = QScrollArea()
     area.setWidgetResizable(True)
     area.setFrameShape(QFrame.Shape.NoFrame)
+    # só a largura pode faltar (tela estreita): na vertical cada sessão se ajusta sozinha
+    # (tabelas e gráficos encolhem); senão textos com quebra de linha criavam uma barra vertical
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     area.setWidget(page)
     return area
