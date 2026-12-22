@@ -16,6 +16,7 @@ import gzip
 import hashlib
 import json
 import shutil
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -155,6 +156,9 @@ def fetch_manifest(url: str = MANIFEST_URL, client: httpx.Client | None = None) 
     return Manifest.from_dict(data)
 
 
+DOWNLOAD_ATTEMPTS = 8
+
+
 def download(
     manifest: Manifest,
     dest: Path,
@@ -162,25 +166,41 @@ def download(
     base_url: str = MANIFEST_URL.rsplit("/", 1)[0],
     client: httpx.Client | None = None,
 ) -> Path:
-    """Baixa o arquivo da base pronta (com progresso) e confere o SHA-256."""
+    """Baixa o arquivo da base pronta (com progresso) e confere o SHA-256. Conexão caiu no meio
+    (comum em arquivos grandes): continua de onde parou (HTTP Range), algumas vezes."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    h = hashlib.sha256()
-    got = 0
+    part.unlink(missing_ok=True)
+    url = f"{base_url}/{manifest.file}"
     last = -1
     with contextlib.ExitStack() as stack:
         http = client or stack.enter_context(httpx.Client(follow_redirects=True, timeout=60))
-        with http.stream("GET", f"{base_url}/{manifest.file}") as resp, part.open("wb") as f:
-            resp.raise_for_status()
-            for chunk in resp.iter_bytes(1 << 20):
-                f.write(chunk)
-                h.update(chunk)
-                got += len(chunk)
-                pct = int(100 * got / manifest.size) if manifest.size else 0
-                if pct // 5 != last:
-                    last = pct // 5
-                    say(f"Base pronta: {got / 1e6:.0f} de {manifest.size / 1e6:.0f} MB ({pct}%)")
-    if h.hexdigest() != manifest.sha256:
+        for attempt in range(DOWNLOAD_ATTEMPTS):
+            got = part.stat().st_size if part.exists() else 0
+            if manifest.size and got >= manifest.size:
+                break
+            headers = {"Range": f"bytes={got}-"} if got else {}
+            try:
+                with http.stream("GET", url, headers=headers) as resp:
+                    resp.raise_for_status()
+                    if got and resp.status_code != 206:
+                        got = 0  # o servidor ignorou o Range: recomeça
+                    with part.open("ab" if got else "wb") as f:
+                        for chunk in resp.iter_bytes():  # grava o que chegar, sem esperar 1 MB
+                            f.write(chunk)
+                            got += len(chunk)
+                            pct = int(100 * got / manifest.size) if manifest.size else 0
+                            if pct // 5 != last:
+                                last = pct // 5
+                                say(f"Base pronta: {got / 1e6:.0f} de "
+                                    f"{manifest.size / 1e6:.0f} MB ({pct}%)")  # fmt: skip
+                break
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if attempt == DOWNLOAD_ATTEMPTS - 1:
+                    raise
+                say(f"Base pronta: conexão interrompida ({type(exc).__name__}); continuando…")
+                time.sleep(min(2**attempt, 30))
+    if _sha256(part) != manifest.sha256:
         part.unlink(missing_ok=True)
         raise ValueError("base pronta corrompida no download (SHA-256 não confere)")
     part.replace(dest)
