@@ -446,13 +446,13 @@ class OptimizerPage(QWidget):
             "Marque os ativos que podem entrar nas carteiras. Mais ativos = mais combinações "
             "(e mais risco de achar uma carteira só por sorte).",
         ))  # fmt: skip
-        self.universe_list.itemChanged.connect(lambda _i: self._update_count())
+        self.universe_list.itemChanged.connect(lambda _i: self._user_picked())
         lay.addWidget(self.universe_list, 1)
         sel = QHBoxLayout()
         all_b = QPushButton("Todos")
         none_b = QPushButton("Nenhum")
-        all_b.clicked.connect(lambda: self._check_all(True))
-        none_b.clicked.connect(lambda: self._check_all(False))
+        all_b.clicked.connect(lambda: self._user_check_all(True))
+        none_b.clicked.connect(lambda: self._user_check_all(False))
         sel.addWidget(all_b)
         sel.addWidget(none_b)
         self.sel_buttons = (all_b, none_b)
@@ -1393,11 +1393,25 @@ class OptimizerPage(QWidget):
             self._check_keys(set(self.rule_kept))
         elif best:
             self._check_all(True)
-        self.universe_list.setEnabled(not best)
+        # a lista fica sempre clicável: mexer nela passa para "subconjunto que eu escolho"
+        self.universe_list.setEnabled(True)
         for b in self.sel_buttons:
-            b.setEnabled(not best)
+            b.setEnabled(True)
         self.subset_box.setVisible(not best)
         self._update_count()
+
+    def _to_subset_mode(self) -> None:
+        if self.mode_best.isChecked() and not self.portfolio_id:
+            self.mode_subset.setChecked(True)  # mantém as marcações atuais
+
+    def _user_picked(self) -> None:
+        """O usuário marcou/desmarcou um ativo."""
+        self._to_subset_mode()
+        self._update_count()
+
+    def _user_check_all(self, on: bool) -> None:
+        self._to_subset_mode()
+        self._check_all(on)
 
     def _check_keys(self, keys: set[str]) -> None:
         self.universe_list.blockSignals(True)

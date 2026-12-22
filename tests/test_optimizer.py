@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 import pytest
+from PySide6.QtCore import Qt
 from pytestqt.qtbot import QtBot
 
 from polinvest.market import optimizer as opt
@@ -313,7 +314,12 @@ def test_optimizer_universe_modes_and_subsets(
     assert page.universe_combo.count() == 3 + len(lib.predefined)  # título + padrão + pré + o salvo
     page.select_universe(u.id)
     assert page.selected_keys() == keys
-    assert not page.universe_list.isEnabled()  # modo "melhor subconjunto": usa todos
+    assert page.universe_list.isEnabled()  # sempre clicável
+    # desmarcar um ativo no modo "melhor subconjunto" passa para "subconjunto que eu escolho"
+    page.universe_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+    assert page.mode_subset.isChecked() and page.selected_keys() == keys[1:]
+    page.mode_best.setChecked(True)
+    assert page.selected_keys() == keys
     page.mode_subset.setChecked(True)
     assert page.universe_list.isEnabled() and page.subset_box.isVisibleTo(page)
     page.subset_combo.setCurrentIndex(1)
