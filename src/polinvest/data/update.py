@@ -197,8 +197,12 @@ def update_funds(
 
 REG_BUDGET_S = 600  # robô de regulamentos: até 10 min por atualização (continua na próxima)
 REG_BATCH = 1200  # fundos considerados por vez (os que faltam vêm na próxima atualização)
-SAVE_EVERY = 3  # grava a cada 3 fundos lidos (ao fechar o app, perde no máximo isso)
-REG_WORKERS = 3  # leitores em paralelo, cada um com 1 s de pausa: ~3 pedidos/s à CVM
+SAVE_EVERY = 8  # grava a cada 8 fundos lidos ou SAVE_EVERY_S (ao fechar, perde no máximo isso)
+SAVE_EVERY_S = 15.0
+# Leitores em paralelo. Não é o ritmo: os pedidos à CVM passam por um ritmo comum e adaptativo
+# (cvm_docs.Pacer, no máximo cvm_docs.MAX_INFLIGHT ao mesmo tempo); os leitores a mais só cobrem
+# a espera pela rede e o tempo do pdftotext, que roda fora da vez de pedir.
+REG_WORKERS = 6
 
 
 @dataclass
@@ -261,7 +265,7 @@ def fetch_fund_regulation(
     cnpj = fund_id.split("-")[0]
     known = store.regdoc_names(cnpj)
     with store.released():
-        r = read_regulation(client or cvm_docs.CvmDocsClient(), cnpj, known)
+        r = read_regulation(client or cvm_docs.shared_client(), cnpj, known)
     save_regulation(store, r)
     return r.status
 
@@ -274,11 +278,12 @@ def run_regulation_robot(
     batch: int,
     workers: int = REG_WORKERS,
     stop: Callable[[], bool] = lambda: False,
+    client: cvm_docs.CvmDocsClient | None = None,
 ) -> dict[str, int]:
-    """Robô dos regulamentos com ``workers`` leitores em paralelo (cada um com a sua pausa).
-    O banco só é aberto para escolher os fundos e para gravar (a cada poucos resultados), assim
-    o app continua usando a base enquanto o robô trabalha."""
-    import threading
+    """Robô dos regulamentos com ``workers`` leitores em paralelo, que dividem um cliente só (o
+    ritmo dos pedidos à CVM é comum e se ajusta às respostas). O banco só é aberto para escolher
+    os fundos e para gravar (a cada poucos resultados), assim o app continua usando a base
+    enquanto o robô trabalha."""
     import time
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
@@ -295,19 +300,21 @@ def run_regulation_robot(
     active = summary.get("funds_active")
     if not todo:
         return stats
-    local = threading.local()
+    client = client or cvm_docs.shared_client()
+    busy0 = client.pacer.busy_count
 
     def job(cnpj: str) -> RegResult:
-        if not hasattr(local, "client"):
-            local.client = cvm_docs.CvmDocsClient()
-        return read_regulation(local.client, cnpj, known[cnpj])
+        return read_regulation(client, cnpj, known[cnpj])
 
     owner: dict[Future[RegResult], str] = {}
     start, queue = time.monotonic(), list(todo)
     pending: list[RegResult] = []
     running: set[Future[RegResult]] = set()
+    saved = time.monotonic()
 
     def flush() -> None:
+        nonlocal saved
+        saved = time.monotonic()
         if pending:
             with open_store() as store:
                 for r in pending:
@@ -329,22 +336,51 @@ def run_regulation_robot(
             for fut in finished:
                 done += 1
                 cnpj = owner.pop(fut)
-                total = f" de ~{active:,}".replace(",", ".") if isinstance(active, int) else ""
-                head = (f"Regulamentos na CVM: {already + done:,}".replace(",", ".")
-                        + f"{total} fundos consultados · {_fmt_cnpj(cnpj)}")  # fmt: skip
+                head = _reg_head(already + done, active, done, time.monotonic() - start)
                 try:
                     r = fut.result()
                 except Exception as exc:  # um fundo com problema não para o robô
                     stats["erro"] = stats.get("erro", 0) + 1
-                    say(f"{head}: erro ({type(exc).__name__}: {exc})")
+                    say(f"{head} · {_fmt_cnpj(cnpj)}: erro ({type(exc).__name__}: {exc})")
                     continue
                 stats[r.status] = stats.get(r.status, 0) + 1
                 pending.append(r)
-                say(f"{head}: {_reg_outcome(r)}")
-            if len(pending) >= SAVE_EVERY:
+                say(f"{head} · {_fmt_cnpj(cnpj)}: {_reg_outcome(r)}")
+            if len(pending) >= SAVE_EVERY or time.monotonic() - saved > SAVE_EVERY_S:
                 flush()
     flush()
+    busy = client.pacer.busy_count - busy0
+    if done:
+        rate = done * 60 / max(1e-6, time.monotonic() - start)
+        say(
+            f"Regulamentos: {done} fundos nesta rodada, ≈ {rate:.0f} fundos/min; ritmo "
+            f"{client.pacer.rate():.1f} pedidos/s"
+            + (f", {busy} avisos de CVM ocupada (o ritmo foi reduzido)" if busy else "")
+        )
     return stats
+
+
+def _reg_head(checked: int, active: object, done: int, elapsed: float) -> str:
+    """Cabeçalho do progresso, com ritmo e previsão: "Regulamentos na CVM: 1.234 de ~18.045
+    fundos consultados · ≈ 25 fundos/min, faltam ~11 h"."""
+    head = f"Regulamentos na CVM: {checked:,}".replace(",", ".")
+    if isinstance(active, int) and active > 0:
+        head += f" de ~{active:,}".replace(",", ".")
+    head += " fundos consultados"
+    if done >= 5 and elapsed > 0:
+        rate = done * 60 / elapsed
+        head += f" · ≈ {rate:.0f} fundos/min"
+        if isinstance(active, int) and active > checked and rate > 0:
+            head += f", faltam ~{_fmt_eta((active - checked) / rate)}"
+    return head
+
+
+def _fmt_eta(minutes: float) -> str:
+    if minutes < 60:
+        return f"{max(1, round(minutes))} min"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.0f} h"
+    return f"{minutes / 1440:.0f} dias"
 
 
 def update_fund_regulations(

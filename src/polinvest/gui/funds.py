@@ -912,8 +912,8 @@ class FundsPage(QWidget):
             "Robô de regulamentos (taxas)",
             "Lê na CVM o anexo/regulamento vigente de cada fundo e extrai as taxas (adm., gestão, "
             "global, máxima, performance, se já inclui a dos fundos investidos). Roda em segundo "
-            f"plano com {REG_WORKERS} leitores em paralelo, sem travar a tela; a lista se atualiza a "
-            "cada lote. Clique de novo para parar.",
+            f"plano com {REG_WORKERS} leitores em paralelo, sem travar a tela, num ritmo que se "
+            "ajusta à resposta da CVM; a lista se atualiza a cada lote. Clique de novo para parar.",
             "Começa pelos fundos sem taxa e pelos que investem em outros fundos. Os já lidos só "
             "são revistos após 120 dias ou se o regulamento mudar.",
         )

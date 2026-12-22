@@ -22,46 +22,135 @@ import io
 import re
 import shutil
 import subprocess
+import threading
 import time
 import unicodedata
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import httpx
 
 BASE = "https://web.cvm.gov.br/app/fundosweb/"
-PAUSE = 1.0  # segundos entre pedidos de cada leitor: a CVM é um serviço público, sem pressa
-BACKOFF = 20.0  # espera (s) quando a CVM responde "ocupado" (429/5xx), crescente
 MAX_FEE = 10.0  # % a.a.; acima disso não é taxa anual sobre o PL
+
+# Ritmo dos pedidos à CVM, comum a todos os leitores do processo. A consulta pública responde 429
+# quando um endereço passa de ~2 pedidos/s (medido em 12/2026, janela de ~1 s): mais conexões não
+# aceleram; o que acelera é não desperdiçar pedidos nem ficar parado à toa. O intervalo entre
+# pedidos se ajusta sozinho: volta aos poucos para o mínimo a cada resposta boa e cresce a cada
+# aviso. Um 429 (limite por segundo) pede só uma espera curta de todos; 5xx ou queda de conexão
+# (a CVM com problema) pedem uma espera longa e um freio maior.
+MAX_INFLIGHT = 6  # pedidos simultâneos no total (= conexões abertas no máximo)
+PACE_MIN = 0.5  # s entre o início de dois pedidos (no total): nunca mais que 2 pedidos/s
+PACE_MAX = 8.0  # nunca mais lento que isso
+PACE_EASE = 0.95  # fator no intervalo a cada resposta boa (volta ao mínimo em ~10 respostas)
+PACE_BRAKE = 1.5  # fator no intervalo a cada 429 (uma vez por episódio)
+COOLDOWN = 1.5  # s que todos esperam depois de um 429 (cresce a cada nova tentativa)
+OVERLOAD_BRAKE = 2.0  # fator no intervalo a cada 5xx ou queda de conexão
+OVERLOAD_WAIT = 15.0  # s que todos esperam depois de um 5xx/queda (cresce a cada tentativa)
+SLOW_S = 20.0  # resposta mais lenta que isso conta como sinal de carga (freio leve)
+RETRIES = 4  # tentativas por pedido
+BUSY = (429, 502, 503, 504)
 
 
 class DocsError(Exception):
     pass
 
 
-# --- cliente ---------------------------------------------------------------------------------
-class CvmDocsClient:
-    """Cliente mínimo da consulta pública. Uma pausa entre pedidos para não sobrecarregar."""
+# --- ritmo e cliente ---------------------------------------------------------------------------
+class Pacer:
+    """Ritmo adaptativo comum a vários leitores: no máximo ``max_inflight`` pedidos ao mesmo
+    tempo e um intervalo mínimo entre o início de dois pedidos, que se ajusta à resposta da CVM."""
 
-    def __init__(self, client: httpx.Client | None = None, pause: float = PAUSE) -> None:
-        self.http = client or httpx.Client(
-            timeout=90, headers={"User-Agent": "Mozilla/5.0 (polinvest; uso pessoal)"}
-        )
-        self.pause = pause
-        self._last = 0.0
+    def __init__(self, interval: float = PACE_MIN, max_inflight: int = MAX_INFLIGHT) -> None:
+        self.interval = interval
+        self._slots = threading.BoundedSemaphore(max_inflight)
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self._braked = -1e9
+        self.requests = 0
+        self.busy_count = 0  # avisos de "ocupado" (429/5xx) e quedas de conexão
+
+    @contextmanager
+    def slot(self) -> Iterator[None]:
+        with self._slots:
+            with self._lock:
+                now = time.monotonic()
+                start = max(now, self._next)
+                self._next = start + self.interval
+                self.requests += 1
+            if start > now:
+                time.sleep(start - now)
+            yield
+
+    def ok(self, elapsed: float) -> None:
+        with self._lock:
+            if elapsed > SLOW_S:
+                self.interval = min(PACE_MAX, self.interval * 1.25)
+            else:
+                self.interval = max(PACE_MIN, self.interval * PACE_EASE)
+
+    def busy(self, attempt: int, *, overload: bool = False) -> None:
+        """Aviso da CVM: 429 (``overload`` False) ou 5xx/queda de conexão (True)."""
+        brake, wait = (OVERLOAD_BRAKE, OVERLOAD_WAIT) if overload else (PACE_BRAKE, COOLDOWN)
+        with self._lock:
+            now = time.monotonic()
+            self.busy_count += 1
+            # vários pedidos em voo recebem o mesmo aviso: freia uma vez só por episódio
+            if now - self._braked > COOLDOWN:
+                self.interval = min(PACE_MAX, self.interval * brake)
+                self._braked = now
+            self._next = max(self._next, now + wait * attempt)
+
+    def rate(self) -> float:
+        """Pedidos por segundo no ritmo atual."""
+        return 1.0 / self.interval
+
+
+def make_http() -> httpx.Client:
+    """Um cliente HTTP (conexões reaproveitadas, uma sessão só) para todos os leitores."""
+    return httpx.Client(
+        timeout=httpx.Timeout(90, connect=20),
+        headers={"User-Agent": "Mozilla/5.0 (polinvest; uso pessoal)"},
+        limits=httpx.Limits(
+            max_connections=MAX_INFLIGHT,
+            max_keepalive_connections=MAX_INFLIGHT,
+            keepalive_expiry=4,  # a CVM fecha a conexão parada em 5 s
+        ),
+    )
+
+
+class CvmDocsClient:
+    """Cliente mínimo da consulta pública. Pode ser usado por vários leitores ao mesmo tempo: o
+    ritmo (``Pacer``) e as conexões são comuns."""
+
+    def __init__(self, client: httpx.Client | None = None, pacer: Pacer | None = None) -> None:
+        self.http = client or make_http()
+        self.pacer = pacer or Pacer()
 
     def _post(self, path: str, body: dict[str, Any]) -> httpx.Response:
-        wait = self.pause - (time.monotonic() - self._last)
-        if wait > 0:
-            time.sleep(wait)
-        for attempt in range(4):
-            resp = self.http.post(BASE + path, json=body)
-            self._last = time.monotonic()
-            if resp.status_code not in (429, 502, 503, 504):
+        for attempt in range(1, RETRIES + 1):
+            last = attempt == RETRIES
+            with self.pacer.slot():
+                t = time.monotonic()
+                try:
+                    resp = self.http.post(BASE + path, json=body)
+                except httpx.TransportError:  # queda ou tempo esgotado: CVM sobrecarregada?
+                    self.pacer.busy(attempt, overload=True)
+                    if last:
+                        raise
+                    continue
+                elapsed = time.monotonic() - t
+            if resp.status_code not in BUSY:
+                self.pacer.ok(elapsed)
                 return resp
-            time.sleep(BACKOFF * (attempt + 1))  # a CVM pediu calma: espera mais a cada vez
-        return resp
+            # a CVM pediu calma: todos esperam e o ritmo cai
+            self.pacer.busy(attempt, overload=resp.status_code != 429)
+            if last:
+                return resp
+        raise AssertionError("inalcançável")
 
     def _json(self, path: str, body: dict[str, Any]) -> Any:
         resp = self._post(path, body)
@@ -97,16 +186,37 @@ class CvmDocsClient:
             "arquivo/download/anexo/classe/cotas/visualizacao",
             {"registroFundo": cls, "nomeArquivo": name},
         )
-        resp.raise_for_status()
-        return resp.content
+        return _content(resp)
 
     def download_regulation(self, fund: dict[str, Any], name: str) -> bytes:
         resp = self._post(
             "arquivo/download/regulamento/visualizacao",
             {"registroFundo": fund, "nomeArquivo": name},
         )
-        resp.raise_for_status()
-        return resp.content
+        return _content(resp)
+
+
+def _content(resp: httpx.Response) -> bytes:
+    """Arquivo baixado. 404 (listado mas fora do ar): vazio — o fundo fica "falhou" e só volta na
+    revisão, em vez de dar erro e ser consultado de novo a cada rodada."""
+    if resp.status_code == 404:
+        return b""
+    resp.raise_for_status()
+    return resp.content
+
+
+_SHARED: CvmDocsClient | None = None
+_SHARED_LOCK = threading.Lock()
+
+
+def shared_client() -> CvmDocsClient:
+    """O cliente do processo: o robô (em todas as rodadas) e a consulta de um fundo só dividem o
+    mesmo ritmo e as mesmas conexões, e o ritmo aprendido não se perde entre uma rodada e outra."""
+    global _SHARED
+    with _SHARED_LOCK:
+        if _SHARED is None:
+            _SHARED = CvmDocsClient()
+        return _SHARED
 
 
 def _active(rows: list[dict[str, Any]], name_key: str) -> dict[str, Any] | None:
@@ -129,29 +239,47 @@ class FundDocs:
 
 
 def fetch_docs(client: CvmDocsClient, cnpj: str, known: set[str] | None = None) -> FundDocs:
-    """Anexo vigente da classe (se houver) e regulamento vigente do fundo. ``known``: nomes de
-    arquivo já lidos antes — se não mudaram, não baixa de novo (a lista de documentos é barata)."""
+    """Anexo vigente da classe (se houver) e, se preciso, o regulamento vigente do fundo.
+
+    ``known``: nomes de arquivo já lidos antes — se nada mudou, não baixa de novo (a lista de
+    documentos é barata). Para poupar pedidos à CVM, o regulamento só é consultado quando o anexo
+    não basta: não há anexo, as taxas dele não foram lidas por inteiro ou, numa revisão, o
+    regulamento já fazia parte da leitura anterior. Se algum documento mudou, os dois são lidos
+    de novo, para que a junção (anexo + regulamento) saia completa."""
+    known = known or set()
     out = FundDocs(cnpj)
     cls = client.find_class(cnpj)
     fund_cnpj = cnpj
+    ann_name = ""
+    annex_text: str | None = None
+    annex_enough = False
     if cls is not None:
         out.found = True
         fund_cnpj = str(cls.get("cnpjFundo") or cnpj)
         ann = _active(client.class_annexes(cls), "nomeArquivoAnexo")
         if ann is not None:
-            name = str(ann["nomeArquivoAnexo"])
-            out.docs.append(("anexo", name, str(ann.get("dataInicioVigencia") or "")[:10]))
-            if not known or name not in known:
-                out.texts.append(to_text(client.download_annex(cls, name)))
-    fund = client.find_fund(fund_cnpj)
-    if fund is not None:
-        out.found = True
-        reg = _active(client.regulations(fund), "nomeArquivoRegulamento")
-        if reg is not None:
-            name = str(reg["nomeArquivoRegulamento"])
-            out.docs.append(("regulamento", name, str(reg.get("dataInicioVigencia") or "")[:10]))
-            if not known or name not in known:
-                out.texts.append(to_text(client.download_regulation(fund, name)))
+            ann_name = str(ann["nomeArquivoAnexo"])
+            out.docs.append(("anexo", ann_name, str(ann.get("dataInicioVigencia") or "")[:10]))
+            if ann_name in known:
+                annex_enough = known == {ann_name}  # da outra vez o anexo bastou
+            else:
+                annex_text = to_text(client.download_annex(cls, ann_name))
+                annex_enough = parse_fees(annex_text).status == "ok"
+    reg_text: str | None = None
+    if not annex_enough:
+        fund = client.find_fund(fund_cnpj)
+        if fund is not None:
+            out.found = True
+            reg = _active(client.regulations(fund), "nomeArquivoRegulamento")
+            if reg is not None:
+                name = str(reg["nomeArquivoRegulamento"])
+                vig = str(reg.get("dataInicioVigencia") or "")[:10]
+                out.docs.append(("regulamento", name, vig))
+                if name not in known or annex_text is not None:
+                    reg_text = to_text(client.download_regulation(fund, name))
+    if reg_text is not None and annex_text is None and ann_name and cls is not None:
+        annex_text = to_text(client.download_annex(cls, ann_name))  # mudou o regulamento
+    out.texts = [t for t in (annex_text, reg_text) if t is not None]
     return out
 
 
