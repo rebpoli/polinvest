@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -960,6 +961,15 @@ class OptimizerPage(QWidget):
             self._sel_marker.setData([row["vol"] * 100], [row["potential"] * 100])
         self._draw_spaghetti()
 
+    def _cone_bands(self, row: dict[str, Any]) -> Bands:
+        """O cone sai da carteira (retorno esperado e volatilidade medidos), não de um retorno
+        escolhido antes: o perfil só limita o risco."""
+        b = self._job_bands
+        p, v = row.get("potential"), row.get("vol")
+        if isinstance(p, (int, float)) and isinstance(v, (int, float)) and math.isfinite(p + v):
+            return replace(b, potential=(float(p), float(p)), vol=(float(v), float(v)))
+        return b
+
     def _draw_spaghetti(self) -> None:
         p = self.spaghetti
         p.clear()
@@ -967,7 +977,7 @@ class OptimizerPage(QWidget):
         if row is None or self.panel is None:
             self.spaghetti_note.setText(" ")
             return
-        bands = self._job_bands
+        bands = self._cone_bands(row)
         years = int(self.window_combo.currentData())
         every = int(self.rebalance.currentData())
         try:
@@ -1013,7 +1023,9 @@ class OptimizerPage(QWidget):
         self.spaghetti_note.setText(
             f"{n} janelas de {years} anos (inícios de {pd.Timestamp(first):%m/%Y} a "
             f"{pd.Timestamp(last):%m/%Y}); {fmt.num(inside.mean() * 100, 0)}% terminam dentro da "
-            f"faixa de 80% (verde). Cone: faixas de 80% e 95% do perfil. Janelas independentes ≈ "
+            f"faixa de 80% (verde). Cone: retorno esperado de {pct(bands.potential[0])} a.a. e "
+            f"volatilidade de {pct(bands.vol[1])} a.a. desta carteira, medidos no histórico (não "
+            f"fixados antes). Janelas independentes ≈ "
             f"{fmt.num(len(self.panel.returns) / (12 * years), 1)}."
         )
         p.enableAutoRange()

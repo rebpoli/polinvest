@@ -341,3 +341,15 @@ def test_reference_index_never_enters_the_search() -> None:
     res = opt.optimize(p, Bands(vol=(0, 1), max_dd=1, potential=(0, 0), k=2), top=3)
     assert "IPCA_6" not in res.keys
     assert any("não negociável" in n for n in res.notes)
+
+
+def test_window_cone_comes_from_the_portfolio_not_from_the_profile(qtbot: QtBot) -> None:
+    from polinvest.gui import optimizer_page as page_mod
+
+    page = page_mod.OptimizerPage()
+    qtbot.addWidget(page)
+    page._job_bands = Bands(vol=(0.0, 0.10), max_dd=0.15, potential=(0.02, 0.02), k=3)
+    b = page._cone_bands({"potential": 0.11, "vol": 0.07})
+    assert b.potential == (0.11, 0.11) and b.vol == (0.07, 0.07)  # medidos, não a priori
+    assert b.max_dd == 0.15 and b.k == 3
+    assert page._cone_bands({"potential": float("nan"), "vol": 0.07}) is page._job_bands
