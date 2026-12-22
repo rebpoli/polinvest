@@ -536,7 +536,15 @@ class ProfilePage(QWidget):
                                     "Distâncias iguais = variações percentuais iguais "
                                     "(padrão: o patrimônio cresce em juros compostos).",
                                     checked=True)  # fmt: skip
+        self.rel_btn = icons.toggle("Em torno da média", "average", "Desvio em relação à média",
+                                    "Ligado: o eixo mostra quanto o patrimônio se afasta da curva "
+                                    "central (em %), que vira a linha do 0% — fica visível a "
+                                    "oscilação em volta da média e a pior queda aceita (linha "
+                                    "horizontal). Desligado: patrimônio (100 no início).",
+                                    checked=True)  # fmt: skip
+        self.rel_btn.toggled.connect(self._set_relative)
         bar.addWidget(self.paths_btn)
+        bar.addWidget(self.rel_btn)
         bar.addWidget(self.log_btn)
         right.addLayout(bar)
 
@@ -583,6 +591,12 @@ class ProfilePage(QWidget):
             pen=pg.mkPen(QColor(150, 40, 45, 160), width=1),
         )  # fmt: skip
         self.loss_zone.setZValue(-20)
+        self.loss_curve = pg.PlotDataItem(
+            pen=pg.mkPen(QColor(150, 40, 45, 200), width=1, style=Qt.PenStyle.DotLine)
+        )
+        self.loss_curve.setToolTip("Abaixo desta linha: patrimônio menor que o aplicado")
+        self.loss_curve.setVisible(False)
+        self.plot.addItem(self.loss_curve)
         self.loss_zone.setToolTip("Abaixo de 100: perda (patrimônio menor que o aplicado)")
         self.plot.addItem(self.loss_zone)
         for alpha, name in ((95, "volatilidade: 8 em 10 casos"), (40, "volatilidade: 19 em 20")):
@@ -641,7 +655,10 @@ class ProfilePage(QWidget):
         self.real_btn.toggled.connect(lambda _on: self._basis_changed())
         self.paths_btn.toggled.connect(lambda _on: self._refresh())
         self.log_btn.toggled.connect(self._set_log)
-        self.plot.setLogMode(x=False, y=True)  # patrimônio em escala log desde a abertura
+        # abre "em torno da média" (desvio % da curva central); a escala log vale no outro modo
+        self.plot.setLogMode(x=False, y=False)
+        self.log_btn.setEnabled(False)
+        self.plot.setLabel("left", "desvio da média (%)")
         self._mouse = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=30,
                                      slot=self._moved)  # fmt: skip
         self._cone = pd.DataFrame()
@@ -763,12 +780,19 @@ class ProfilePage(QWidget):
 
         self._cone = c = pf.cone(b)
         t = c["t"].to_numpy()
-        self.c_out_lo.setData(t, c["out_lo"].to_numpy())
-        self.c_out_hi.setData(t, c["out_hi"].to_numpy())
-        self.c_in_lo.setData(t, c["in_lo"].to_numpy())
-        self.c_in_hi.setData(t, c["in_hi"].to_numpy())
-        self.c_center.setData(t, c["center"].to_numpy())
-        self.c_floor.setData(t, c["dd_floor"].to_numpy())
+        rel = self.rel_btn.isChecked()
+        center = c["center"].to_numpy(float)
+
+        def y(v: np.ndarray) -> np.ndarray:
+            # modo "em torno da média": desvio percentual em relação à curva central
+            return (v / center - 1.0) * 100.0 if rel else v
+
+        self.c_out_lo.setData(t, y(c["out_lo"].to_numpy(float)))
+        self.c_out_hi.setData(t, y(c["out_hi"].to_numpy(float)))
+        self.c_in_lo.setData(t, y(c["in_lo"].to_numpy(float)))
+        self.c_in_hi.setData(t, y(c["in_hi"].to_numpy(float)))
+        self.c_center.setData(t, y(center))
+        self.c_floor.setData(t, y(c["dd_floor"].to_numpy(float)))
 
         paths = self._current_paths()
         show = self.paths_btn.isChecked() and paths is not None and not paths.empty
@@ -777,6 +801,8 @@ class ProfilePage(QWidget):
             v = v / v[0:1, :] * 100.0
             n = v.shape[0]
             tt = np.arange(n, dtype=float) / 12.0
+            if rel:
+                v = (v / np.interp(tt, t, center)[:, None] - 1.0) * 100.0
             xs = np.concatenate([np.append(tt, np.nan) for _ in range(v.shape[1])])
             ys = np.concatenate([np.append(v[:, j], np.nan) for j in range(v.shape[1])])
             alpha = int(np.clip(2400 / max(1, v.shape[1]), 22, 110))
@@ -784,26 +810,45 @@ class ProfilePage(QWidget):
             self.spaghetti.setData(xs, ys)
         else:
             self.spaghetti.setData([], [])
-        ymax = float(c["out_hi"].iloc[-1])
-        ymin = float(min(c["out_lo"].min(), c["dd_floor"].min()))
+        ymax = float(np.nanmax(y(c["out_hi"].to_numpy(float))))
+        ymin = float(min(np.nanmin(y(c["out_lo"].to_numpy(float))),
+                         np.nanmin(y(c["dd_floor"].to_numpy(float)))))  # fmt: skip
         if show and paths is not None:
             v = paths.to_numpy(dtype=float)
             v = v / v[0:1, :] * 100.0
+            if rel:
+                tt = np.arange(v.shape[0], dtype=float) / 12.0
+                v = (v / np.interp(tt, t, center)[:, None] - 1.0) * 100.0
             ymax = max(ymax, float(np.nanpercentile(v, 99.5)))
             ymin = min(ymin, float(np.nanmin(v)))
         self.plot.setXRange(0, float(t[-1]), padding=0.01)
-        if self.log_btn.isChecked():
+        if rel:
+            # perda = patrimônio abaixo do aplicado (100): abaixo de 100/centro − 1
+            self.plot.setYRange(ymin, ymax, padding=0.03)
+            self.loss_zone.setVisible(False)
+            self.loss_curve.setData(t, y(np.full(len(t), 100.0)))
+            self.loss_curve.setVisible(True)
+        elif self.log_btn.isChecked():
             self.plot.setYRange(math.log10(max(ymin, 1.0)), math.log10(ymax), padding=0.03)
             self.loss_zone.setRegion((math.log10(max(min(ymin, 99.0), 1.0)) - 1.0, 2.0))
         else:
             self.plot.setYRange(max(0.0, ymin), ymax, padding=0.03)
             self.loss_zone.setRegion((0.0, 100.0))
+        if not rel:
+            self.loss_zone.setVisible(True)
+            self.loss_curve.setVisible(False)
 
         self._update_texts(paths if show else None)
         self._est_timer.start()
 
     def _set_log(self, on: bool) -> None:
-        self.plot.setLogMode(x=False, y=on)
+        self.plot.setLogMode(x=False, y=on and not self.rel_btn.isChecked())
+        self._refresh()
+
+    def _set_relative(self, on: bool) -> None:
+        self.log_btn.setEnabled(not on)
+        self.plot.setLogMode(x=False, y=self.log_btn.isChecked() and not on)
+        self.plot.setLabel("left", "desvio da média (%)" if on else "patrimônio (100 no início)")
         self._refresh()
 
     def _current_paths(self) -> pd.DataFrame | None:
@@ -817,7 +862,7 @@ class ProfilePage(QWidget):
         b = self._bands
         base = "real (acima da inflação)" if b.real else "nominal"
         mu = sum(b.potential) / 2
-        sigma = sum(b.vol) / 2
+        sigma = b.vol[1]  # a volatilidade máxima aceita é a largura da faixa
         c = self._cone
         end = c.iloc[-1]
         n = b.horizon_years
@@ -926,6 +971,18 @@ class ProfilePage(QWidget):
         c = self._cone
         i = int(np.clip(np.searchsorted(c["t"].to_numpy(), t), 0, len(c) - 1))
         r = c.iloc[i]
+        if self.rel_btn.isChecked():
+            m = float(r["center"])
+
+            def d(v: float) -> str:
+                return f"{fmt.num((v / m - 1) * 100, 0)}%"
+
+            self.readout.setText(
+                f"<b>{fmt.num(r['t'], 1)} anos</b>: média {fmt.num(m, 0)} · 80% dos casos de "
+                f"{d(r['in_lo'])} a +{d(r['in_hi'])} · 95%: {d(r['out_lo'])} a "
+                f"+{d(r['out_hi'])} da média · pior queda aceita {d(r['dd_floor'])}"
+            )
+            return
         self.readout.setText(
             f"<b>{fmt.num(r['t'], 1)} anos</b>: centro {fmt.num(r['center'], 0)} · 80%: "
             f"{fmt.num(r['in_lo'], 0)}–{fmt.num(r['in_hi'], 0)} · 95%: "
