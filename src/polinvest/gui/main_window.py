@@ -4,15 +4,13 @@ import contextlib
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QStringListModel, Qt, QTimer
+from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
-    QCompleter,
     QFrame,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMessageBox,
     QScrollArea,
@@ -25,7 +23,6 @@ from PySide6.QtWidgets import (
 )
 
 from polinvest import __version__
-from polinvest.data.catalog import SERIES
 from polinvest.data.store import DataStore, default_db_path
 from polinvest.gui import icons, workers
 from polinvest.gui.chart import ChartWindow
@@ -65,6 +62,9 @@ class TipFilter(QObject):
         if not self.enabled and event.type() == QEvent.Type.ToolTip:
             return True
         return super().eventFilter(watched, event)
+
+
+_GROUP_ENDS = {"synthetic", "optimizer"}  # separador na barra depois destas sessões
 
 
 class MainWindow(QMainWindow):
@@ -133,17 +133,19 @@ class MainWindow(QMainWindow):
         pages = {p.key: p for p in PAGES}
         # sessões (barra superior): o que aparece na área principal
         self.sessions: list[tuple[str, str, QWidget]] = [
+            # explorar o mercado
             ("overview", "Overview", self.overview),
             ("chart", "Gráfico", self.workspace),
             ("funds", "Fundos", self.funds),
-            ("status", "Status", self.status_page),
+            ("synthetic", pages["synthetic"].nav, InfoPage(pages["synthetic"])),
+            # montar a carteira
+            ("profile", pages["profile"].nav, self.profile),
             ("portfolios", "Carteiras", self.portfolios),
             ("simulator", pages["simulator"].nav, self.simulator),
-            ("synthetic", pages["synthetic"].nav, InfoPage(pages["synthetic"])),
-            ("profile", pages["profile"].nav, self.profile),
             ("optimizer", pages["optimizer"].nav, self.optimizer),
-            ("portfolio", pages["portfolio"].nav, InfoPage(pages["portfolio"])),
-        ]
+            # a base de dados
+            ("status", "Status", self.status_page),
+        ]  # "Minha carteira" (acompanhamento) fica para depois
         self.stack = QStackedWidget()
         wide = (self.portfolios, self.simulator, self.profile, self.optimizer)
         for _key, _label, widget in self.sessions:
@@ -269,6 +271,8 @@ class MainWindow(QMainWindow):
             btn = bar.widgetForAction(act)
             if btn is not None:
                 btn.setObjectName("sessionButton")
+            if key in _GROUP_ENDS:
+                bar.addSeparator()
         bar.addSeparator()
 
         bar.addWidget(QLabel("Moeda:"))
@@ -335,41 +339,14 @@ class MainWindow(QMainWindow):
             "Pode ser solto como janela à parte.",
             self.settings.show_info,
         )  # fmt: skip
-        self.tips_action = toggle(
-            "Dicas", "average", "Dicas ao passar o mouse",
-            "Liga ou desliga as explicações em pop-up dos botões e controles.",
-            self.settings.show_tips,
-        )  # fmt: skip
         self.market_action.toggled.connect(self._on_show_market)
         self.info_action.toggled.connect(self._on_show_info)
         self.info.visibilityChanged.connect(self._info_visibility)
-        self.tips_action.toggled.connect(self._on_show_tips)
         self.yahoo_action.toggled.connect(self.market.yahoo_box.setChecked)
         self.market.yahoo_toggled.connect(self._sync_yahoo_action)
         self._on_show_market(self.settings.show_market)
         self._on_show_info(self.settings.show_info)
-        self._on_show_tips(self.settings.show_tips)
-
-        bar.addSeparator()
-        bar.addWidget(QLabel("  Abrir ativo: "))
-        self.ticker_edit = QLineEdit()
-        self.ticker_edit.setPlaceholderText("PETR4, HGLG11, IBOV…")
-        self.ticker_edit.setToolTip("Adiciona ao gráfico (sessão Gráfico)")
-        self.ticker_edit.setFixedWidth(170)
-        self.ticker_edit.setToolTip(
-            icons.tip(
-                "Adicionar qualquer ativo ao gráfico",
-                "Ações, FIIs, ETFs e BDRs da B3 (base COTAHIST), séries da base e indicadores do painel. "
-                "Digite o código e tecle Enter.",
-            )
-        )
-        self._completer_model = QStringListModel(sorted(HISTORY))
-        completer = QCompleter(self._completer_model, self)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
-        self.ticker_edit.setCompleter(completer)
-        self.ticker_edit.returnPressed.connect(self._open_typed_ticker)
-        bar.addWidget(self.ticker_edit)
+        self._on_show_tips(True)  # dicas sempre ligadas (o botão saiu da barra)
         self._load_tickers()
 
     def _on_show_market(self, shown: bool) -> None:
@@ -420,25 +397,8 @@ class MainWindow(QMainWindow):
         except Exception:
             return
         self._b3_tickers = set(tickers)
-        self._completer_model.setStringList(sorted(set(HISTORY) | self._b3_tickers))
         self.workspace.browser.set_tickers(sorted(self._b3_tickers))
 
-    def _open_typed_ticker(self) -> None:
-        key = self.ticker_edit.text().strip().upper()
-        if not key:
-            return
-        if key not in HISTORY and key not in self._b3_tickers:
-            self._load_tickers()  # pode ter chegado dado novo
-        if key in HISTORY or key in self._b3_tickers or key in SERIES:
-            self.ticker_edit.clear()
-            self.add_to_chart(key)
-        else:
-            self.statusBar().showMessage(
-                f"{key}: ativo não encontrado na base (COTAHIST dos últimos 2 anos) nem no catálogo.",
-                6000,
-            )
-
-    # sessões --------------------------------------------------------------------------------
     def show_status(self) -> None:
         """Clique no sinalizador da barra de status: sessão Status, aba Atividades."""
         self.set_session("status")

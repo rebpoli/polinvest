@@ -40,7 +40,12 @@ def make(qtbot: QtBot) -> MainWindow:
 def test_sessions_in_top_bar(qtbot: QtBot) -> None:
     w = make(qtbot)
     assert w.session == "chart"  # sessão padrão
-    assert [k for k, _l, _w in w.sessions][:4] == ["overview", "chart", "funds", "status"]
+    assert [k for k, _l, _w in w.sessions] == [
+        "overview", "chart", "funds", "synthetic",
+        "profile", "portfolios", "simulator", "optimizer",
+        "status",
+    ]  # fmt: skip
+    assert not hasattr(w, "tips_action") and not hasattr(w, "ticker_edit")
     w.set_session("status")
     assert w.stack.currentWidget() is w.status_page
     assert w.session_actions["status"].isChecked()

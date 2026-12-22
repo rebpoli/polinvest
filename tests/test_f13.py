@@ -251,7 +251,7 @@ def test_view_bar_toggles(qtbot, tmp_path: Path) -> None:  # type: ignore[no-unt
     assert w.info.isVisible()
     w.market_action.setChecked(False)
     assert not w.market.isVisible()
-    w.tips_action.setChecked(False)
+    w._on_show_tips(False)
     ev = QHelpEvent(QEvent.Type.ToolTip, w.rect().center(), w.mapToGlobal(w.rect().center()))
     assert w._tip_filter.eventFilter(w, ev) is True
     w.yahoo_action.setChecked(True)
