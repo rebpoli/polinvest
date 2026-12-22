@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QCloseEvent
+from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -177,6 +177,8 @@ class MainWindow(QMainWindow):
         self._b3_tickers: set[str] = set()
 
         self.info = InfoDock(db_path, self)
+        self.optimizer.details.connect(self.info.show_html)
+        self.simulator.focused.connect(lambda k: self.info.show_key(k, force=True))
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info)
 
         workers.activity().log_file = (db_path or default_db_path()).parent / "atividades.log"
@@ -608,7 +610,9 @@ class MainWindow(QMainWindow):
         self, weights: dict[str, float], name: str, notes: str, universe_id: str
     ) -> None:
         """Otimizador → carteiras do universo, sem sair da revisão das candidatas."""
-        self.portfolios.add_approved(weights, name, notes, universe_id)
+        self.portfolios.add_approved(
+            weights, name, notes, universe_id, self.optimizer.asset_labels(list(weights))
+        )
 
     def _optimize_universe(self, universe_id: str) -> None:
         """Carteiras → Otimizador com o universo escolhido."""
@@ -633,7 +637,11 @@ class MainWindow(QMainWindow):
         """Otimizador → Simulador: o Simulador só usa carteiras da sessão Carteiras, então a
         candidata é guardada lá (no universo do otimizador) antes de ir para a simulação."""
         p = self.portfolios.add_approved(
-            weights, name, "Levada do Otimizador ao Simulador.", self.optimizer.universe_id
+            weights,
+            name,
+            "Levada do Otimizador ao Simulador.",
+            self.optimizer.universe_id,
+            self.optimizer.asset_labels(list(weights)),
         )
         self.simulator.show_portfolio(p.id)
         self.set_session("simulator")
@@ -652,12 +660,35 @@ def _relax_widths(page: QWidget) -> None:
         combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 24)
 
 
+class _HScroll(QScrollArea):
+    """Rola só na horizontal (tela estreita): a sessão tem sempre a altura da área visível.
+    O QScrollArea comum calcula a altura por heightForWidth e, com textos que quebram linha,
+    esticava a sessão para baixo depois de preenchida (barra vertical ou parte cortada)."""
+
+    def __init__(self, page: QWidget) -> None:
+        super().__init__()
+        self.setWidgetResizable(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(page)
+        page.installEventFilter(self)
+
+    def _fit(self) -> None:
+        page = self.widget()
+        if page is None:
+            return
+        vp = self.viewport().size()
+        page.resize(max(vp.width(), page.minimumSizeHint().width()), vp.height())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._fit()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.widget() and event.type() == QEvent.Type.LayoutRequest:
+            QTimer.singleShot(0, self._fit)
+        return super().eventFilter(obj, event)
+
+
 def _scrolling(page: QWidget) -> QScrollArea:
-    area = QScrollArea()
-    area.setWidgetResizable(True)
-    area.setFrameShape(QFrame.Shape.NoFrame)
-    # só a largura pode faltar (tela estreita): na vertical cada sessão se ajusta sozinha
-    # (tabelas e gráficos encolhem); senão textos com quebra de linha criavam uma barra vertical
-    area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    area.setWidget(page)
-    return area
+    return _HScroll(page)

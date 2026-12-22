@@ -1282,16 +1282,23 @@ class PortfoliosPage(QWidget):
 
     # para outras telas ------------------------------------------------------------------------
     def add_approved(
-        self, weights: dict[str, float], name: str, notes: str = "", universe_id: str = ""
+        self,
+        weights: dict[str, float],
+        name: str,
+        notes: str = "",
+        universe_id: str = "",
+        labels: dict[str, str] | None = None,
     ) -> SavedPortfolio:
-        """Guarda sem trocar o que está em edição (aprovação no Otimizador)."""
+        """Guarda sem trocar o que está em edição (aprovação no Otimizador). ``labels``: nomes
+        já conhecidos de quem chama (apelidos de fundos), para não ficar só a chave FI:cnpj."""
         from polinvest.market.universe import asset_for
 
         holdings = []
         for k, w in weights.items():
             item = self._catalog.get(k)
             a = item.asset if item is not None else asset_for(k)
-            holdings.append(Holding(k, float(w), a.label, a.group))
+            label = (labels or {}).get(k) or a.label
+            holdings.append(Holding(k, float(w), label, a.group))
         uid = universe_id if self.library.universe(universe_id) else ""
         p = SavedPortfolio(self.library.unique_name(name), holdings, notes, uid)
         try:

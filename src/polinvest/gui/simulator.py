@@ -51,8 +51,9 @@ from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, ContributionKind, Rebalance, Result
+from polinvest.market.names import fund_nickname
 from polinvest.market.portfolios import SavedPortfolio
-from polinvest.market.universe import Asset, ReturnsPanel
+from polinvest.market.universe import FUND_PREFIX, Asset, ReturnsPanel
 
 MAX_PORTFOLIOS = 4
 LETTERS = "ABCD"
@@ -595,6 +596,7 @@ class PortfolioView(QWidget):
     """Uma carteira da sessão Carteiras, só para ver: nome, pesos e um atalho para editar lá."""
 
     edit_requested = Signal(str)  # id da carteira
+    focused = Signal(str)  # ativo selecionado → painel Sobre
 
     def __init__(self, letter: str, pid: str, name: str, weights: dict[str, float],
                  labels: dict[str, str] | None = None) -> None:  # fmt: skip
@@ -603,6 +605,9 @@ class PortfolioView(QWidget):
         self.pid = pid
         self._name = name
         self._weights: dict[str, float] = {}
+        self._labels: dict[str, str] = {}
+        self._full: dict[str, str] = {}  # nome da base (dica); o rótulo guardado pode ser apelido
+        self._keys: list[str] = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 6, 4, 4)
         lay.setSpacing(4)
@@ -622,20 +627,47 @@ class PortfolioView(QWidget):
         self.table = _table(0, 2)
         self.table.setHorizontalHeaderLabels(["Peso", "Ativo"])
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMouseTracking(True)
+        self.table.currentCellChanged.connect(self._cell_changed)
         lay.addWidget(self.table, 1)
         self.update_from(name, weights, labels)
+
+    def _cell_changed(self, row: int, *_a: int) -> None:
+        if 0 <= row < len(self._keys):
+            self.focused.emit(self._keys[row])
 
     def update_from(self, name: str, weights: dict[str, float],
                     labels: dict[str, str] | None = None) -> None:  # fmt: skip
         self._name = name
         self._weights = normalized(weights) if weights else {}
+        self._labels = {k: v for k, v in (labels or {}).items() if v and v != k}
         self.title.setText(name)
+        self._fill()
+
+    def refine_labels(self, labels: dict[str, str]) -> None:
+        """Nomes vindos da base (ex.: fundos guardados só com a chave FI:cnpj)."""
+        known = {k: v for k, v in labels.items() if k in self._weights and v and v != k}
+        new = {k: v for k, v in known.items() if k not in self._labels}
+        if known != {k: self._full.get(k) for k in known} or new:
+            self._full.update(known)
+            self._labels.update(new)
+            self._fill()
+
+    def _fill(self) -> None:
         rows = sorted(self._weights.items(), key=lambda kv: (-kv[1], kv[0]))
+        self._keys = [k for k, _w in rows]
         self.table.setRowCount(len(rows))
         for i, (k, w) in enumerate(rows):
             self.table.setItem(i, 0, _item(pct(w, decimals=1)))
-            label = (labels or {}).get(k, k)
-            self.table.setItem(i, 1, _item(label if label == k else f"{label} · {k}"))
+            full = self._labels.get(k, k)
+            if k.startswith(FUND_PREFIX):
+                text = fund_nickname(full) if full != k else k  # fundo: só o apelido
+            else:
+                text = full if full == k else f"{full} · {k}"
+            it = _item(text)
+            long = self._full.get(k, full)
+            it.setToolTip(f"{long}\n{k}" if long != k else k)
+            self.table.setItem(i, 1, it)
         self.table.resizeColumnToContents(0)
 
     def display_name(self) -> str:
@@ -721,6 +753,7 @@ class SimulatorPage(QWidget):
 
     manage_portfolios = Signal()  # ir para a sessão Carteiras
     edit_portfolio = Signal(str)  # id da carteira → editar na sessão Carteiras
+    focused = Signal(str)  # ativo selecionado numa carteira → painel Sobre
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1308,6 +1341,7 @@ class SimulatorPage(QWidget):
         letter = next(ch for ch in LETTERS if ch not in used)
         ed = PortfolioView(letter, sp.id, sp.name, sp.weights(), self._labels(sp))
         ed.edit_requested.connect(self.edit_portfolio.emit)
+        ed.focused.connect(self.focused.emit)
         self.editors.append(ed)
         self.editors.sort(key=lambda e: e.letter)
         i = self.editors.index(ed)
@@ -1531,6 +1565,10 @@ class SimulatorPage(QWidget):
         self._draw_wealth()
         self._fill_table()
         self._refresh_tab()
+        full = {k: n.split(" — ")[0] for k, n in panel.notes.items()
+                if k.startswith(FUND_PREFIX) and " — " in n}  # fmt: skip
+        for view in self.editors:
+            view.refine_labels({**dict(panel.labels), **full})
 
     # --- resultados: patrimônio ----------------------------------------------------------------
     def _names(self) -> dict[str, str]:

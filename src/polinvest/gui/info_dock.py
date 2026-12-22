@@ -514,6 +514,11 @@ class InfoDock(QDockWidget):
                 return
         self.move(area.center().x() - w // 2, area.center().y() - h // 2)
 
+    def show_html(self, key: str, html: str) -> None:
+        """Conteúdo pronto (ex.: carteira selecionada no Otimizador)."""
+        self.key = key
+        self.view.setHtml(html)
+
     def show_key(self, key: str, force: bool = False) -> None:
         if not key or (key == self.key and not force):
             return

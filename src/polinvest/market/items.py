@@ -64,6 +64,9 @@ def _from_fund(key: str, store: DataStore) -> Item:
         raise LookupError(f"fundo {fund_id} sem cotas na base (rode a atualização de FUNDOS)")
     info = store.fund_info(fund_id)
     note = "cota diária informada à CVM (já líquida de taxas de administração e performance)"
+    full = str(info.get("registry.name") or "")
+    if full:
+        note = f"{full} — {note}"  # o rótulo é encurtado; o nome completo vai na nota
     return Item(key, fund_label(info, fund_id), q.astype(float), None, False, "cota", note)
 
 

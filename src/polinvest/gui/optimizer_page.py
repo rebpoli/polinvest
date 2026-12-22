@@ -9,6 +9,7 @@ premissas, e compara sempre com 1/N dos mesmos ativos e com a carteira-modelo do
 from __future__ import annotations
 
 import dataclasses
+import html
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -53,9 +54,12 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui.pie import pie_html
 from polinvest.market import optimizer as opt
 from polinvest.market import profile
+from polinvest.market.names import fund_nickname
 from polinvest.market.profile import Bands
+from polinvest.market.universe import FUND_PREFIX
 
 Index = QModelIndex | QPersistentModelIndex
 WINDOWS = (5, 10, 20, 30)
@@ -71,10 +75,18 @@ def pct(v: Any, decimals: int = 1) -> str:
     return "—" if not math.isfinite(x) else f"{fmt.num(x * 100, decimals)}%"
 
 
-def describe(weights: dict[str, float]) -> str:
-    """ "60% CDI · 40% IBOV" (maior peso primeiro)."""
+def short_label(key: str, labels: dict[str, str] | None = None) -> str:
+    """Rótulo curto de um ativo na tabela: o código (CDI, BOVA11) ou, para fundo, o apelido."""
+    if key.startswith(FUND_PREFIX):
+        nick = fund_nickname((labels or {}).get(key, ""))
+        return nick or key
+    return key
+
+
+def describe(weights: dict[str, float], labels: dict[str, str] | None = None) -> str:
+    """ "60% CDI · 40% IBOV" (maior peso primeiro); fundos pelo apelido."""
     parts = sorted(((k, w) for k, w in weights.items() if w > 1e-9), key=lambda kv: (-kv[1], kv[0]))
-    return " · ".join(f"{fmt.num(w * 100, 0)}% {k}" for k, w in parts)
+    return " · ".join(f"{fmt.num(w * 100, 0)}% {short_label(k, labels)}" for k, w in parts)
 
 
 def bands_summary(b: Bands) -> str:
@@ -125,6 +137,19 @@ def _prepare_rule(
             enable_yahoo=enable_yahoo,
         )  # fmt: skip
         return resolved, pref
+
+
+def _full_names(db_path: Path | None, keys: list[str]) -> dict[str, str]:
+    """Nome completo (cadastro CVM) dos fundos, para a dica e o painel Sobre."""
+    out: dict[str, str] = {}
+    with DataStore(db_path) as store:
+        for k in keys:
+            if k.startswith(FUND_PREFIX):
+                info = store.fund_info(k.removeprefix(FUND_PREFIX))
+                name = info.get("registry.name") or info.get("lamina.fantasy_name")
+                if name:
+                    out[k] = str(name)
+    return out
 
 
 def _search(db_path: Path | None, text: str) -> list[Any]:
@@ -327,6 +352,7 @@ class OptimizerPage(QWidget):
     """Otimizador em grade: universo, simplicidade (k), objetivo → candidatas e diagnósticos."""
 
     send_to_simulator = Signal(dict, str)  # pesos, nome
+    details = Signal(str, str)  # chave, HTML para o painel Sobre
     approved = Signal(dict, str, str, str)  # pesos, nome, anotações, id do universo
     save_subset = Signal(str, str, list)  # id do universo, nome, chaves
 
@@ -343,6 +369,7 @@ class OptimizerPage(QWidget):
         self._job_bands: Bands = self.bands
         self.panel: Any = None
         self.rows: list[dict[str, Any]] = []
+        self.full_names: dict[str, str] = {}
         self.library: Any = None  # PortfolioLibrary (universos salvos), dado pela janela
         self.universe_id = ""  # "" = padrão do sistema
         self.portfolio_id = ""  # carteira cujos pesos são realocados ("" = modo universo)
@@ -906,11 +933,8 @@ class OptimizerPage(QWidget):
             w = {k: v for k, v in w.items() if v > 1e-9}
             out = dict(rec)
             out["name"] = name
-            out["weights"] = describe(w)
-            out["weights_long"] = "<br>".join(
-                f"{fmt.num(v * 100, 0)}% {labels.get(k, k)} ({k})"
-                for k, v in sorted(w.items(), key=lambda kv: -kv[1])
-            )
+            out["weights"] = describe(w, labels)
+            out["weights_long"] = self._weights_long(w)
             out["_w"] = w
             out["_compare"] = compare
             return out
@@ -923,6 +947,7 @@ class OptimizerPage(QWidget):
             rows.append(as_row(rec, res.keys, f"#{i + 1}", False))
         self.rows = rows
         self.table_model.set_rows(rows, bands)
+        self._request_full_names(sorted({k for r in rows for k in r["_w"]}))
         self.table.resizeColumnsToContents()
         for c, (key, *_r) in enumerate(COLUMNS):
             if key == "weights":
@@ -1034,8 +1059,66 @@ class OptimizerPage(QWidget):
         i = idx[0].row()
         return self.rows[i] if 0 <= i < len(self.rows) else None
 
+    def asset_labels(self, keys: list[str]) -> dict[str, str]:
+        """Rótulos para guardar a carteira: fundos pelo apelido (nome completo fica no Sobre)."""
+        labels = dict(getattr(self.panel, "labels", {}) or {})
+        out: dict[str, str] = {}
+        for k in keys:
+            if k.startswith(FUND_PREFIX):
+                nick = fund_nickname(self._full_label(k))
+                if nick and nick != k:
+                    out[k] = nick
+            elif labels.get(k):
+                out[k] = labels[k]
+        return out
+
+    def _full_label(self, key: str) -> str:
+        labels = dict(getattr(self.panel, "labels", {}) or {})
+        return self.full_names.get(key) or labels.get(key, key)
+
+    def _weights_long(self, w: dict[str, float]) -> str:
+        return "<br>".join(
+            f"{fmt.num(v * 100, 0)}% {html.escape(self._full_label(k))} ({k})"
+            for k, v in sorted(w.items(), key=lambda kv: -kv[1])
+        )
+
+    def _request_full_names(self, keys: list[str]) -> None:
+        missing = [k for k in keys if k.startswith(FUND_PREFIX) and k not in self.full_names]
+        if not missing:
+            return
+        job = workers.Job(lambda _p: _full_names(self._db_path, missing), "nomes dos fundos",
+                          owner=self)  # fmt: skip
+        job.signals.done.connect(self._full_names_ready)
+        workers.start(job)
+
+    def _full_names_ready(self, names: object) -> None:
+        if not isinstance(names, dict):
+            return
+        self.full_names.update({str(k): str(v) for k, v in names.items()})
+        for row in self.rows:
+            row["weights_long"] = self._weights_long(row["_w"])
+        self._selection_changed()
+
+    def details_html(self, row: dict[str, Any]) -> str:
+        """Painel Sobre: a carteira selecionada, cada ativo com o nome completo."""
+        w = sorted(row["_w"].items(), key=lambda kv: -kv[1])
+        pie = pie_html([(short_label(k, self._labels_for_pie()), v) for k, v in w])
+        items = "".join(
+            f"<li><b>{fmt.num(v * 100, 0)}%</b> {html.escape(self._full_label(k))}"
+            f"<br><span style='color:#8b949e'>{html.escape(k)}</span></li>"
+            for k, v in w
+        )
+        return (f"<h3>Carteira {html.escape(str(row.get('name', '')))}</h3>{pie}"
+                f"<p><b>Nome completo</b></p><ul>{items}</ul>")  # fmt: skip
+
+    def _labels_for_pie(self) -> dict[str, str]:
+        labels = dict(getattr(self.panel, "labels", {}) or {})
+        return {**labels, **self.full_names}
+
     def _selection_changed(self) -> None:
         row = self._selected_row()
+        if row is not None:
+            self.details.emit(f"otim:{row.get('name', '')}", self.details_html(row))
         self.send_button.setEnabled(row is not None)
         self.approve_button.setEnabled(row is not None)
         self.reject_button.setEnabled(row is not None)
@@ -1573,5 +1656,5 @@ class OptimizerPage(QWidget):
 
 
 _NON_WEIGHT = {"potential", "vol", "max_dd", "recovery", "worst_12m", "sharpe", "n_assets",
-               "rank_reason", "kind", "name", "in_bands", "robust_score", "neighbors_ok",
+               "rank_reason", *opt.METRICS, "kind", "name", "in_bands", "robust_score", "neighbors_ok",
                *(f"adh_{y}" for y in WINDOWS)}  # fmt: skip
