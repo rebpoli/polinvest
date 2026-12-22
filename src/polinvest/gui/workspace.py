@@ -524,7 +524,9 @@ class ChartWorkspace(QWidget):
         # séries no gráfico: quebram em mais linhas quando não cabem (sem rolagem horizontal)
         self.chips_area = QWidget()
         self.chips_area.setObjectName("chipsArea")
-        self.chips_area.setStyleSheet("QWidget#chipsArea { border: none; background: transparent; }")
+        self.chips_area.setStyleSheet(
+            "QWidget#chipsArea { border: none; background: transparent; }"
+        )
         self.chips_lay = FlowLayout(self.chips_area, spacing=6)
         self.chips_lay.setContentsMargins(0, 2, 0, 2)
         self.empty_hint = QLabel(
