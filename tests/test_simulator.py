@@ -244,12 +244,12 @@ def test_page_opens_with_saved_portfolios_and_simulates(
     assert "IBOV" in page.footer.text()  # emenda do BOVA11
 
     # janelas móveis
-    page.rtabs.setCurrentIndex(1)
+    page.rtabs.setCurrentWidget(page.tab_rolling)
     qtbot.waitUntil(lambda: page.roll_table.rowCount() == len(page.editors), timeout=5000)
     assert "independentes" in page.roll_info.text()
 
     # crises
-    page.rtabs.setCurrentIndex(2)
+    page.rtabs.setCurrentWidget(page.tab_crisis)
     qtbot.waitUntil(lambda: page.crisis_table.rowCount() == len(page.editors), timeout=5000)
     assert (c := page.crisis_table.item(0, 0)) is not None and c.text().startswith("-")
 

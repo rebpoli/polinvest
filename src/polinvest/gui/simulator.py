@@ -1039,12 +1039,20 @@ class SimulatorPage(QWidget):
     def _build_results(self) -> QWidget:
         self.rtabs = QTabWidget()
         self.rtabs.setDocumentMode(True)
-        self.rtabs.addTab(self._build_wealth_tab(), "Patrimônio")
-        self.rtabs.addTab(self._build_rolling_tab(), "Janelas móveis")
-        self.rtabs.addTab(self._build_crisis_tab(), "Crises")
-        self.rtabs.addTab(self._build_vol_tab(), "Volatilidade")
-        self.rtabs.setTabToolTip(1, "A mesma estratégia começando em cada mês do histórico")
-        self.rtabs.setTabToolTip(2, "Cada carteira durante crises históricas e depois delas")
+        self.tab_wealth = self._build_wealth_tab()
+        self.tab_table = self._build_table_tab()
+        self.tab_rolling = self._build_rolling_tab()
+        self.tab_crisis = self._build_crisis_tab()
+        self.tab_vol = self._build_vol_tab()
+        self.rtabs.addTab(self.tab_wealth, "Patrimônio")
+        self.rtabs.addTab(self.tab_table, "Métricas")
+        self.rtabs.addTab(self.tab_rolling, "Janelas móveis")
+        self.rtabs.addTab(self.tab_crisis, "Crises")
+        self.rtabs.addTab(self.tab_vol, "Volatilidade")
+        self.rtabs.setTabToolTip(0, "Evolução do patrimônio e quedas desde o pico")
+        self.rtabs.setTabToolTip(1, "Tabela com as métricas de cada carteira no período")
+        self.rtabs.setTabToolTip(2, "A mesma estratégia começando em cada mês do histórico")
+        self.rtabs.setTabToolTip(3, "Cada carteira durante crises históricas e depois delas")
         self.rtabs.currentChanged.connect(lambda _i: self._refresh_tab())
         return self.rtabs
 
@@ -1077,7 +1085,6 @@ class SimulatorPage(QWidget):
         self.readout.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         bar.addWidget(self.readout, 1)
         lay.addLayout(bar)
-        vsplit = QSplitter(Qt.Orientation.Vertical)
         self.glw = pg.GraphicsLayoutWidget()
         self.plot = self.glw.addPlot(row=0, col=0, axisItems=plotkit.new_plot_item(sessions=True))
         self.plot.showGrid(x=True, y=True, alpha=0.15)
@@ -1085,24 +1092,16 @@ class SimulatorPage(QWidget):
         self.plot.getViewBox().setAutoVisible(y=True)
         self.legend = self.plot.addLegend(offset=(10, 10))
         self.plot.setLabel("left", "patrimônio")
-        self.dd_plot = self.glw.addPlot(
-            row=1, col=0, axisItems=plotkit.new_plot_item(sessions=True)
-        )
-        self.dd_plot.setXLink(self.plot)
-        self.dd_plot.setMouseEnabled(x=True, y=False)
-        self.dd_plot.setMaximumHeight(150)
-        self.plot.getAxis("bottom").setStyle(showValues=False)  # as datas ficam no de quedas
-        self.dd_plot.showGrid(x=True, y=True, alpha=0.15)
-        self.dd_plot.setLabel("left", "queda %")
         self.cross = plotkit.Crosshair(self.plot, self.readout)
-        vsplit.addWidget(self.glw)
+        lay.addWidget(self.glw, 1)
+        return w
+
+    def _build_table_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 6, 0, 0)
         self.table = _table()
-        vsplit.addWidget(self.table)
-        vsplit.setStretchFactor(0, 3)
-        vsplit.setStretchFactor(1, 2)
-        self.table.setMinimumHeight(24 + 22 * len(METRIC_ROWS) + 4)
-        vsplit.setSizes([440, 340])
-        lay.addWidget(vsplit, 1)
+        lay.addWidget(self.table, 1)
         return w
 
     def _build_rolling_tab(self) -> QWidget:
@@ -1327,7 +1326,7 @@ class SimulatorPage(QWidget):
                     combo.setCurrentIndex(i)
             if self._out is not None:
                 self._draw_wealth()
-                if self.rtabs.currentIndex() == 3:
+                if self.rtabs.currentWidget() is self.tab_vol:
                     self._draw_vol()
         self._emit_details(pid)
 
@@ -1370,7 +1369,7 @@ class SimulatorPage(QWidget):
         it = self._item_for(pid)
         if it is not None:
             self.plist.setCurrentItem(it)
-        self.rtabs.setCurrentIndex(0)
+        self.rtabs.setCurrentWidget(self.tab_wealth)
         self.simulate()
 
     def refresh_from_library(self) -> None:
@@ -1702,7 +1701,6 @@ class SimulatorPage(QWidget):
     def _draw_wealth(self) -> None:
         out = self._out
         self.plot.clear()
-        self.dd_plot.clear()
         self.legend.clear()
         if out is None or not out.results:
             return
@@ -1710,8 +1708,7 @@ class SimulatorPage(QWidget):
         dates = pd.DatetimeIndex(out.returns.index)
         for res in out.results.values():
             dates = dates.union(pd.DatetimeIndex(res.wealth.index))
-        for pi in (self.plot, self.dd_plot):
-            cast(plotkit.SessionAxis, pi.getAxis("bottom")).set_dates(dates)
+        cast(plotkit.SessionAxis, self.plot.getAxis("bottom")).set_dates(dates)
         x = np.arange(len(dates), dtype=float)
         log = self.log_btn.isChecked()
         self.plot.setLogMode(y=log)
@@ -1744,8 +1741,6 @@ class SimulatorPage(QWidget):
                 iv = res.invested.reindex(dates).to_numpy(float)
                 self.plot.plot(x, y_of(iv), pen=pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine),
                                connect="finite")  # fmt: skip
-            dd = res.drawdown.reindex(dates).to_numpy(float) * 100
-            self.dd_plot.plot(x, dd, pen=pg.mkPen(color, width=1.3))
         first = next(iter(out.results.values()))
         if same_invested:
             self.plot.plot(x, y_of(invested[0]), name="Total aportado", connect="finite",
@@ -1757,7 +1752,6 @@ class SimulatorPage(QWidget):
         self.cross.attach()
         self.cross.set_series(series)
         self.plot.enableAutoRange()
-        self.dd_plot.enableAutoRange()
         self.readout.setText(
             f"<span style='color:{theme.MUTED}'>passe o mouse no gráfico para ler os valores</span>"
         )
@@ -1794,12 +1788,12 @@ class SimulatorPage(QWidget):
 
     # --- resultados: janelas móveis ------------------------------------------------------------
     def _refresh_tab(self) -> None:
-        i = self.rtabs.currentIndex()
-        if i == 1:
+        cur = self.rtabs.currentWidget()
+        if cur is self.tab_rolling:
             self._refresh_rolling()
-        elif i == 3:
+        elif cur is self.tab_vol:
             self._draw_vol()
-        elif i == 2:
+        elif cur is self.tab_crisis:
             if self.crisis_list.currentRow() < 0 and self.crisis_list.count():
                 self.crisis_list.setCurrentRow(self._default_crisis())  # dispara _refresh_crisis
             else:
