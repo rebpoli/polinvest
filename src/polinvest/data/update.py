@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import Callable, Collection, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -705,6 +706,16 @@ def update_series(
     )
 
 
+def _lane(sid: str) -> str:
+    """Fila de cada série/conjunto: uma por servidor (cada uma respeita o limite de pedidos do
+    seu servidor; filas diferentes rodam em paralelo). PROVENTOS depende do COTAHIST."""
+    if sid in SERIES:
+        return SERIES[sid].source
+    return {"COTAHIST": "b3_arquivos", "PROVENTOS": "b3_arquivos", "FUNDOS": "cvm"}.get(
+        sid, sid.lower()
+    )
+
+
 def update_all(
     store: DataStore,
     series_ids: Iterable[str] | None = None,
@@ -716,52 +727,76 @@ def update_all(
     cotahist_from: int = cotahist.DEFAULT_FIRST_YEAR,
     funds_from: int = cvm.DEFAULT_FIRST_YEAR,
 ) -> list[UpdateResult]:
-    """Atualiza as séries pedidas (padrão: todas). Uma falha não interrompe as demais."""
+    """Atualiza as séries pedidas (padrão: todas). Uma falha não interrompe as demais.
+
+    Servidores diferentes (Banco Central, B3, ANBIMA, Tesouro, CVM…) em paralelo, cada um na
+    sua fila e com a sua conexão à base; as derivadas no fim, a partir das de origem."""
     today = date.today()
     ids = list(series_ids) if series_ids else [*SERIES, *DATASETS]
     unknown = [i for i in ids if i not in SERIES and i not in DATASETS]
     if unknown:
         raise KeyError(f"séries desconhecidas: {', '.join(unknown)}")
-    # derivadas sempre depois das séries de origem
-    ids.sort(key=lambda sid: sid in SERIES and SERIES[sid].source == "derivado")
-    results: list[UpdateResult] = []
+    derived = [i for i in ids if i in SERIES and SERIES[i].source == "derivado"]
+    lanes: dict[str, list[str]] = {}
+    for sid in ids:
+        if sid not in derived:
+            lanes.setdefault(_lane(sid), []).append(sid)
+    order = {sid: n for n, sid in enumerate([*[i for i in ids if i not in derived], *derived], 1)}
+    total = len(ids)
     dl = downloader or Downloader(store.raw_dir)
+
+    def one(st: DataStore, sid: str) -> UpdateResult:
+        n = order[sid]
+        name = SERIES[sid].name if sid in SERIES else DATASETS[sid]
+        source = SERIES[sid].source if sid in SERIES else sid.lower()
+        if progress:
+            progress(f"[{n}/{total}] {name} ({source})…")
+        try:
+            if sid == "TESOURO":
+                res = update_tesouro(st, dl, today)
+            elif sid == "COTAHIST":
+                res = update_cotahist(st, dl, today, first_year=cotahist_from, progress=progress)
+            elif sid == "FUNDOS":
+                res = update_funds(st, dl, today, first_year=funds_from, progress=progress)
+            elif sid == "PROVENTOS":
+                res = update_events(st, today, raw_dir=dl.raw_dir, progress=progress)
+            elif sid == "OHLC":
+                res = update_ohlc(st, dl, enable_yahoo=enable_yahoo, progress=progress)
+            else:
+                res = update_series(st, dl, SERIES[sid], today, full=full)
+        except Exception as exc:  # falha isolada por série
+            if sid in SERIES:
+                res = UpdateResult(sid, 0, st.count(sid), st.last_date(sid), 0, 0, str(exc))
+            else:
+                res = UpdateResult(sid, 0, 0, None, 0, 0, str(exc))
+        st.record_check(sid, not res.failure)
+        if progress:
+            msg = res.failure or f"+{res.new_rows} novas, {res.total_rows} no total"
+            progress(f"[{n}/{total}] {name}: {msg}")
+        return res
+
+    def run_lane(sids: list[str], own: bool) -> list[UpdateResult]:
+        if not own:
+            return [one(store, sid) for sid in sids]
+        with DataStore(store.path) as st:  # conexão própria da thread
+            return [one(st, sid) for sid in sids]
+
+    results: list[UpdateResult] = []
     try:
-        for n, sid in enumerate(ids, 1):
-            name = SERIES[sid].name if sid in SERIES else DATASETS[sid]
-            source = SERIES[sid].source if sid in SERIES else sid.lower()
-            if progress:
-                progress(f"[{n}/{len(ids)}] {name} ({source})…")
-            try:
-                if sid == "TESOURO":
-                    res = update_tesouro(store, dl, today)
-                elif sid == "COTAHIST":
-                    res = update_cotahist(
-                        store, dl, today, first_year=cotahist_from, progress=progress
-                    )
-                elif sid == "FUNDOS":
-                    res = update_funds(store, dl, today, first_year=funds_from, progress=progress)
-                elif sid == "PROVENTOS":
-                    res = update_events(store, today, raw_dir=dl.raw_dir, progress=progress)
-                elif sid == "OHLC":
-                    res = update_ohlc(store, dl, enable_yahoo=enable_yahoo, progress=progress)
-                else:
-                    res = update_series(store, dl, SERIES[sid], today, full=full)
-            except Exception as exc:  # falha isolada por série
-                if sid in SERIES:
-                    res = UpdateResult(
-                        sid, 0, store.count(sid), store.last_date(sid), 0, 0, str(exc)
-                    )
-                else:
-                    res = UpdateResult(sid, 0, 0, None, 0, 0, str(exc))
-            results.append(res)
-            store.record_check(sid, not res.failure)
-            if progress:
-                msg = res.failure or f"+{res.new_rows} novas, {res.total_rows} no total"
-                progress(f"[{n}/{len(ids)}] {name}: {msg}")
+        groups = list(lanes.values())
+        if len(groups) <= 1:
+            for g in groups:
+                results += run_lane(g, own=False)
+        else:
+            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                for out in pool.map(lambda g: run_lane(g, own=True), groups):
+                    results += out
+        for sid in derived:
+            results.append(one(store, sid))
     finally:
         if downloader is None:
             dl.close()
+    results.sort(key=lambda r: order.get(r.series_id, 0))
     # arquivos baixados sem uso há 7 dias: apaga (todos podem ser baixados de novo)
     with contextlib.suppress(OSError):
         pruned = prune_raw(store.raw_dir)

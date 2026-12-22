@@ -32,21 +32,22 @@ def _line(
     return line
 
 
-def _zip(lines: list[str]) -> bytes:
+def _zip(lines: list[str], eol: str = "\n") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         body = ["00COTAHIST.2026BOVESPA 20261218".ljust(245), *lines, "99COTAHIST".ljust(245)]
-        zf.writestr("COTAHIST.TXT", "\n".join(body).encode("latin-1"))
+        zf.writestr("COTAHIST.TXT", eol.join(body).encode("latin-1"))
     return buf.getvalue()
 
 
-def test_parse_fixed_width_keeps_only_spot_market() -> None:
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])  # arquivos da B3 usam CRLF (bug no Windows)
+def test_parse_fixed_width_keeps_only_spot_market(eol: str) -> None:
     d = date(2026, 12, 18)
     content = _zip([
         _line("DIVO11", d, 118.50),
         _line("PETR4", d, 4069.0, bdi="02", fat=100),  # fator de cotação 100
         _line("PETRA40", d, 1.0, tpmerc="070"),  # opção: descartada
-    ])  # fmt: skip
+    ], eol)  # fmt: skip
     df = cotahist.parse(content).set_index("ticker")
     assert set(df.index) == {"DIVO11", "PETR4"}
     assert df.loc["DIVO11", "close"] == pytest.approx(118.50)

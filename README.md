@@ -31,14 +31,22 @@ Na página [Releases](https://github.com/rebpoli/polinvest/releases):
   mostrar "o Windows protegeu o computador", clique em *Mais informações* → *Executar assim mesmo*.
 - **Linux:** descompacte o `.tar.gz` e rode `Polinvest/Polinvest`.
 
-Nada mais precisa ser instalado. Na primeira execução o app baixa a base histórica das fontes
-públicas, em etapas e em segundo plano (de 20 a 60 minutos, conforme a conexão; se fechar o app, continua de onde parou). A base fica em
+Nada mais precisa ser instalado. Na primeira execução o app baixa uma **base pronta** (~300 MB,
+montada toda semana pelo GitHub Actions a partir das fontes públicas) e depois atualiza só o que
+mudou; leva poucos minutos. Sem a base pronta, baixa direto das fontes (mais demorado; se fechar o
+app, continua de onde parou). A base fica em
 `%LOCALAPPDATA%\polinvest` (Windows) ou `~/.local/share/polinvest` (Linux).
 
 **Gerar um release:** empurre uma tag `vX.Y.Z` (ex.: `git tag v0.1.0 && git push origin v0.1.0`).
 O GitHub Actions (`.github/workflows/release.yml`) testa, empacota com PyInstaller
 (`packaging/polinvest.spec`), monta o instalador (Inno Setup, `packaging/polinvest.iss`) e publica
 tudo no Release. Tags com sufixo (`v0.1.0-rc1`) saem como pré-release.
+
+**Base pronta:** `.github/workflows/base.yml` roda todo sábado (ou em Actions → *Base de dados
+pronta* → *Run workflow*): parte da base da semana anterior, baixa o que mudou, monta
+`polinvest-base-AAAAMMDD.duckdb.gz` + `manifest.json` (com SHA-256) e publica no release
+`base-dados`. Localmente: `polinvest data base-construir --saida PASTA` e
+`polinvest data base-instalar`.
 
 ## Rodando (Linux / WSL2)
 ```bash

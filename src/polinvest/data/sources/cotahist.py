@@ -79,7 +79,9 @@ def parse(content: bytes) -> pd.DataFrame:
         path = Path(tmp) / "cotahist.txt"
         # filtra o mercado à vista (~10% das linhas) e converte para UTF-8: arquivos recentes
         # têm bytes que leitores estritos de latin-1 rejeitam
-        with zf.open(names[0]) as src, path.open("w", encoding="utf-8") as dst:
+        # newline="": no Windows, o modo texto trocaria o "\r\n" das linhas por "\r\r\n" e o
+        # DuckDB não reconheceria o arquivo
+        with zf.open(names[0]) as src, path.open("w", encoding="utf-8", newline="") as dst:
             for raw in src:
                 if raw[:2] == b"01" and raw[24:27] == b"010":
                     dst.write(raw.decode("latin-1"))

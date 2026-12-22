@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from datetime import date
+from pathlib import Path
 
 from polinvest import __version__, fmt
 from polinvest.quotes import DEFAULT_PANEL, INDICATORS, fetch_quotes
@@ -143,6 +144,43 @@ def _cmd_data_clean(args: argparse.Namespace) -> int:
     finally:
         reg_lock.release()
         app_lock.release()
+    return 0
+
+
+def _say(text: str) -> None:
+    import time
+
+    print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
+
+
+def _cmd_data_seed_build(args: argparse.Namespace) -> int:
+    """Monta a base pronta (GitHub Actions, toda semana): atualiza tudo, aplica a retenção e
+    escreve o arquivo comprimido + manifest.json em --saida."""
+    from polinvest.data import maintenance as mt
+    from polinvest.data import seed
+    from polinvest.data.store import DataStore
+    from polinvest.data.update import update_all
+
+    with DataStore() as store:
+        if not args.sem_atualizar:
+            results = update_all(store, progress=_say, enable_yahoo=True)
+            failed = [r.series_id for r in results if r.failure]
+            if failed:
+                _say(f"Falharam: {', '.join(failed)} (a base pronta sai sem a parte nova deles)")
+        _say("Aplicando a retenção da cota diária dos fundos e reorganizando…")
+        mt.compact_fund_daily(store, set())
+        mt.resort_tables(store)
+        seed.build(store, Path(args.saida), _say)
+    return 0
+
+
+def _cmd_data_seed_install(args: argparse.Namespace) -> int:
+    """Carrega a base pronta numa base local (as tabelas que já têm dados ficam como estão)."""
+    from polinvest.data import seed
+    from polinvest.data.store import DataStore
+
+    with DataStore() as store:
+        seed.install(store, _say, url=args.url or seed.MANIFEST_URL)
     return 0
 
 
@@ -293,6 +331,18 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--arquivos-agora", action="store_true",
                     help="apaga já todos os arquivos baixados (todos podem ser baixados de novo)")  # fmt: skip
     cl.set_defaults(func=_cmd_data_clean)
+    sb = dsub.add_parser(
+        "base-construir",
+        help="monta a base pronta (arquivo comprimido + manifest.json) para publicar no GitHub",
+    )
+    sb.add_argument("--saida", required=True, metavar="PASTA", help="pasta de saída")
+    sb.add_argument("--sem-atualizar", action="store_true",
+                    help="usa a base como está, sem baixar o que mudou")  # fmt: skip
+    sb.set_defaults(func=_cmd_data_seed_build)
+    si = dsub.add_parser("base-instalar", help="baixa a base pronta e a carrega na base local")
+    si.add_argument("--url", default=None, metavar="URL",
+                    help="manifest.json a usar (padrão: o do último build no GitHub)")  # fmt: skip
+    si.set_defaults(func=_cmd_data_seed_install)
     ck = dsub.add_parser(
         "check-b3", help="saltos suspeitos nos preços da B3 após ajuste de eventos"
     )
@@ -325,6 +375,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     from polinvest.data.store import DataStoreBusy
 
+    for stream in (sys.stdout, sys.stderr):
+        # console do Windows (cp1252) não tem "≈", "→", "✓"…: UTF-8, trocando o que faltar
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     try:
         result: int = args.func(args)

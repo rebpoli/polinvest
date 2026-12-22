@@ -1,0 +1,242 @@
+"""Base pronta: em vez de cada instalação baixar e processar tudo das fontes (uma hora ou mais),
+a primeira execução baixa um arquivo só, montado toda semana pelo GitHub Actions, e depois
+atualiza só o que mudou desde então (o critério de sempre, em ``freshness``).
+
+Montagem (``polinvest data base-construir``): atualiza tudo, copia as tabelas de dados para um
+arquivo novo (sem as tabelas locais do usuário), comprime e escreve o manifesto com o SHA-256.
+
+Instalação (``install``): só numa base vazia. Baixa o manifesto e o arquivo, confere o SHA-256 e
+copia as tabelas para a base local com ``ATTACH`` — sem trocar o arquivo da base, que o app já
+pode ter aberto."""
+
+from __future__ import annotations
+
+import contextlib
+import gzip
+import hashlib
+import json
+import shutil
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from polinvest import __version__
+from polinvest.data.store import DataStore
+
+REPO = "rebpoli/polinvest"
+RELEASE_TAG = "base-dados"
+MANIFEST_URL = f"https://github.com/{REPO}/releases/download/{RELEASE_TAG}/manifest.json"
+FORMAT = 1  # muda quando o arquivo deixar de ser compatível com versões anteriores do app
+# tabelas que são do usuário ou desta instalação, nunca da base pronta
+LOCAL_TABLES = {"asset_access", "raw_files", "fund_override"}
+# fontes de cada parte da base (vão no manifesto, para quem baixa saber a origem)
+SOURCES = {
+    "Banco Central (SGS)": "séries de juros, inflação e câmbio",
+    "B3": "índices, cotações históricas (COTAHIST) e proventos",
+    "ANBIMA": "índices IMA, IRF-M, IDKA, IHFA",
+    "Tesouro Transparente": "preços e taxas do Tesouro Direto",
+    "CVM (dados abertos)": "cotas, cadastro, lâminas, carteiras e regulamentos dos fundos",
+    "Yahoo Finance, Bitstamp": "OHLC dos indicadores do painel",
+}
+
+Say = Callable[[str], None]
+
+
+@dataclass
+class Manifest:
+    format: int
+    built_at: str
+    app_version: str
+    file: str
+    size: int
+    sha256: str
+    data_until: str
+    tables: dict[str, int]
+    sources: dict[str, str]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> Manifest:
+        known = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def _tables(con: Any, schema: str) -> list[str]:
+    rows = con.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = ? AND schema_name = 'main'",
+        [schema],
+    ).fetchall()
+    return sorted(str(r[0]) for r in rows)
+
+
+def _sql_path(path: Path) -> str:
+    """Caminho dentro de aspas simples no SQL (ex.: pasta de usuário com apóstrofo)."""
+    return str(path).replace("'", "''")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# --- montagem ---------------------------------------------------------------------------------
+def build(store: DataStore, out_dir: Path, say: Say = print) -> Manifest:
+    """Copia as tabelas de dados de ``store`` para ``out_dir/polinvest-base.duckdb.gz`` e escreve
+    ``manifest.json``. A base de origem já deve estar atualizada."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plain = out_dir / "polinvest-base.duckdb"
+    for p in (plain, plain.with_suffix(".duckdb.wal")):
+        p.unlink(missing_ok=True)
+    with DataStore(plain):
+        pass  # cria o esquema do app (chaves e índices iguais aos da base local)
+    con = store.con
+    con.execute(f"ATTACH '{_sql_path(plain)}' AS semente")
+    counts: dict[str, int] = {}
+    try:
+        for t in _tables(con, "semente"):
+            if t in LOCAL_TABLES or t not in _tables(con, _main_name(con)):
+                continue
+            say(f"Base pronta: copiando {t}…")
+            con.execute(f'INSERT INTO semente.main."{t}" BY NAME SELECT * FROM "{t}"')
+            row = con.execute(f'SELECT count(*) FROM semente.main."{t}"').fetchone()
+            counts[t] = int(row[0]) if row else 0
+    finally:
+        con.execute("DETACH semente")
+    until = max(
+        (d for d in (store.b3_range()[1], *(s.last_date for s in store.status())) if d),
+        default=None,
+    )
+    say("Base pronta: comprimindo…")
+    # nome com a data: o manifesto novo só aponta para um arquivo já publicado por inteiro
+    gz = out_dir / f"polinvest-base-{datetime.now(UTC):%Y%m%d}.duckdb.gz"
+    with plain.open("rb") as src, gzip.open(gz, "wb", compresslevel=6) as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+    plain.unlink()
+    manifest = Manifest(
+        format=FORMAT,
+        built_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        app_version=__version__,
+        file=gz.name,
+        size=gz.stat().st_size,
+        sha256=_sha256(gz),
+        data_until=until.isoformat() if until else "",
+        tables=counts,
+        sources=SOURCES,
+    )
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest.__dict__, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    say(f"Base pronta: {manifest.size / 1e6:.0f} MB, dados até {manifest.data_until}")
+    return manifest
+
+
+def _main_name(con: Any) -> str:
+    row = con.execute("SELECT current_database()").fetchone()
+    return str(row[0]) if row else "main"
+
+
+# --- instalação -------------------------------------------------------------------------------
+def fetch_manifest(url: str = MANIFEST_URL, client: httpx.Client | None = None) -> Manifest:
+    with contextlib.ExitStack() as stack:
+        http = client or stack.enter_context(httpx.Client(follow_redirects=True, timeout=30))
+        resp = http.get(url)
+        resp.raise_for_status()
+        data = resp.json()
+    # formato primeiro: um formato novo pode ter outros campos
+    if not isinstance(data, dict) or data.get("format") != FORMAT:
+        got = data.get("format") if isinstance(data, dict) else "?"
+        raise ValueError(f"base pronta em formato {got}; este app lê o {FORMAT}")
+    return Manifest.from_dict(data)
+
+
+def download(
+    manifest: Manifest,
+    dest: Path,
+    say: Say = print,
+    base_url: str = MANIFEST_URL.rsplit("/", 1)[0],
+    client: httpx.Client | None = None,
+) -> Path:
+    """Baixa o arquivo da base pronta (com progresso) e confere o SHA-256."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    h = hashlib.sha256()
+    got = 0
+    last = -1
+    with contextlib.ExitStack() as stack:
+        http = client or stack.enter_context(httpx.Client(follow_redirects=True, timeout=60))
+        with http.stream("GET", f"{base_url}/{manifest.file}") as resp, part.open("wb") as f:
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes(1 << 20):
+                f.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+                pct = int(100 * got / manifest.size) if manifest.size else 0
+                if pct // 5 != last:
+                    last = pct // 5
+                    say(f"Base pronta: {got / 1e6:.0f} de {manifest.size / 1e6:.0f} MB ({pct}%)")
+    if h.hexdigest() != manifest.sha256:
+        part.unlink(missing_ok=True)
+        raise ValueError("base pronta corrompida no download (SHA-256 não confere)")
+    part.replace(dest)
+    return dest
+
+
+def load_into(store: DataStore, gz: Path, say: Say = print) -> dict[str, int]:
+    """Copia as tabelas da base pronta para ``store`` (só as que estão vazias na base local)."""
+    plain = gz.with_suffix("")  # .duckdb
+    say("Base pronta: descomprimindo…")
+    with gzip.open(gz, "rb") as src, plain.open("wb") as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+    con = store.con
+    copied: dict[str, int] = {}
+    con.execute(f"ATTACH '{_sql_path(plain)}' AS semente (READ_ONLY)")
+    try:
+        local = set(_tables(con, _main_name(con)))
+        keyed_tables = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT table_name FROM duckdb_constraints() "
+                "WHERE database_name = ? AND constraint_type = 'PRIMARY KEY'",
+                [_main_name(con)],
+            ).fetchall()
+        }
+        for t in _tables(con, "semente"):
+            if t in LOCAL_TABLES or t not in local:
+                continue
+            row = con.execute(f'SELECT count(*) FROM "{t}"').fetchone()
+            has_rows = bool(row and row[0])
+            keyed = t in keyed_tables
+            if has_rows and not keyed:
+                continue  # sem chave para conferir repetidos: a base local prevalece
+            say(f"Base pronta: carregando {t}…")
+            # com chave: o que a base local já tem (ex.: série que um gráfico baixou enquanto a
+            # base pronta chegava) fica como está
+            verb = "INSERT OR IGNORE" if keyed else "INSERT"
+            con.execute(f'{verb} INTO "{t}" BY NAME SELECT * FROM semente.main."{t}"')
+            row = con.execute(f'SELECT count(*) FROM "{t}"').fetchone()
+            copied[t] = int(row[0]) if row else 0
+    finally:
+        con.execute("DETACH semente")
+        plain.unlink(missing_ok=True)
+    return copied
+
+
+def install(store: DataStore, say: Say = print, url: str = MANIFEST_URL) -> Manifest:
+    """Baixa e carrega a base pronta numa base local vazia. Falha → levanta (o app então baixa
+    das fontes, como antes)."""
+    say("Base pronta: consultando a versão mais recente…")
+    manifest = fetch_manifest(url)
+    gz = store.path.parent / "raw" / "base-pronta" / manifest.file
+    try:
+        download(manifest, gz, say, base_url=url.rsplit("/", 1)[0])
+        load_into(store, gz, say)
+    finally:
+        gz.unlink(missing_ok=True)
+    say(f"Base pronta carregada (dados até {manifest.data_until}); atualizando o que mudou…")
+    return manifest

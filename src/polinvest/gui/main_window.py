@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import html
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -69,6 +70,15 @@ class TipFilter(QObject):
 _GROUP_ENDS = {"funds", "optimizer"}  # separador na barra depois destas sessões
 
 
+Seeder = Callable[[DataStore, Callable[[str], None]], object]
+
+
+def _default_seeder(store: DataStore, say: Callable[[str], None]) -> object:
+    from polinvest.data import seed
+
+    return seed.install(store, say)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -79,9 +89,12 @@ class MainWindow(QMainWindow):
         persist: bool = True,
         db_path: Path | None = None,
         updater: Updater = default_updater,
+        seeder: Seeder | None = None,
     ) -> None:
         super().__init__()
         self.settings = settings or Settings()
+        self._seeder = seeder or _default_seeder
+        self._seed_tried = False
         self._persist = persist
         self.setWindowTitle(f"Polinvest {__version__}")
         self.resize(1280, 780)
@@ -521,30 +534,61 @@ class MainWindow(QMainWindow):
             return
         if not plan.groups:
             return
+        if plan.empty and not self._seed_tried:
+            # base vazia: baixa a base pronta (um arquivo) e depois atualiza só o que mudou
+            self._seed_tried = True
+            self._welcome_dialog()
+            self._install_seed()
+            return
         self._stages = list(plan.groups)
         self._incomplete = set(plan.incomplete)
-        if plan.empty:
-            self._welcome_dialog()
         self.data_page.update_finished.connect(self._next_stage)
         self._next_stage("", False)
 
-    def _welcome_dialog(self) -> None:
-        from polinvest.data import freshness
+    def _install_seed(self) -> None:
+        db_path, seeder = self._db_path, self._seeder
+        self.load_banner.setText(
+            "<b>Baixando a base de dados pronta (~300 MB)…</b> Aguarde para usar ações, ETFs, "
+            "FIIs e fundos. Índices, juros e câmbio os gráficos buscam sozinhos na hora."
+        )
+        self.load_banner.show()
+        self.data_page.update_btn.setEnabled(False)  # uma carga por vez
 
-        titles = [freshness.LIGHT_TITLE, *(t for t, _ids in freshness.HEAVY_GROUPS)]
+        def task(progress: Callable[[str], None]) -> object:
+            with DataStore(db_path) as store:
+                return seeder(store, progress)
+
+        def finished(ok: bool, message: str = "") -> None:
+            self.data_page.update_btn.setEnabled(True)
+            self.load_banner.hide()
+            if not ok:
+                self.statusBar().showMessage(
+                    f"Base pronta indisponível ({message}); baixando das fontes oficiais…"
+                )
+            self.data_page.reload()
+            self.workspace.reload_after_update()
+            self._auto_update()  # agora: só o que mudou desde a base pronta (ou tudo, se falhou)
+
+        job = workers.Job(task, "baixando a base de dados pronta")
+        job.signals.progress.connect(lambda m: self.statusBar().showMessage(m))
+        job.signals.progress.connect(self.indicator.set_step)
+        job.signals.done.connect(lambda _r: finished(True))
+        job.signals.failed.connect(lambda m: finished(False, m))
+        workers.start(job)
+
+    def _welcome_dialog(self) -> None:
         box = QMessageBox(self)
         box.setWindowTitle("Bem-vindo ao Polinvest")
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(
             "<b>Primeira execução: carregando a base de dados histórica.</b><br><br>"
-            "O app baixa das fontes públicas (Banco Central, Tesouro, B3, CVM, ANBIMA) e guarda "
-            "tudo no seu computador. É feito em etapas, em segundo plano:<ol>"
-            + "".join(f"<li>{html.escape(t)}</li>" for t in titles)
-            + "</ol>A 1ª etapa leva poucos minutos; a carga completa, de 20 a 60 minutos, "
-            "conforme a conexão. Pode usar o app enquanto isso: os gráficos buscam na hora o que "
-            "faltar e as telas se atualizam ao fim de cada etapa. Se fechar o app, ele continua "
-            "de onde parou na próxima vez. O progresso aparece na barra de baixo e em "
-            "<b>Status</b>."
+            "O app baixa uma base pronta (~300 MB, montada toda semana a partir das fontes "
+            "públicas: Banco Central, Tesouro, B3, CVM, ANBIMA) e depois atualiza só o que mudou "
+            "desde então. Tudo fica no seu computador.<br><br>"
+            "Leva poucos minutos, conforme a conexão. Pode usar o app enquanto isso: os gráficos "
+            "buscam na hora o que faltar e as telas se atualizam ao fim. Se a base pronta não "
+            "estiver disponível, o app baixa direto das fontes (mais demorado). O progresso "
+            "aparece na barra de baixo e em <b>Status</b>."
         )
         box.setModal(False)
         box.open()

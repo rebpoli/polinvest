@@ -1,0 +1,51 @@
+name: Base de dados pronta
+
+# Toda semana (e sob demanda) monta a base de dados pronta que o app baixa na primeira execução,
+# em vez de cada instalação baixar e processar tudo das fontes. Publica no release "base-dados":
+#   manifest.json                           ← o app lê este (formato, arquivo, tamanho, SHA-256)
+#   polinvest-base-AAAAMMDD.duckdb.gz       ← a base comprimida
+# Parte da base anterior (só baixa o que mudou na semana).
+on:
+  schedule:
+    - cron: "0 9 * * 6" # sábado, 06:00 em Brasília
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: base-dados
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      POLINVEST_DATA_DIR: ${{ runner.temp }}/polinvest
+      GH_TOKEN: ${{ github.token }}
+      TAG: base-dados
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar
+        run: pip install .
+      - name: Partir da base da semana anterior
+        run: polinvest data base-instalar || echo "sem base anterior: monta do zero"
+      - name: Atualizar e montar a base pronta
+        run: polinvest data base-construir --saida out
+      - name: Publicar (arquivo primeiro, manifesto depois)
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
+            --latest=false --title "Base de dados pronta (semanal)" \
+            --notes "Base histórica que o Polinvest baixa na primeira execução. Montada toda semana pelo workflow base.yml a partir das fontes públicas listadas em manifest.json."
+          gz=$(ls out/polinvest-base-*.duckdb.gz)
+          gh release upload "$TAG" "$gz" --clobber
+          gh release upload "$TAG" out/manifest.json --clobber
+          # apaga as bases antigas (a do manifesto fica)
+          keep=$(basename "$gz")
+          gh release view "$TAG" --json assets -q '.assets[].name' \
+            | grep '^polinvest-base-' | grep -v "^$keep$" \
+            | xargs -r -I{} gh release delete-asset "$TAG" {} --yes

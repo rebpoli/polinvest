@@ -289,11 +289,15 @@ def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
         calls.append(ids)
         return fake_updater(store, progress, ids)
 
+    def no_seed(_store: DataStore, _say: Callable[[str], None]) -> object:
+        raise RuntimeError("sem rede")  # base pronta indisponível: baixa das fontes
+
     w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False,
-                   db_path=tmp_path / "db.duckdb", updater=updater)  # fmt: skip
+                   db_path=tmp_path / "db.duckdb", updater=updater, seeder=no_seed)  # fmt: skip
     qtbot.addWidget(w)
     w._auto_update()
     assert "Primeira execução" in w._welcome.text()
+    qtbot.waitUntil(lambda: bool(getattr(w, "_stages", None)) or len(calls) > 0, timeout=5000)
     assert not w.load_banner.isHidden() and "Aguarde" in w.load_banner.text()
     qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
     assert calls[0] is not None and "CDI" in calls[0] and "TESOURO" in calls[0]
@@ -331,3 +335,36 @@ def test_catch_up_updates_only_what_is_stale(qtbot: QtBot, tmp_path: Path) -> No
     flat = [i for c in calls for i in (c or [])]
     assert "CDI" not in flat  # em dia
     assert "COTAHIST" in flat and "FUNDOS" in flat  # sem dados: carga não terminou
+
+
+def test_first_run_uses_prebuilt_base_then_updates_only_the_rest(
+    qtbot: QtBot, tmp_path: Path
+) -> None:
+    """Base vazia: carrega a base pronta e depois atualiza só o que ela não trouxe em dia."""
+    from polinvest.data.catalog import SERIES as ALL
+
+    calls: list[list[str] | None] = []
+
+    def updater(
+        store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
+    ) -> list[UpdateResult]:
+        calls.append(ids)
+        return []
+
+    def seeder(store: DataStore, say: Callable[[str], None]) -> object:
+        say("Base pronta: 10 de 10 MB (100%)")
+        fake_updater(store, say, ["CDI"])  # a base pronta traz o CDI, verificado agora
+        for sid in [*ALL, "TESOURO", "OHLC", "PROVENTOS"]:
+            store.record_check(sid, True)
+        return None
+
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False,
+                   db_path=tmp_path / "db.duckdb", updater=updater, seeder=seeder)  # fmt: skip
+    qtbot.addWidget(w)
+    w._auto_update()
+    assert "base pronta" in w._welcome.text()
+    qtbot.waitUntil(lambda: len(calls) >= 1 and not getattr(w, "_stages", None)
+                    and w.data_page.update_btn.isEnabled(), timeout=10000)  # fmt: skip
+    flat = [i for c in calls for i in (c or [])]
+    assert "CDI" not in flat and "FUNDOS" in flat  # só o que faltou
+    w._welcome.close()
