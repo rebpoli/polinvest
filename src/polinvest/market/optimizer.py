@@ -13,6 +13,10 @@ Como funciona (docs/05 §4.2):
    queda, recuperação e pior janela de 12 meses; aplica as faixas sem tolerância.
 3. **Robustez de vizinhança**: cada pré-finalista é comparada com as vizinhas (±5% em um par de
    ativos); a nota é a média do critério entre ela e as vizinhas (prefere platôs a picos).
+0. **Aversão a riscos** (antes do estágio 1): a exposição de cada carteira (pesos × vetor de
+   exposições de cada ativo, ``exposure``) precisa ficar abaixo dos tetos dos níveis do perfil, e
+   nenhum ativo pode passar do peso máximo (concentração). Quem passa é descartado — filtro
+   vetorizado no bloco do grid (``units @ E ≤ teto``).
 4. **Estágio 3 — aderência por janelas** (finalistas, §5) e comparação obrigatória com 1/N dos
    mesmos ativos e com a carteira-modelo do rótulo mais próximo.
 
@@ -37,7 +41,8 @@ import numpy as np
 import pandas as pd
 
 from polinvest import fmt
-from polinvest.market.profile import Bands
+from polinvest.market import exposure as expo
+from polinvest.market.profile import Bands, levels
 
 STEP = 0.05
 BLOCK = 200_000  # carteiras por bloco no estágio 1
@@ -241,6 +246,14 @@ class OptimizeResult:
     objective: str = "max_potential"
     period: tuple[pd.Timestamp, pd.Timestamp] | None = None
     premises: list[str] = field(default_factory=list)
+    # aversão a riscos: tetos ativos (risco → fração; "concentracao" = peso máx. por ativo),
+    # quantas carteiras cada um excluiu (uma pode violar vários), total excluído, os que
+    # "seguraram" a melhor carteira (ela está no teto) e os ativos com exposição estimada
+    exposure_caps: dict[str, float] = field(default_factory=dict)
+    exposure_excluded: dict[str, int] = field(default_factory=dict)
+    excluded_by_exposure: int = 0
+    exposure_binding: list[str] = field(default_factory=list)
+    exposure_estimated: list[str] = field(default_factory=list)
 
 
 def _panel_parts(panel: object, keys: list[str] | None) -> tuple[pd.DataFrame, int, np.ndarray]:
@@ -303,10 +316,15 @@ def optimize(
     reference_name: str | None = None,
     seed: int = 0,
     extra_comparisons: list[tuple[str, dict[str, float]]] | None = None,  # ex.: pesos atuais
+    exposures: pd.DataFrame | None = None,  # ativos × exposure.KEYS (padrão: tabela curada)
 ) -> OptimizeResult:
     """Busca exaustiva no grid de 5% (até k ativos): entre as carteiras que respeitam os limites
     de risco do perfil (volatilidade, pior queda, k, opcionais), as de maior retorno esperado no
-    horizonte (ou as de menor queda, com ``objective="min_dd"``)."""
+    horizonte (ou as de menor queda, com ``objective="min_dd"``). As carteiras que passam dos
+    tetos de exposição da aversão a riscos (``bands.aversion``) ficam de fora.
+
+    ``exposures``: matriz ativos × riscos (``exposure.matrix`` com a base, para os fundos); sem
+    ela, a tabela curada (fundos sem a base contam como expostos a tudo)."""
     if objective not in OBJECTIVES:
         raise ValueError(f"objetivo desconhecido: {objective}")
     say = progress or (lambda _t: None)
@@ -367,6 +385,60 @@ def optimize(
         notes.append(f"Histórico alongado pelo índice de referência (menos a taxa) até {when}: "
                      f"{', '.join(ks)}.")  # fmt: skip
 
+    # ---------- aversão a riscos: matriz de exposições, tetos ("até") e pisos ("ao menos")
+    lv = levels(bands)
+    caps = {**expo.caps(lv), **expo.floors(lv)}  # risco → limite (o IPCA é piso)
+    emat = _exposure_matrix(exposures, names)
+    exp_keys = [kx for kx in caps if kx != expo.CONCENTRATION]
+    sign = np.array([-1.0 if expo.is_floor(kx) else 1.0 for kx in exp_keys])
+    e_cap = emat[exp_keys].to_numpy(float) * sign  # n × X; piso vira teto de −exposição
+    cap_v = np.array([caps[kx] for kx in exp_keys]) * sign
+    conc_units = (
+        math.floor(caps[expo.CONCENTRATION] * m_units + 1e-9)
+        if expo.CONCENTRATION in caps
+        else m_units
+    )
+    conc_cols = np.array([nm not in expo.CONCENTRATION_EXEMPT for nm in names], bool)
+    groups = expo.manager_groups(names, dict(emat.attrs.get("manager", {})))
+    g_mat = np.zeros((n, len(groups)))
+    for j, ix in enumerate(groups.values()):
+        g_mat[ix, j] = 1.0
+    excluded = dict.fromkeys(caps, 0)
+    n_excluded = 0
+    estimated = [kx for kx in emat.attrs.get("estimated", []) if kx in names]
+    labels = dict(getattr(panel, "labels", {}) or {})
+    if caps:
+        premises.append("aversão a riscos: " + "; ".join(
+            f"{expo.label_lower(kx)} {expo.fmt_limit(kx, v)}" for kx, v in caps.items()
+        ))  # fmt: skip
+        if estimated:
+            notes.append("Exposição estimada (sem carteira medida, pela classe/regressão ou sem "
+                         f"dado — conta como exposta): "
+                         f"{_names_text(estimated, labels)}.")  # fmt: skip
+        if caps.get(expo.CONCENTRATION, 1.0) * kk < 1 - 1e-9 and conc_cols.all():
+            notes.append(f"Concentração ≤ {fmt.num(caps[expo.CONCENTRATION] * 100, 0)}% com até "
+                         f"{kk} ativos não fecha 100%: nenhuma carteira é possível.")  # fmt: skip
+
+    def exposure_ok(units: np.ndarray, w: np.ndarray, count: bool) -> np.ndarray:
+        nonlocal n_excluded
+        ok = np.ones(len(units), bool)
+        if len(exp_keys):
+            viol = (w @ e_cap) > cap_v + 1e-9
+            ok &= ~viol.any(axis=1)
+            if count:
+                for j, kx in enumerate(exp_keys):
+                    excluded[kx] += int(viol[:, j].sum())
+        if conc_units < m_units:
+            over = units[:, conc_cols].max(axis=1, initial=0) > conc_units
+            if len(groups):  # fundos da mesma gestora somados
+                over |= (units.astype(np.float64) @ g_mat).max(axis=1) > conc_units + 1e-9
+            ok &= ~over
+            if count:
+                excluded[expo.CONCENTRATION] += int(over.sum())
+        if count:
+            n_excluded += int((~ok).sum())
+        return ok
+
     # ---------- estágio 1: filtro barato por μ e Σ
     mu = r.mean(axis=0)
     sigma = np.cov(r, rowvar=False).reshape(n, n)
@@ -383,7 +455,11 @@ def optimize(
     for units in iter_grid(n, kk):
         if halt():
             return _cancelled(names, tested, notes, objective, period, premises)
+        n_block = len(units)
         w = units.astype(np.float64) / m_units
+        if caps:
+            allowed = exposure_ok(units, w, True)
+            units, w = units[allowed], w[allowed]
         mean_p = w @ mu
         var_p = np.einsum("ij,ij->i", w @ sigma, w)
         vol_e = np.sqrt(np.maximum(var_p, 0) * ppy)
@@ -404,7 +480,7 @@ def optimize(
         if len(near_d) > 2000:
             keep_n = np.argpartition(near_d, 2000)[:2000]
             near_u, near_d = near_u[keep_n], near_d[keep_n]
-        tested += len(units)
+        tested += n_block
         say(f"Estágio 1 (filtro rápido): {fmt_int(tested)} de {fmt_int(total)} carteiras")
     stage1_u = best_u
     stage1 = len(stage1_u)
@@ -431,7 +507,13 @@ def optimize(
         pool_u = stage1_u[ok]
         pool_m = {key: v[ok] for key, v in met.items()}
         fallback = survivors == 0
-        if fallback:
+        if caps and n_excluded >= tested:
+            notes.append(
+                "Nenhuma carteira do universo respeitou a aversão a riscos do perfil (exposições "
+                "e concentração): " + _excluded_text(excluded, tested) + ". Afrouxe esses níveis "
+                "no Perfil ou mude o universo."
+            )
+        elif fallback:
             notes.append(
                 "Nenhuma carteira do universo respeitou todos os limites no período; abaixo, as mais "
                 "próximas deles (volatilidade e pior queda). Afrouxe os limites ou mude o universo."
@@ -464,6 +546,8 @@ def optimize(
         nb_all = np.vstack(nbs) if nbs and sum(len(x) for x in nbs) else np.zeros((0, n), np.uint8)
         nb_m = evaluate(nb_all, "")
         nb_ok = robust_ok(nb_m, bands) if len(nb_all) else np.zeros(0, bool)
+        if caps and len(nb_all):  # a vizinha que passa de um teto de exposição não é aceitável
+            nb_ok &= exposure_ok(nb_all, nb_all.astype(np.float64) / m_units, False)
         rows = []
         pos = 0
         for i, idx in enumerate(pre):
@@ -505,6 +589,29 @@ def optimize(
                                          "neighbors_ok", *adh_cols])  # fmt: skip
     except Cancelled:
         return _cancelled(names, tested, notes, objective, period, premises)
+    cand = _with_exposures(cand, names, emat)
+    if len(cand) and "exp_duration_br" in cand.columns:
+        best_d = float(cand.iloc[0]["exp_duration_br"])
+        premises.append(
+            f"duration Brasil da melhor carteira: {expo.fmt_value('duration_br', best_d)}"
+        )
+    binding: list[str] = []
+    if caps and len(cand) and not fallback:
+        top_row = cand.iloc[0]
+        for kx, v in caps.items():
+            col = f"exp_{kx}"
+            if col not in cand.columns:
+                continue
+            got = float(top_row[col])
+            tol = 0.25 if kx == "duration_br" else STEP / 2  # meio passo do grid
+            if (got <= v + tol + 1e-9) if expo.is_floor(kx) else (got >= v - tol - 1e-9):
+                binding.append(kx)
+        if binding:
+            notes.append("Limitaram a melhor carteira (ela está no limite): " + ", ".join(
+                f"{expo.label_lower(kx)} {expo.fmt_limit(kx, caps[kx])}" for kx in binding
+            ) + ".")  # fmt: skip
+    if caps and 0 < n_excluded < tested:
+        notes.append("Aversão a riscos excluiu " + _excluded_text(excluded, tested) + ".")
 
     # ---------- comparações obrigatórias: 1/N e carteira-modelo
     say("Comparando com 1/N e com a carteira-modelo…")
@@ -561,6 +668,10 @@ def optimize(
         comp_rows.append(ex_row)
     comparison = pd.DataFrame(comp_rows)
     comparison[comp_cols] = comparison.reindex(columns=comp_cols).fillna(0.0)
+    missing = [kx for kx in comp_cols if kx not in emat.index]
+    cmat = pd.concat([emat, expo.matrix(missing)]) if missing else emat
+    cmat.attrs["manager"] = dict(emat.attrs.get("manager", {}))
+    comparison = _with_exposures(comparison, comp_cols, cmat)
     try:
         comparison = _with_adherence(comparison, comp_cols, panel, bands, windows, rebalance_every,
                                      comp_rets, lambda _t: None)  # fmt: skip
@@ -591,7 +702,65 @@ def optimize(
         candidates=cand, tested=tested, survivors=survivors, equal_weight=eq_d,
         reference=ref_metrics, frontier=frontier, notes=notes, keys=names, comparison=comparison,
         stage1=stage1, objective=objective, period=period, premises=premises,
+        exposure_caps=caps, exposure_excluded={kx: v for kx, v in excluded.items() if v},
+        excluded_by_exposure=n_excluded, exposure_binding=binding,
+        exposure_estimated=estimated,
     )  # fmt: skip
+
+
+def _exposure_matrix(given: pd.DataFrame | None, names: list[str]) -> pd.DataFrame:
+    """Matriz ativos × riscos na ordem de ``names`` (completa com a tabela curada)."""
+    if given is None:
+        return expo.matrix(names)
+    missing = [kx for kx in names if kx not in given.index]
+    est = list(given.attrs.get("estimated", []))
+    managers = dict(given.attrs.get("manager", {}))
+    out = given.reindex(columns=expo.KEYS).fillna(0.0)
+    if missing:
+        more = expo.matrix(missing)
+        est += list(more.attrs.get("estimated", []))
+        managers.update(more.attrs.get("manager", {}))
+        out = pd.concat([out, more])
+    out = out.loc[names]
+    out.attrs["estimated"] = est
+    out.attrs["manager"] = managers
+    return out
+
+
+def _with_exposures(df: pd.DataFrame, cols: list[str], emat: pd.DataFrame) -> pd.DataFrame:
+    """Colunas exp_<risco> (pesos × vetores; duration em anos) e exp_concentracao (maior peso de
+    um ativo ou de uma gestora, fora o caixa)."""
+    df = df.copy()
+    if df.empty:
+        for kx in expo.ALL_KEYS:
+            df[f"exp_{kx}"] = pd.Series(dtype=float)
+        return df
+    w = df.reindex(columns=cols).fillna(0.0).to_numpy(float)
+    ex = w @ emat.reindex(cols).fillna(0.0)[expo.KEYS].to_numpy(float)
+    for j, kx in enumerate(expo.KEYS):
+        df[f"exp_{kx}"] = ex[:, j]
+    managers = dict(emat.attrs.get("manager", {}))
+    df[f"exp_{expo.CONCENTRATION}"] = [
+        expo.concentration(dict(zip(cols, row, strict=True)), managers) for row in w
+    ]
+    return df
+
+
+def _short(key: str, labels: dict[str, str]) -> str:
+    """Nome curto do ativo para as notas (fundos: o rótulo do painel, sem o CNPJ)."""
+    text = labels.get(key, key)
+    return text if len(text) <= 28 else text[:27] + "…"
+
+
+def _names_text(keys: list[str], labels: dict[str, str], most: int = 3) -> str:
+    """Até ``most`` nomes curtos e "e mais N" (a lista inteira fica no Sobre de cada carteira)."""
+    names = ", ".join(_short(kx, labels) for kx in keys[:most])
+    return names + (f" e mais {len(keys) - most}" if len(keys) > most else "")
+
+
+def _excluded_text(excluded: dict[str, int], tested: int) -> str:
+    parts = [f"{expo.label_lower(kx)}: {fmt_int(v)}" for kx, v in excluded.items() if v]
+    return f"de {fmt_int(tested)} carteiras, por limite ({'; '.join(parts) or 'nenhuma'})"
 
 
 def _cancelled(

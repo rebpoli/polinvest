@@ -55,6 +55,7 @@ from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
 from polinvest.gui.pie import pie_html
+from polinvest.market import exposure as expo
 from polinvest.market import optimizer as opt
 from polinvest.market import profile
 from polinvest.market.names import fund_nickname
@@ -101,6 +102,12 @@ def bands_summary(b: Bands) -> str:
         parts.append(f"recuperação ≤ {b.recovery_months} meses")
     if b.worst_12m is not None:
         parts.append(f"pior 12 meses ≥ −{pct(b.worst_12m, 0)}")
+    lv = profile.levels(b)
+    caps = {**expo.caps(lv), **expo.floors(lv)}
+    if caps:
+        parts.append("aversão a riscos: " + ", ".join(
+            f"{expo.label_lower(k)} {expo.fmt_limit(k, v)}" for k, v in caps.items()
+        ))  # fmt: skip
     try:
         label = profile.nearest_label(b)
     except Exception:  # o rótulo é só um apoio de leitura
@@ -150,6 +157,13 @@ def _full_names(db_path: Path | None, keys: list[str]) -> dict[str, str]:
                 if name:
                     out[k] = str(name)
     return out
+
+
+def _load_exposures(db_path: Path | None, keys: list[str]) -> dict[str, Any]:
+    """Vetor de exposições (com a origem de cada número) de cada ativo: fundos pela base (CDA,
+    lâmina, classe, regressão, extrato), índices pela tabela curada e a duration da ANBIMA."""
+    with DataStore(db_path) as store:
+        return dict(expo.assets(keys, store))
 
 
 def _search(db_path: Path | None, text: str) -> list[Any]:
@@ -215,6 +229,8 @@ COLUMNS = [  # chave, título, formato, dica
     ("max_dd", "Pior queda", "dd", "Maior queda do pico ao vale no período"),
     ("recovery", "Recup.", "months", "Maior tempo abaixo do pico (meses); conta o mergulho em curso"),
     ("worst_12m", "Pior 12m", "pct", "Pior retorno em uma janela de 12 meses"),
+    ("exp_duration_br", "Duration", "years", "Duration dos juros brasileiros da carteira, em anos "
+     "(soma ponderada da duration de cada ativo; detalhes no painel Sobre)"),
     ("sharpe", "Sharpe", "num2", "Retorno acima do CDI/T-bill por unidade de risco (não deflacionado)"),
     ("neighbors_ok", "Robustez", "pct0", "Parte das vizinhas (±5% em um par de ativos) que também "
      "respeitam os limites de risco: platô (alto) é melhor que pico (baixo)"),
@@ -306,6 +322,8 @@ class CandidatesModel(QAbstractTableModel):
                 return pct(-float(v))
             if kind == "months":
                 return f"{round(float(v))} m"
+            if kind == "years":
+                return f"{fmt.num(float(v), 1)} a"
             return fmt.num(float(v), 2)
         if role == Qt.ItemDataRole.TextAlignmentRole:
             if kind == "text":
@@ -370,6 +388,7 @@ class OptimizerPage(QWidget):
         self.panel: Any = None
         self.rows: list[dict[str, Any]] = []
         self.full_names: dict[str, str] = {}
+        self.exposures: dict[str, Any] = {}  # chave → exposure.AssetExposure (última busca)
         self.library: Any = None  # PortfolioLibrary (universos salvos), dado pela janela
         self.universe_id = ""  # "" = padrão do sistema
         self.portfolio_id = ""  # carteira cujos pesos são realocados ("" = modo universo)
@@ -873,13 +892,16 @@ class OptimizerPage(QWidget):
         src = self._portfolio()
         extra = [(f"Atual: {src.name}", src.weights())] if src is not None else None
 
-        def work(progress_cb: Any) -> tuple[Any, opt.OptimizeResult]:
+        def work(progress_cb: Any) -> tuple[Any, opt.OptimizeResult, dict[str, Any]]:
             progress_cb("Carregando o painel de retornos…")
             panel = _load_panel(db, keys, bands, yahoo)
+            progress_cb("Classificando as exposições a riscos dos ativos…")
+            items = _load_exposures(db, list(panel.returns.columns))
             res = opt.optimize(panel, bands, objective=objective, top=20, keys=keys,
                                rebalance_every=every, windows=WINDOWS, progress=progress_cb,
-                               stop=lambda: self._stop, extra_comparisons=extra)  # fmt: skip
-            return panel, res
+                               stop=lambda: self._stop, extra_comparisons=extra,
+                               exposures=expo.frame(items))  # fmt: skip
+            return panel, res, items
 
         return work
 
@@ -915,8 +937,8 @@ class OptimizerPage(QWidget):
         self._update_count()
         if not isinstance(out, tuple):
             return
-        panel, res = out
-        self.panel, self.result = panel, res
+        panel, res, items = out
+        self.panel, self.result, self.exposures = panel, res, items
         self._sync_windows()
         bands = self._job_bands
         self.progress_label.setText("Interrompida." if res.cancelled else "Pronto.")
@@ -973,6 +995,9 @@ class OptimizerPage(QWidget):
             f"<b>{opt.fmt_int(res.survivors)}</b> respeitaram os limites · "
             f"critério: {objective}"
         )
+        if res.exposure_caps:
+            head += (f" · <b>{opt.fmt_int(res.excluded_by_exposure)}</b> excluídas pela aversão "
+                     "a riscos")  # fmt: skip
         warn = (
             f"<span style='color:#e3b341'>Sobreajuste:</span> a melhor entre "
             f"{opt.fmt_int(res.tested)} tentativas no mesmo histórico parece ótima no passado por "
@@ -1110,7 +1135,55 @@ class OptimizerPage(QWidget):
             for k, v in w
         )
         return (f"<h3>Carteira {html.escape(str(row.get('name', '')))}</h3>{pie}"
-                f"<p><b>Nome completo</b></p><ul>{items}</ul>")  # fmt: skip
+                f"<p><b>Nome completo</b></p><ul>{items}</ul>"
+                f"{self._exposure_html(row)}")  # fmt: skip
+
+    def _exposure_html(self, row: dict[str, Any]) -> str:
+        """Mapa de riscos da carteira (exposição × teto do perfil) e, por ativo, de onde veio cada
+        número: medida (carteira CDA, tabela, extrato) ou estimada (classe, regressão…)."""
+        if "exp_bolsa" not in row:
+            return ""
+        caps = self.result.exposure_caps if self.result is not None else {}
+        lines = []
+        for k in expo.ALL_KEYS:
+            v = row.get(f"exp_{k}")
+            if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                continue
+            x = float(v)
+            cap = caps.get(k)
+            limit = f" (limite {expo.fmt_limit(k, cap)})" if cap is not None else ""
+            floor = expo.is_floor(k)
+            tol = 0.25 if k == "duration_br" else 0.025
+            out = cap is not None and (x < cap - 1e-9 if floor else x > cap + 1e-9)
+            near = cap is not None and (x <= cap + tol if floor else x >= cap - tol)
+            color = theme.DOWN if out else ("#e3b341" if near else "inherit")
+            lines.append(f"<tr><td>{html.escape(expo.label_of(k))}</td><td align='right' "
+                         f"style='color:{color}'><b>{expo.fmt_value(k, x)}</b>{limit}</td></tr>")  # fmt: skip
+        per_asset = []
+        for k, _w in sorted(row["_w"].items(), key=lambda kv: -kv[1]):
+            it = self.exposures.get(k)
+            if it is None:
+                continue
+            vals = ", ".join(
+                f"{expo.label_lower(e)} {expo.fmt_value(e, it.values[e])} "
+                f"<span style='color:#8b949e'>{html.escape(it.source_text(e))}</span>"
+                for e in expo.KEYS if it.values.get(e, 0.0) > 0.005
+            ) or "nenhuma exposição mapeada"  # fmt: skip
+            extra = "".join(f"<br><i>{html.escape(n)}</i>" for n in it.notes)
+            per_asset.append(f"<li><b>{html.escape(short_label(k, self._labels_for_pie()))}"
+                             f"</b>: {vals}{extra}</li>")  # fmt: skip
+        return (
+            "<p><b>Mapa de riscos</b> <span style='color:#8b949e'>(soma dos pesos × exposição de "
+            "cada ativo; não soma 100%; duration em anos)</span></p>"
+            f"<table cellspacing='2'>{''.join(lines)}</table>"
+            + (
+                f"<p><b>Exposição de cada ativo</b> <span style='color:#8b949e'>(medida = "
+                "carteira CDA, tabela, extrato; estimada = classe, regressão, limite da lâmina"
+                f")</span></p><ul>{''.join(per_asset)}</ul>"
+                if per_asset
+                else ""
+            )
+        )
 
     def _labels_for_pie(self) -> dict[str, str]:
         labels = dict(getattr(self.panel, "labels", {}) or {})
@@ -1697,4 +1770,4 @@ class OptimizerPage(QWidget):
 
 _NON_WEIGHT = {"potential", "vol", "max_dd", "recovery", "worst_12m", "sharpe", "n_assets",
                "rank_reason", *opt.METRICS, "kind", "name", "in_bands", "robust_score", "neighbors_ok",
-               *(f"adh_{y}" for y in WINDOWS)}  # fmt: skip
+               *(f"adh_{y}" for y in WINDOWS), *(f"exp_{k}" for k in expo.ALL_KEYS)}  # fmt: skip
