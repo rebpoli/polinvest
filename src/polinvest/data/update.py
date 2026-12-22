@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
@@ -74,9 +75,11 @@ def _archived(dl: Downloader, source: str, name: str) -> Path | None:
     """Cópia mais recente de um arquivo já baixado (raw/<fonte>/<ano>/<nome>_<sha>)."""
     stem = name.replace("/", "_")
     found = sorted(dl.raw_dir.glob(f"{source}/*/{stem}_*"), key=lambda p: p.stat().st_mtime)
-    return (
-        found[-1] if found else None
-    )  # arquivos mensais recentes da CVM ainda mudam: baixa de novo
+    if not found:
+        return None  # arquivos mensais recentes da CVM ainda mudam: baixa de novo
+    with contextlib.suppress(OSError):
+        os.utime(found[-1])  # "usado agora": a limpeza só apaga o que ficou 7 dias sem uso
+    return found[-1]
 
 
 def update_funds(
@@ -443,6 +446,9 @@ def update_fund_portfolios(
             and not store.b3_file_recent(name, today - timedelta(days=CDA_RECHECK_DAYS))
         )  # fmt: skip
         cached = _archived(dl, "cvm", fname)
+        if store.b3_file_done(name) and not fresh and key in have:
+            months.append(key)  # já importado: não precisa da cópia local (pode ter sido limpa)
+            continue
         if store.b3_file_done(name) and cached is not None and not fresh:
             if key not in have:  # baixado antes desta versão: lê a cópia local uma vez
                 say(f"Fundos: lendo carteira {mm:02d}/{yy} (cópia local)…")

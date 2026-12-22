@@ -99,6 +99,53 @@ def _cmd_data_regulations(args: argparse.Namespace) -> int:
         lock.release()
 
 
+def _cmd_data_clean(args: argparse.Namespace) -> int:
+    """Limpeza da base: arquivos baixados sem uso, retenção da cota diária dos fundos,
+    reorganização e cópia para um arquivo novo. Precisa do app fechado."""
+    import time
+
+    from polinvest.data import maintenance as mt
+    from polinvest.data.store import DataStore, default_db_path
+    from polinvest.data.update import RegLock, _user_funds
+
+    db = default_db_path()
+    data_dir = db.parent
+
+    def say(text: str) -> None:
+        print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
+
+    def mb(n: float) -> str:
+        return f"{n / 1e6:,.0f} MB".replace(",", ".")
+
+    app_lock, reg_lock = mt.AppLock(data_dir), RegLock(data_dir)
+    if not app_lock.acquire(exclusive=True):
+        print("Feche o app Polinvest antes de limpar a base.")
+        return 1
+    if not reg_lock.acquire():
+        app_lock.release()
+        print("O robô de regulamentos está rodando: pare-o (Ctrl+C no terminal) e tente de novo.")
+        return 1
+    try:
+        raw = db.parent / "raw"
+        pr = mt.prune_raw(raw, keep_days=0 if args.arquivos_agora else mt.RAW_KEEP_DAYS)
+        say(f"Arquivos baixados: {pr.files} apagados ({mb(pr.bytes)}), {pr.kept} em uso mantidos.")
+        with DataStore(db) as store:
+            hot = mt.hot_funds(store, _user_funds(data_dir))
+            say(
+                f"Cota diária dos fundos: aplicando a retenção ({len(hot)} fundos em uso guardam tudo)…"
+            )
+            c = mt.compact_fund_daily(store, hot)
+            say(f"  {c.rows_before:,} → {c.rows_after:,} linhas".replace(",", "."))
+            say("Reorganizando cotações da B3 e carteiras da CVM (sem perder linhas)…")
+            mt.resort_tables(store)
+        size0, size1 = mt.rewrite_file(db, say)
+        say(f"Base: {mb(size0)} → {mb(size1)}. Regulamentos, notas, cadastro e lâminas intactos.")
+    finally:
+        reg_lock.release()
+        app_lock.release()
+    return 0
+
+
 def _cmd_data_check_b3(args: argparse.Namespace) -> int:
     from polinvest.data.b3_quality import JUMP, suspicious_jumps
     from polinvest.data.store import DataStore
@@ -238,6 +285,14 @@ def build_parser() -> argparse.ArgumentParser:
     rg.add_argument("--intervalo", type=float, default=6.0, metavar="HORAS",
                     help="horas entre verificações no modo --continuo (padrão 6)")  # fmt: skip
     rg.set_defaults(func=_cmd_data_regulations)
+    cl = dsub.add_parser(
+        "limpar",
+        help="diminui a base: apaga arquivos baixados sem uso há 7 dias, guarda só uma cota por "
+        "mês dos fundos fora de uso (antes de ~5 anos) e reorganiza o arquivo (app fechado)",
+    )
+    cl.add_argument("--arquivos-agora", action="store_true",
+                    help="apaga já todos os arquivos baixados (todos podem ser baixados de novo)")  # fmt: skip
+    cl.set_defaults(func=_cmd_data_clean)
     ck = dsub.add_parser(
         "check-b3", help="saltos suspeitos nos preços da B3 após ajuste de eventos"
     )

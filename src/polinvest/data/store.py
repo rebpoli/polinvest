@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -18,6 +19,10 @@ from polinvest.data.download import RawFile
 from polinvest.settings import data_dir
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS asset_access (   -- último uso de um ativo (cache "quente" por 7 dias)
+    key       VARCHAR PRIMARY KEY,
+    last_used TIMESTAMP NOT NULL
+);
 CREATE SEQUENCE IF NOT EXISTS raw_file_seq;
 CREATE TABLE IF NOT EXISTS raw_files (
     file_id     BIGINT PRIMARY KEY DEFAULT nextval('raw_file_seq'),
@@ -653,7 +658,16 @@ class DataStore:
         )
         return {str(r[0]) for r in rows}
 
+    def touch_assets(self, keys: Iterable[str]) -> None:
+        """Marca ativos como usados agora: a limpeza mantém o histórico diário completo deles."""
+        now = datetime.now()
+        rows = [(str(k), now) for k in keys]
+        if rows:
+            with contextlib.suppress(duckdb.Error):
+                self.con.executemany("INSERT OR REPLACE INTO asset_access VALUES (?, ?)", rows)
+
     def get_fund_quota(self, fund_id: str) -> pd.Series:
+        self.touch_assets([f"FI:{fund_id}"])
         df = self.con.execute(
             "SELECT date, quota FROM fund_daily WHERE fund_id = ? ORDER BY date", [fund_id]
         ).df()

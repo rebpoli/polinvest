@@ -48,6 +48,11 @@ def _pick_platform() -> None:
 
 def main() -> int:
     _pick_platform()
+    from polinvest.data.maintenance import AppLock
+    from polinvest.data.store import default_db_path
+
+    app_lock = AppLock(default_db_path().parent)  # avisa a limpeza que o app está aberto
+    app_lock.acquire()
     app = QApplication(sys.argv)
     app.setApplicationName("Polinvest")
     app.setStyle("Fusion")
