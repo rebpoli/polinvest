@@ -545,6 +545,7 @@ class MainWindow(QMainWindow):
         if isinstance(bands, dict):
             with contextlib.suppress(KeyError, TypeError, ValueError):  # versão antiga: padrão
                 self.profile.set_bands(profile_from_dict(bands))
+        self._apply_basis()  # moeda e nominal/real globais valem sobre o perfil salvo
         self.optimizer.set_bands(self.profile.current_bands())
         info_key = state.get("info_key")
         if isinstance(info_key, str) and info_key:
@@ -582,11 +583,20 @@ class MainWindow(QMainWindow):
 
     def _on_currency(self, value: str) -> None:
         self.settings.currency = value
+        self._apply_basis()
         self._save()
 
     def _on_real(self, checked: bool) -> None:
         self.settings.real_terms = checked
+        self._apply_basis()
         self._save()
+
+    def _apply_basis(self) -> None:
+        """Moeda e nominal/real são globais: valem para Perfil, Otimizador e Simulador."""
+        cur, real = self.settings.currency, self.settings.real_terms
+        self.simulator.set_basis(cur, real)
+        self.profile.set_currency(cur)
+        self.profile.set_real(real)
 
     def _on_yahoo(self, checked: bool) -> None:
         self.settings.enable_yahoo = checked

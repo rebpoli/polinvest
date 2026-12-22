@@ -866,22 +866,13 @@ class SimulatorPage(QWidget):
         sect.setStyleSheet("font-weight: 600; font-size: 11pt; padding-top: 4px;")
         form.addRow(sect)
 
-        self.currency = QComboBox()
+        # moeda e nominal/real vêm da barra global (set_basis); os seletores ficam ocultos
+        self.currency = QComboBox(self)
         self.currency.addItems(["BRL", "USD"])
-        self.currency.setToolTip(
-            icons.tip("Moeda", "Converte tudo pela PTAX do dia para a moeda escolhida.")
-        )
-        self.real = QComboBox()
+        self.currency.hide()
+        self.real = QComboBox(self)
         self.real.addItems(["Nominal", "Real (descontada a inflação)"])
-        self.real.setToolTip(
-            icons.tip(
-                "Nominal ou real", "Real: desconta o IPCA (BRL) ou o CPI (USD) de cada período."
-            )
-        )
-        cur_row = QHBoxLayout()
-        cur_row.addWidget(self.currency)
-        cur_row.addWidget(self.real, 1)
-        form.addRow("Moeda", cur_row)
+        self.real.hide()
 
         self.start = QDateEdit()
         self.end = QDateEdit()
@@ -1371,6 +1362,11 @@ class SimulatorPage(QWidget):
             self.plist.setCurrentItem(it)
         self.rtabs.setCurrentWidget(self.tab_wealth)
         self.simulate()
+
+    def set_basis(self, currency: str, real: bool) -> None:
+        """Moeda e nominal/real globais (barra de cima da janela)."""
+        self.currency.setCurrentText(currency)
+        self.real.setCurrentIndex(1 if real else 0)
 
     def refresh_from_library(self) -> None:
         """A sessão Carteiras mudou: atualiza as abas (ou tira as de carteiras apagadas)."""
