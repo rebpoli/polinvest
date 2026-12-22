@@ -280,7 +280,7 @@ def test_removed_session_falls_back_to_overview(qtbot: QtBot) -> None:
 
 
 def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
-    """Base vazia: boas-vindas e carga em 3 etapas, da mais leve à mais pesada."""
+    """Base vazia: boas-vindas e tudo desatualizado, do mais leve ao mais pesado."""
     calls: list[list[str] | None] = []
 
     def updater(
@@ -292,38 +292,42 @@ def test_first_run_loads_in_stages(qtbot: QtBot, tmp_path: Path) -> None:
     w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False,
                    db_path=tmp_path / "db.duckdb", updater=updater)  # fmt: skip
     qtbot.addWidget(w)
-    assert w._base_is_empty()
     w._auto_update()
     assert "Primeira execução" in w._welcome.text()
     assert not w.load_banner.isHidden() and "Aguarde" in w.load_banner.text()
     qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
-    qtbot.waitUntil(lambda: w.load_banner.isHidden(), timeout=5000)  # fim da carga: some
     assert calls[0] is not None and "CDI" in calls[0] and "TESOURO" in calls[0]
     assert calls[1] == ["COTAHIST", "PROVENTOS"]
     assert calls[2] == ["FUNDOS"]
+    qtbot.waitUntil(lambda: w.load_banner.isHidden(), timeout=5000)  # fim da carga: some
     w._welcome.close()
 
 
-def test_interrupted_first_run_resumes_on_next_open(qtbot: QtBot, tmp_path: Path) -> None:
-    """Carga inicial interrompida: a próxima abertura retoma as etapas (sem boas-vindas)."""
+def test_catch_up_updates_only_what_is_stale(qtbot: QtBot, tmp_path: Path) -> None:
+    """Mesmo comportamento ao abrir de novo: só o desatualizado, sem boas-vindas; carga
+    interrompida (B3/CVM incompletos) continua com o aviso."""
+    from polinvest.data.catalog import SERIES as ALL
+
     calls: list[list[str] | None] = []
 
     def updater(
         store: DataStore, progress: Callable[[str], None], ids: list[str] | None = None
     ) -> list[UpdateResult]:
         calls.append(ids)
-        return fake_updater(store, progress, ids)
+        return []
 
     db = tmp_path / "db.duckdb"
-    with DataStore(db) as store:  # 1ª etapa já tinha gravado algo
+    with DataStore(db) as store:
         fake_updater(store, lambda _m: None, ["CDI"])
-    settings = Settings(initial_load_pending=True, last_auto_update="2999-01-01T00:00:00+00:00")
-    w = MainWindow(settings, fetcher=fake_fetcher, auto_refresh=False, persist=False,
+        for sid in [*ALL, "TESOURO", "OHLC", "PROVENTOS"]:
+            store.record_check(sid, True)  # verificados agora (os sem dados contam como faltando)
+    w = MainWindow(Settings(), fetcher=fake_fetcher, auto_refresh=False, persist=False,
                    db_path=db, updater=updater)  # fmt: skip
     qtbot.addWidget(w)
-    assert not w._base_is_empty()
     w._auto_update()
     assert not hasattr(w, "_welcome")
-    qtbot.waitUntil(lambda: len(calls) == 3 and w.data_page.update_btn.isEnabled(), timeout=10000)
-    assert calls[1] == ["COTAHIST", "PROVENTOS"] and calls[2] == ["FUNDOS"]
-    qtbot.waitUntil(lambda: not w.settings.initial_load_pending, timeout=5000)
+    qtbot.waitUntil(lambda: not getattr(w, "_stages", None) and w.data_page.update_btn.isEnabled()
+                    and len(calls) >= 2, timeout=10000)  # fmt: skip
+    flat = [i for c in calls for i in (c or [])]
+    assert "CDI" not in flat  # em dia
+    assert "COTAHIST" in flat and "FUNDOS" in flat  # sem dados: carga não terminou

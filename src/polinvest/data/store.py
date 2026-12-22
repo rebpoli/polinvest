@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS asset_access (   -- último uso de um ativo (cache "q
     key       VARCHAR PRIMARY KEY,
     last_used TIMESTAMP NOT NULL
 );
+CREATE TABLE IF NOT EXISTS update_check (  -- última verificação de cada série/conjunto
+    id         VARCHAR PRIMARY KEY,
+    checked_at TIMESTAMP NOT NULL,
+    ok         BOOLEAN NOT NULL
+);
 CREATE SEQUENCE IF NOT EXISTS raw_file_seq;
 CREATE TABLE IF NOT EXISTS raw_files (
     file_id     BIGINT PRIMARY KEY DEFAULT nextval('raw_file_seq'),
@@ -664,6 +669,18 @@ class DataStore:
             [PREV_PATTERN],
         )
         return {str(r[0]) for r in rows}
+
+    def record_check(self, item_id: str, ok: bool) -> None:
+        """Marca que a série/conjunto foi verificado agora (``ok``: sem falha)."""
+        with contextlib.suppress(duckdb.Error):
+            self.con.execute(
+                "INSERT OR REPLACE INTO update_check VALUES (?, ?, ?)",
+                [item_id, datetime.now(), ok],
+            )
+
+    def checks(self) -> dict[str, tuple[datetime, bool]]:
+        rows = self._run("SELECT id, checked_at, ok FROM update_check")
+        return {str(r[0]): (r[1], bool(r[2])) for r in rows if isinstance(r[1], datetime)}
 
     def touch_assets(self, keys: Iterable[str]) -> None:
         """Marca ativos como usados agora: a limpeza mantém o histórico diário completo deles."""

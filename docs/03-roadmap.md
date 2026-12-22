@@ -60,7 +60,7 @@ com aderência medida por janelas de 5/10/20/30 anos, em BRL ou USD.
 - [x] **F1.3b Pré-carregamento diário** (21/12/2026): tudo o que é diário fica na base local; a web só completa o que falta.
   - **B3 COTAHIST**: OHLC, volume e negócios de todos os ativos à vista (ações, FIIs, ETFs, BDRs) desde 1994 (`--cotahist-desde 1986` para o histórico inteiro); anuais uma vez, depois só os arquivos diários. A base é liberada durante cada download, para o app continuar lendo.
   - **OHLC dos indicadores**: Bitstamp e, se ativado, Yahoo com fechamento ajustado por proventos.
-  - **Atualização automática** em segundo plano ao abrir o app (a cada 12 h).
+  - **Atualização automática** em segundo plano ao abrir o app e de hora em hora: só o que estiver desatualizado (critério único em `data/freshness.py`; a 1ª carga é o caso "tudo desatualizado").
   - Candles oficiais da B3 no visualizador (ETFs e ações) sem Yahoo.
   - Tela Dados: séries agrupadas por tipo, em ordem de prazo, com cor fixa por tipo (degradê: prazo curto mais forte), a mesma cor usada no gráfico.
 - [x] **F1.3c Proventos e eventos da B3** (21/12/2026):

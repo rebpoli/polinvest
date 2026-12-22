@@ -32,7 +32,7 @@ Na página [Releases](https://github.com/rebpoli/polinvest/releases):
 - **Linux:** descompacte o `.tar.gz` e rode `Polinvest/Polinvest`.
 
 Nada mais precisa ser instalado. Na primeira execução o app baixa a base histórica das fontes
-públicas, em 3 etapas e em segundo plano (de 20 a 60 minutos, conforme a conexão). A base fica em
+públicas, em etapas e em segundo plano (de 20 a 60 minutos, conforme a conexão; se fechar o app, continua de onde parou). A base fica em
 `%LOCALAPPDATA%\polinvest` (Windows) ou `~/.local/share/polinvest` (Linux).
 
 **Gerar um release:** empurre uma tag `vX.Y.Z` (ex.: `git tag v0.1.0 && git push origin v0.1.0`).

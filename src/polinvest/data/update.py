@@ -755,6 +755,7 @@ def update_all(
                 else:
                     res = UpdateResult(sid, 0, 0, None, 0, 0, str(exc))
             results.append(res)
+            store.record_check(sid, not res.failure)
             if progress:
                 msg = res.failure or f"+{res.new_rows} novas, {res.total_rows} no total"
                 progress(f"[{n}/{len(ids)}] {name}: {msg}")

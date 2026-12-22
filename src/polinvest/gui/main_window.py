@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import html
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer
@@ -50,7 +50,7 @@ from polinvest.market.profile import to_dict as profile_to_dict
 from polinvest.quotes import DEFAULT_PANEL
 from polinvest.settings import Settings
 
-AUTO_UPDATE_HOURS = 12
+CATCH_UP_MINUTES = 60  # com o app aberto, verifica a base de hora em hora
 
 
 class TipFilter(QObject):
@@ -256,13 +256,12 @@ class MainWindow(QMainWindow):
         self.restore_view_state(self.settings.view_state)
         self._apply_basis()  # moeda e nominal/real globais (também sem estado salvo)
         self.set_session(self.settings.session if self.settings.session in known else "chart")
-        if (
-            auto_refresh
-            and self.settings.auto_update
-            and (self._needs_daily_update() or self.settings.initial_load_pending)
-        ):
-            # base diária sempre pré-carregada: atualiza em segundo plano sem travar a tela
+        if auto_refresh and self.settings.auto_update:
+            # ao abrir e de hora em hora: atualiza em segundo plano o que estiver desatualizado
             QTimer.singleShot(1500, self._auto_update)
+            self._catch_up_timer = QTimer(self)
+            self._catch_up_timer.timeout.connect(self._auto_update)
+            self._catch_up_timer.start(CATCH_UP_MINUTES * 60_000)
 
     # barra superior ---------------------------------------------------------------------------
     def _build_toolbar(self) -> None:
@@ -506,107 +505,85 @@ class MainWindow(QMainWindow):
         self.charts = [c for c in self.charts if c.isVisible()] + [win]
         return win
 
-    def _needs_daily_update(self) -> bool:
+    def _auto_update(self) -> None:
+        """Mesmo comportamento sempre (ao abrir, de hora em hora, na primeira execução): verifica
+        o que está desatualizado e atualiza só isso, do mais leve ao mais pesado. A primeira
+        execução e uma carga interrompida são só casos de "muita coisa desatualizada"."""
+        if not self.data_page.update_btn.isEnabled() or getattr(self, "_stages", None):
+            return  # já há uma atualização rodando
+        from polinvest.data import freshness
+
         try:
-            last = datetime.fromisoformat(self.settings.last_auto_update)
-        except ValueError:
-            return True
-        return datetime.now(UTC) - last > timedelta(hours=AUTO_UPDATE_HOURS)
-
-    def _base_is_empty(self) -> bool:
-        return not any(st.last_date for st in self.data_page._statuses)
-
-    def _first_run(self, resume: bool = False) -> None:
-        """Primeira execução: base vazia. Carrega em etapas, do mais leve ao mais pesado, e
-        recarrega as telas ao fim de cada uma (o app fica útil em poucos minutos).
-
-        Interrompida (app fechado, queda de rede), retoma na próxima abertura (``resume``): as
-        etapas rodam de novo, mas o que já está na base é pulado (séries continuam da última
-        data; anos do COTAHIST e meses da CVM já importados não são baixados outra vez)."""
-        from polinvest.data.catalog import SERIES
-
-        self._stages: list[tuple[str, list[str]]] = [
-            ("índices, juros, inflação, câmbio e Tesouro", [*SERIES, "TESOURO", "OHLC"]),
-            ("cotações da B3 (ETFs, FIIs, ações; do ano atual para trás)",
-             ["COTAHIST", "PROVENTOS"]),
-            ("fundos de investimento da CVM (cotas desde 2015, cadastro, lâminas)", ["FUNDOS"]),
-        ]  # fmt: skip
-        self.settings.initial_load_pending = True
-        self._stage_failed = False
-        self._save()
-        self.data_page.update_finished.connect(self._next_stage)
-        if resume:
-            self.statusBar().showMessage("Retomando a carga inicial, de onde parou…")
-            self._next_stage("", False)
+            with DataStore(self._db_path, wait_seconds=0) as store:
+                plan = freshness.plan(store)
+        except Exception as exc:  # base ocupada por outro processo etc.: tenta na próxima vez
+            self.statusBar().showMessage(f"Verificação da base adiada: {exc}")
             return
+        if not plan.groups:
+            return
+        self._stages = list(plan.groups)
+        self._incomplete = set(plan.incomplete)
+        if plan.empty:
+            self._welcome_dialog()
+        self.data_page.update_finished.connect(self._next_stage)
+        self._next_stage("", False)
+
+    def _welcome_dialog(self) -> None:
+        from polinvest.data import freshness
+
+        titles = [freshness.LIGHT_TITLE, *(t for t, _ids in freshness.HEAVY_GROUPS)]
         box = QMessageBox(self)
         box.setWindowTitle("Bem-vindo ao Polinvest")
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(
             "<b>Primeira execução: carregando a base de dados histórica.</b><br><br>"
             "O app baixa das fontes públicas (Banco Central, Tesouro, B3, CVM, ANBIMA) e guarda "
-            "tudo no seu computador. É feito em 3 etapas, em segundo plano:<ol>"
-            + "".join(f"<li>{html.escape(t)}</li>" for t, _ids in self._stages)
+            "tudo no seu computador. É feito em etapas, em segundo plano:<ol>"
+            + "".join(f"<li>{html.escape(t)}</li>" for t in titles)
             + "</ol>A 1ª etapa leva poucos minutos; a carga completa, de 20 a 60 minutos, "
-            "conforme a conexão. Pode usar o app enquanto isso; as telas se atualizam ao fim de "
-            "cada etapa. O progresso aparece na barra de baixo e em <b>Status</b>."
+            "conforme a conexão. Pode usar o app enquanto isso: os gráficos buscam na hora o que "
+            "faltar e as telas se atualizam ao fim de cada etapa. Se fechar o app, ele continua "
+            "de onde parou na próxima vez. O progresso aparece na barra de baixo e em "
+            "<b>Status</b>."
         )
         box.setModal(False)
         box.open()
         self._welcome = box
-        self._next_stage("", False)
 
-    def _next_stage(self, _msg: str, failed: bool) -> None:
-        self._stage_failed = getattr(self, "_stage_failed", False) or failed
+    def _next_stage(self, _msg: str, _failed: bool) -> None:
         stages = getattr(self, "_stages", [])
         if not stages:
             with contextlib.suppress(RuntimeError, TypeError):
                 self.data_page.update_finished.disconnect(self._next_stage)
             self.load_banner.hide()
-            # com falha (ex.: sem rede), a carga continua pendente: retoma na próxima abertura
-            self.settings.initial_load_pending = self._stage_failed
-            self.settings.last_auto_update = datetime.now(UTC).isoformat()
-            self._save()
             return
         title, ids = stages[0]
-        self._show_load_banner(3 - len(stages) + 1, title, [i for _t, i in stages])
-        stages.pop(0)
-        n = 3 - len(stages)
-        self.statusBar().showMessage(f"Carga inicial {n}/3: {title}…")
+        self._show_load_banner(title, [i for _t, group in stages for i in group])
         if not self.data_page.start_update(ids):
-            stages.insert(0, (title, ids))  # já havia uma rodando: tenta ao fim dela
+            return  # já havia uma rodando (botão Atualizar): tenta ao fim dela
+        stages.pop(0)
+        self.statusBar().showMessage(f"Atualizando: {title}…")
 
-    def _show_load_banner(self, n: int, title: str, pending: list[list[str]]) -> None:
+    def _show_load_banner(self, title: str, pending: list[str]) -> None:
         """Gráficos buscam sozinhos o que falta; o que vem em arquivos do mercado inteiro
-        (cotações da B3, fundos da CVM) só fica completo ao fim da carga: avisa para esperar."""
-        ids = {i for group in pending for i in group}
+        (cotações da B3, fundos da CVM) e ainda está incompleto só fica pronto ao fim: avisa."""
+        missing: set[str] = getattr(self, "_incomplete", set()) & set(pending)
         waits = []
-        if "COTAHIST" in ids:
+        if "COTAHIST" in missing:
             waits.append("ações, ETFs e FIIs (cotações da B3)")
-        if "FUNDOS" in ids:
+        if "FUNDOS" in missing:
             waits.append("a aba Fundos e os fundos nas carteiras (CVM)")
-        text = f"<b>Carga inicial {n}/3: {html.escape(title)}…</b> "
-        if waits:
-            text += (
-                "Aguarde para usar " + " e ".join(waits) + ": vêm em arquivos do mercado "
-                "inteiro e só ficam completos ao fim da carga (Simulador e Otimizador dependem "
-                "deles). Índices, juros e câmbio os gráficos buscam sozinhos na hora."
-            )
-        self.load_banner.setText(text)
-        self.load_banner.show()
-
-    def _auto_update(self) -> None:
-        if not self.data_page.update_btn.isEnabled():
-            return  # já há uma atualização rodando
-        if self._base_is_empty() or self.settings.initial_load_pending:
-            self._first_run(resume=not self._base_is_empty())
+        if not waits:
+            self.load_banner.hide()  # atualização rotineira: só a barra de baixo
             return
-        self.statusBar().showMessage(
-            "Atualizando a base diária em segundo plano (a primeira vez baixa anos de histórico)…"
+        self.load_banner.setText(
+            f"<b>Carregando a base: {html.escape(title)}…</b> Aguarde para usar "
+            + " e ".join(waits)
+            + ": vêm em arquivos do mercado inteiro e só ficam completos ao fim da carga "
+            "(Simulador e Otimizador dependem deles). Índices, juros e câmbio os gráficos "
+            "buscam sozinhos na hora."
         )
-        self.data_page.start_update()
-        self.settings.last_auto_update = datetime.now(UTC).isoformat()
-        self._save()
+        self.load_banner.show()
 
     def _on_data_changed(self) -> None:
         summary = self.data_page.summary()
