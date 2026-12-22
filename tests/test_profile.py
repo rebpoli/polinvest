@@ -313,8 +313,9 @@ def test_page_opens_and_emits(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> 
     # cone redesenhado ao mudar horizonte
     page.horizon.slider.setValue(3)
     assert got[-1].horizon_years == 3
-    x, _y = page.c_center.getData()
+    x, y = page.vc._b1.center.getData()
     assert x is not None and x[-1] == pytest.approx(3.0)
+    assert y is not None and y[0] == pytest.approx(0.0)  # Perfil: em torno da média (centro 0)
 
     # restaurar de dicionário
     page.set_bands(pf.from_dict(pf.to_dict(pf.default_bands("Conservador"))))

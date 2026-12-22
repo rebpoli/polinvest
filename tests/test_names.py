@@ -36,3 +36,14 @@ def test_pie_html_groups_small_slices(qapp: object) -> None:
     assert out.count("data:image/png;base64,") == 1
     assert "Outros" in out and "70%" in out
     assert pie_html([]) == ""
+
+
+def test_volcharts_windows() -> None:
+    import pandas as pd
+
+    from polinvest.gui.volcharts import windows
+
+    lv = pd.Series([1.0 * 1.01**i for i in range(30)])
+    w = windows(lv, 1, 12)
+    assert w.shape == (13, 30 - 12) and abs(w.iloc[-1, 0] - 1.01**12) < 1e-12
+    assert windows(lv, 3, 12).empty

@@ -48,7 +48,8 @@ from PySide6.QtWidgets import (
 
 from polinvest import fmt
 from polinvest.data.store import DataStore
-from polinvest.gui import icons, plotkit, theme, workers
+from polinvest.gui import icons, plotkit, theme, volcharts, workers
+from polinvest.gui.volcharts import VolCharts, VolTexts
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, ContributionKind, Rebalance, Result
 from polinvest.market.names import fund_nickname
@@ -1062,6 +1063,7 @@ class SimulatorPage(QWidget):
         self.rtabs.addTab(self._build_wealth_tab(), "Patrimônio")
         self.rtabs.addTab(self._build_rolling_tab(), "Janelas móveis")
         self.rtabs.addTab(self._build_crisis_tab(), "Crises")
+        self.rtabs.addTab(self._build_vol_tab(), "Volatilidade")
         self.rtabs.setTabToolTip(1, "A mesma estratégia começando em cada mês do histórico")
         self.rtabs.setTabToolTip(2, "Cada carteira durante crises históricas e depois delas")
         self.rtabs.currentChanged.connect(lambda _i: self._refresh_tab())
@@ -1163,6 +1165,73 @@ class SimulatorPage(QWidget):
             )
         )
         return w
+
+    def _build_vol_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 6, 0, 0)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Carteira"))
+        self.vol_pf = QComboBox()
+        self.vol_pf.currentIndexChanged.connect(lambda _i: self._draw_vol())
+        bar.addWidget(self.vol_pf)
+        bar.addWidget(QLabel("Horizonte"))
+        self.vol_years = QComboBox()
+        for y in ROLLING_YEARS:
+            self.vol_years.addItem(f"{y} anos", y)
+        self.vol_years.setCurrentIndex(1)
+        self.vol_years.currentIndexChanged.connect(lambda _i: self._draw_vol())
+        bar.addWidget(self.vol_years)
+        self.vol_info = QLabel(" ")
+        self.vol_info.setWordWrap(True)
+        self.vol_info.setTextFormat(Qt.TextFormat.RichText)
+        bar.addWidget(self.vol_info, 1)
+        lay.addLayout(bar)
+        self.vol_charts = VolCharts(VolTexts(
+            center="retorno médio da carteira (a.a.)",
+            floor="pior queda no período",
+            paths_top="12 meses reais da carteira",
+            paths_bottom="média real desde cada início (janelas)",
+        ))  # fmt: skip
+        lay.addWidget(self.vol_charts.top, 1)
+        lay.addWidget(self.vol_charts.bottom, 1)
+        lay.addWidget(
+            _muted(
+                "Em cima: o retorno de cada período de 12 meses da carteira, em volta do seu "
+                "retorno médio; faixas de ± 1 e ± 2 volatilidades medidas no período simulado. "
+                "Embaixo: o retorno médio por ano desde o início de cada janela do horizonte "
+                "escolhido — a faixa estreita com o prazo (± volatilidade ÷ √anos). Retornos "
+                "por cota (TWR): aportes e resgates não entram."
+            )
+        )
+        return w
+
+    def _draw_vol(self) -> None:
+        out = self._out
+        letter = self.vol_pf.currentData()
+        if out is None or letter not in out.results:
+            return
+        r = out.results[letter]
+        m = r.metrics
+        mu, sig = float(m.get("twr_pa", m.get("cagr", 0.0))), float(m.get("vol_pa", 0.0))
+        dd = abs(float(m.get("max_dd", 0.0) or 0.0))
+        years = int(self.vol_years.currentData())
+        ppy = out.ppy
+        level = (1.0 + r.twr.fillna(0.0)).cumprod()
+        level = pd.concat([pd.Series([1.0]), level.reset_index(drop=True)], ignore_index=True)
+        paths = volcharts.windows(level, years, ppy)
+        # histórico menor que o horizonte: mostra o período inteiro como uma trajetória só
+        shown = paths if not paths.empty else pd.DataFrame({0: level.to_numpy()})
+        self.vol_charts.show(mu, sig, years, floor=dd, paths=shown, ppy=ppy)
+        hist = len(r.twr) / ppy
+        note = (f"{paths.shape[1]} janelas de {years} anos" if not paths.empty else
+                f"histórico de {fmt.num(hist, 1)} anos (curto para janelas de {years} anos): "
+                "a linha fina é o período inteiro")  # fmt: skip
+        self.vol_info.setText(
+            f"Retorno médio <b>{pct(mu, decimals=1)}</b> a.a. · volatilidade <b>{pct(sig, decimals=1)}</b> → 2 em "
+            f"3 anos entre {pct(mu - sig, decimals=1)} e {pct(mu + sig, decimals=1)} · pior queda "
+            f"−{pct(dd, decimals=0)} · {note}"
+        )
 
     def _build_crisis_tab(self) -> QWidget:
         w = QWidget()
@@ -1562,6 +1631,15 @@ class SimulatorPage(QWidget):
             if p.letter in out.results:
                 self.roll_pf.addItem(p.name, p.letter)
         self.roll_pf.blockSignals(False)
+        prev = self.vol_pf.currentData()
+        self.vol_pf.blockSignals(True)
+        self.vol_pf.clear()
+        for p in out.portfolios:
+            if p.letter in out.results:
+                self.vol_pf.addItem(p.name, p.letter)
+        i = self.vol_pf.findData(prev)
+        self.vol_pf.setCurrentIndex(max(0, i))
+        self.vol_pf.blockSignals(False)
         self._draw_wealth()
         self._fill_table()
         self._refresh_tab()
@@ -1685,6 +1763,8 @@ class SimulatorPage(QWidget):
         i = self.rtabs.currentIndex()
         if i == 1:
             self._refresh_rolling()
+        elif i == 3:
+            self._draw_vol()
         elif i == 2:
             if self.crisis_list.currentRow() < 0 and self.crisis_list.count():
                 self.crisis_list.setCurrentRow(self._default_crisis())  # dispara _refresh_crisis
