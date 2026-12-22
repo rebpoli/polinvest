@@ -35,6 +35,8 @@ jobs:
       - name: Instalar
         run: pip install . "pyinstaller>=6.10"
       - name: Empacotar (PyInstaller)
+        env:
+          QT_QPA_PLATFORM: offscreen # build sem tela: nada pode tentar abrir janela
         run: pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/polinvest.spec
 
       - name: Teste do executável (Windows)

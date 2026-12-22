@@ -9,14 +9,20 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 ROOT = Path(SPECPATH).parent
 WIN = sys.platform == "win32"
 
-hidden = collect_submodules("polinvest") + collect_submodules("pyqtgraph")
+# pyqtgraph: sem os exemplos (abrem janelas ao importar: num build sem tela derrubam o
+# PyInstaller), o OpenGL e o Jupyter, que o app não usa
+_SKIP = (".examples", ".opengl", ".jupyter")
+hidden = collect_submodules("polinvest") + collect_submodules(
+    "pyqtgraph", filter=lambda name: not any(s in name for s in _SKIP)
+)
 datas = collect_data_files("pyqtgraph") + [
     (str(ROOT / "LICENSE"), "."),
     (str(ROOT / "DISCLAIMER.md"), "."),
     (str(ROOT / "README.md"), "."),
 ]
 # o pyqtgraph tenta outros bindings do Qt; só usamos o PySide6
-excludes = ["PyQt5", "PyQt6", "PySide2", "tkinter", "matplotlib", "IPython", "pytest"]
+excludes = ["PyQt5", "PyQt6", "PySide2", "tkinter", "matplotlib", "IPython", "pytest",
+            "pyqtgraph.examples", "pyqtgraph.opengl", "pyqtgraph.jupyter"]
 
 
 def analysis(script):
