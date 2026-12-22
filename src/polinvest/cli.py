@@ -192,8 +192,7 @@ def _cmd_data_regulation_pack(args: argparse.Namespace) -> int:
     with DataStore() as store:
         path, rows = seed.build_regulations(store, Path(args.saida))
     _say(f"{rows} fundos em {path} ({path.stat().st_size / 1e6:.1f} MB)")
-    _say(f"Publicar: anexar à release '{seed.RELEASE_TAG}' (substituindo o anterior), ex.:")
-    _say(f"  gh release upload {seed.RELEASE_TAG} {path} --clobber -R {seed.REPO}")
+    _say(f"Publicar: copiar para {seed.REG_REPO_PATH} no repositório, commit e push")
     return 0
 
 

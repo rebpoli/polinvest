@@ -265,10 +265,14 @@ def install(store: DataStore, say: Say = print, url: str = MANIFEST_URL) -> Mani
 # --- regulamentos (taxas lidas dos documentos da CVM): arquivo à parte -----------------------
 # Ler o regulamento de cada um dos ~18 mil fundos leva umas 12 h (a CVM limita o ritmo): longo
 # demais para o GitHub Actions e para a atualização de cada usuário. O robô roda numa máquina
-# (``polinvest data regulamentos``), o resultado vira um arquivo pequeno (Parquet) publicado na
-# mesma release da base pronta, e cada instalação só o baixa e junta ao que já tem.
+# (``polinvest data regulamentos``), o resultado vira um arquivo pequeno (Parquet, ~0,6 MB) que
+# fica no próprio repositório (``dados/``, atualizado por commit), e cada instalação só o baixa e
+# junta ao que já tem. O trecho do documento (``excerpt``, só para conferência) não vai: é o
+# que faria o arquivo pesar ~5 MB.
 REG_FILE = "regulamentos.parquet"
-REG_URL = MANIFEST_URL.rsplit("/", 1)[0] + "/" + REG_FILE
+REG_REPO_PATH = f"dados/{REG_FILE}"
+REG_URL = f"https://raw.githubusercontent.com/{REPO}/main/{REG_REPO_PATH}"
+REG_SKIP = ("excerpt",)
 
 
 def build_regulations(store: DataStore, out_dir: Path) -> tuple[Path, int]:
@@ -278,7 +282,8 @@ def build_regulations(store: DataStore, out_dir: Path) -> tuple[Path, int]:
     path.unlink(missing_ok=True)
     con = store.con
     con.execute(
-        f"COPY (SELECT * FROM fund_regdoc WHERE checked_at IS NOT NULL ORDER BY fund_id) "
+        f"COPY (SELECT * EXCLUDE ({', '.join(REG_SKIP)}) FROM fund_regdoc "
+        f"WHERE checked_at IS NOT NULL ORDER BY fund_id) "
         f"TO '{_sql_path(path)}' (FORMAT parquet, COMPRESSION zstd)"
     )
     rows = con.execute(f"SELECT count(*) FROM read_parquet('{_sql_path(path)}')").fetchone()
@@ -291,7 +296,9 @@ def merge_regulations(store: DataStore, path: Path) -> int:
     con = store.con
     src = f"read_parquet('{_sql_path(path)}')"
     cols = [r[0] for r in con.execute("DESCRIBE fund_regdoc").fetchall()]
-    sel = ", ".join(f'p."{c}"' for c in cols)
+    have = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+    # coluna que o arquivo não traz (ex.: o trecho do documento): fica vazia
+    sel = ", ".join(f'p."{c}"' if c in have else f'NULL AS "{c}"' for c in cols)
     newer = (
         f"SELECT {sel} FROM {src} p LEFT JOIN fund_regdoc r ON r.fund_id = p.fund_id "
         "WHERE r.fund_id IS NULL OR p.checked_at > r.checked_at"
