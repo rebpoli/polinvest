@@ -536,11 +536,11 @@ class ProfilePage(QWidget):
                                     "Distâncias iguais = variações percentuais iguais "
                                     "(padrão: o patrimônio cresce em juros compostos).",
                                     checked=True)  # fmt: skip
-        self.rel_btn = icons.toggle("Em torno da média", "average", "Desvio em relação à média",
-                                    "Ligado: o eixo mostra quanto o patrimônio se afasta da curva "
-                                    "central (em %), que vira a linha do 0% — fica visível a "
-                                    "oscilação em volta da média e a pior queda aceita (linha "
-                                    "horizontal). Desligado: patrimônio (100 no início).",
+        self.rel_btn = icons.toggle("Volatilidade anual", "average", "Volatilidade anual",
+                                    "Ligado: retorno em 12 meses em volta do retorno esperado — a "
+                                    "faixa escura é ±1 volatilidade (a que você aceita), a clara "
+                                    "±2; linha do 0% (perder dinheiro no ano) e a pior queda "
+                                    "aceita. Desligado: patrimônio acumulado (100 no início).",
                                     checked=True)  # fmt: skip
         self.rel_btn.toggled.connect(self._set_relative)
         bar.addWidget(self.paths_btn)
@@ -555,7 +555,7 @@ class ProfilePage(QWidget):
         self.plot.setLabel("left", "patrimônio (100 no início)")
         self.plot.setMouseEnabled(x=False, y=False)
         self.plot.hideButtons()
-        self.legend = self.plot.addLegend(offset=(10, 10))
+        self.legend = self.plot.addLegend(offset=(10, 4), colCount=3)
         accent = QColor(theme.ACCENT)
         self.spaghetti = pg.PlotDataItem(pen=pg.mkPen(SPAGHETTI, width=1), connect="finite")
         self.spaghetti.setZValue(-5)
@@ -599,19 +599,10 @@ class ProfilePage(QWidget):
         self.plot.addItem(self.loss_curve)
         self.loss_zone.setToolTip("Abaixo de 100: perda (patrimônio menor que o aplicado)")
         self.plot.addItem(self.loss_zone)
-        for alpha, name in ((95, "volatilidade: 8 em 10 casos"), (40, "volatilidade: 19 em 20")):
-            swatch = QColor(accent)
-            swatch.setAlpha(alpha)
-            sample = pg.BarGraphItem(x=[0], height=[1], width=1, brush=swatch, pen=pg.mkPen(None))
-            self.legend.addItem(sample, name)
-        self.legend.addItem(pg.BarGraphItem(x=[0], height=[1], width=1, pen=pg.mkPen(None),
-                                            brush=QColor(200, 60, 60, 90)),
-                            "possíveis perdas (até a pior queda)")  # fmt: skip
-        self.legend.addItem(
-            pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)), "janelas históricas"
-        )
+        self._legend_rel: bool | None = None
         self.legend.setBrush(pg.mkBrush(22, 25, 29, 210))
         right.addWidget(self.plot, 1)
+        right.addWidget(self._build_avg_plot(), 1)
 
         self.readout = QLabel(" ")
         self.readout.setTextFormat(Qt.TextFormat.RichText)
@@ -781,6 +772,18 @@ class ProfilePage(QWidget):
         self._cone = c = pf.cone(b)
         t = c["t"].to_numpy()
         rel = self.rel_btn.isChecked()
+        self._build_legend(rel)
+        paths0 = self._current_paths()
+        self._avg_view(paths0 if self.paths_btn.isChecked() else None)
+        if rel:
+            paths = self._current_paths()
+            show = self.paths_btn.isChecked() and paths is not None and not paths.empty
+            self._vol_view(paths if show else None)
+            self._update_texts(paths if show else None)
+            self._est_timer.start()
+            return
+        self.fill_loss.setVisible(True)
+        self.plot.setLabel("left", "patrimônio (100 no início)")
         center = c["center"].to_numpy(float)
 
         def y(v: np.ndarray) -> np.ndarray:
@@ -848,7 +851,9 @@ class ProfilePage(QWidget):
     def _set_relative(self, on: bool) -> None:
         self.log_btn.setEnabled(not on)
         self.plot.setLogMode(x=False, y=self.log_btn.isChecked() and not on)
-        self.plot.setLabel("left", "desvio da média (%)" if on else "patrimônio (100 no início)")
+        self.plot.setLabel(
+            "left", "retorno em 12 meses (% a.a.)" if on else "patrimônio (100 no início)"
+        )
         self._refresh()
 
     def _current_paths(self) -> pd.DataFrame | None:
@@ -858,6 +863,160 @@ class ProfilePage(QWidget):
         self._request_paths()
         return None
 
+    def _build_avg_plot(self) -> pg.PlotWidget:
+        """Gráfico de baixo: retorno médio por ano até cada horizonte — a faixa estreita com o
+        tempo (± σ/√t): quanto mais longo o prazo, mais perto do esperado fica a média anual."""
+        accent = QColor(theme.ACCENT)
+        p2 = pg.PlotWidget(axisItems={"left": plotkit.PlainAxis("left")})
+        p2.showGrid(x=True, y=True, alpha=0.15)
+        p2.setLabel("bottom", "anos investidos")
+        p2.setLabel("left", "retorno médio (% a.a.)")
+        p2.setMouseEnabled(x=False, y=False)
+        p2.hideButtons()
+        lg = p2.addLegend(offset=(10, 4), colCount=3)
+        lg.setBrush(pg.mkBrush(22, 25, 29, 210))
+        self.a_spaghetti = pg.PlotDataItem(pen=pg.mkPen(SPAGHETTI, width=1), connect="finite")
+        self.a_spaghetti.setZValue(-5)
+        self.a_center = pg.PlotDataItem(pen=pg.mkPen(theme.ACCENT, width=2.4))
+        self.a_in = (pg.PlotDataItem(pen=pg.mkPen(accent, width=1)),
+                     pg.PlotDataItem(pen=pg.mkPen(accent, width=1)))  # fmt: skip
+        self.a_out = (pg.PlotDataItem(pen=pg.mkPen(None)), pg.PlotDataItem(pen=pg.mkPen(None)))
+        dark, light = QColor(accent), QColor(accent)
+        dark.setAlpha(55)
+        light.setAlpha(28)
+        f_out = pg.FillBetweenItem(*self.a_out, brush=light)
+        f_in = pg.FillBetweenItem(*self.a_in, brush=dark)
+        f_out.setZValue(-10)
+        f_in.setZValue(-9)
+        self.a_zero = pg.PlotDataItem(
+            pen=pg.mkPen(QColor(150, 40, 45, 200), width=1, style=Qt.PenStyle.DotLine)
+        )
+        for item in (f_out, f_in, self.a_spaghetti, *self.a_out, *self.a_in, self.a_center,
+                     self.a_zero):  # fmt: skip
+            p2.addItem(item)
+        dark2, light2 = QColor(accent), QColor(accent)
+        dark2.setAlpha(95)
+        light2.setAlpha(40)
+        lg.addItem(self.a_center, "retorno esperado")
+        lg.addItem(pg.BarGraphItem(x=[0], height=[1], width=1, brush=dark2, pen=pg.mkPen(None)),
+                   "± 1 volatilidade ÷ √anos")  # fmt: skip
+        lg.addItem(pg.BarGraphItem(x=[0], height=[1], width=1, brush=light2, pen=pg.mkPen(None)),
+                   "± 2 volatilidades ÷ √anos")  # fmt: skip
+        lg.addItem(self.a_zero, "0%: terminar perdendo")
+        lg.addItem(pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)),
+                   "média real desde o início (janelas)")  # fmt: skip
+        self.avg_plot = p2
+        return p2
+
+    def _avg_view(self, paths: pd.DataFrame | None) -> None:
+        b = self._bands
+        mu = sum(b.potential) / 2 * 100
+        sig = b.vol[1] * 100
+        n = max(1, b.horizon_years)
+        t = np.linspace(1.0, float(n), max(2, 12 * (n - 1) + 1))  # a partir de 1 ano
+        sd = sig / np.sqrt(t)
+        self.a_center.setData(t, np.full(len(t), mu))
+        self.a_in[0].setData(t, mu - sd)
+        self.a_in[1].setData(t, mu + sd)
+        self.a_out[0].setData(t, mu - 2 * sd)
+        self.a_out[1].setData(t, mu + 2 * sd)
+        self.a_zero.setData(t, np.zeros(len(t)))
+        ymax, ymin = mu + 2.2 * sig, min(mu - 2.2 * sig, 0.0)
+        if paths is not None and not paths.empty and len(paths) > 12:
+            v = paths.to_numpy(dtype=float)
+            m = np.arange(12, v.shape[0])
+            yrs = m / 12.0
+            avg = ((v[12:] / v[0:1]) ** (1.0 / yrs[:, None]) - 1.0) * 100.0
+            xs = np.concatenate([np.append(yrs, np.nan) for _ in range(avg.shape[1])])
+            ys = np.concatenate([np.append(avg[:, j], np.nan) for j in range(avg.shape[1])])
+            alpha = int(np.clip(2400 / max(1, avg.shape[1]), 22, 110))
+            self.a_spaghetti.setPen(pg.mkPen((*SPAGHETTI[:3], alpha), width=1))
+            self.a_spaghetti.setData(xs, ys)
+            ymax = max(ymax, float(np.nanpercentile(avg, 99.5)))
+            ymin = min(ymin, float(np.nanpercentile(avg, 0.5)))
+        else:
+            self.a_spaghetti.setData([], [])
+        self.avg_plot.setXRange(0, float(n), padding=0.01)
+        self.avg_plot.setYRange(ymin, ymax + 0.3 * (ymax - ymin), padding=0.03)
+
+    def _build_legend(self, rel: bool) -> None:
+        if self._legend_rel == rel:
+            return
+        self._legend_rel = rel
+        lg = self.legend
+        lg.clear()
+        accent = QColor(theme.ACCENT)
+
+        def swatch(color: QColor) -> pg.BarGraphItem:
+            return pg.BarGraphItem(x=[0], height=[1], width=1, brush=color, pen=pg.mkPen(None))
+
+        dark, light = QColor(accent), QColor(accent)
+        dark.setAlpha(95)
+        light.setAlpha(40)
+        if rel:
+            lg.addItem(self.c_center, "retorno esperado (a.a.)")
+            lg.addItem(swatch(dark), "± 1 volatilidade: 2 em 3 anos")
+            lg.addItem(swatch(light), "± 2 volatilidades: 19 em 20 anos")
+            lg.addItem(self.c_floor, "pior queda aceita")
+            lg.addItem(self.loss_curve, "0%: perder dinheiro no ano")
+            lg.addItem(pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)),
+                       "12 meses reais (janelas históricas)")  # fmt: skip
+        else:
+            lg.addItem(self.c_center, "retorno esperado (máximo nos limites)")
+            lg.addItem(swatch(dark), "volatilidade: 8 em 10 casos")
+            lg.addItem(swatch(light), "volatilidade: 19 em 20")
+            lg.addItem(self.c_floor, "piso da pior queda aceita")
+            lg.addItem(swatch(QColor(200, 60, 60, 90)), "possíveis perdas (até a pior queda)")
+            lg.addItem(pg.PlotDataItem(pen=pg.mkPen((201, 209, 217, 160), width=1)),
+                       "janelas históricas")  # fmt: skip
+
+    def _vol_readout(self) -> str:
+        b = self._bands
+        mu, sig = sum(b.potential) / 2, b.vol[1]
+        base = "real" if b.real else "nominal"
+        return (
+            f"Em 12 meses: esperado <b>{pct(mu, 1)}</b>; volatilidade <b>{pct(sig, 1)}</b> → "
+            f"2 em 3 anos entre {pct(mu - sig, 1)} e {pct(mu + sig, 1)}; 19 em 20 entre "
+            f"{pct(mu - 2 * sig, 1)} e {pct(mu + 2 * sig, 1)} · pior queda aceita "
+            f"−{pct(b.max_dd, 0)} <span style='color:{theme.MUTED}'>({b.currency}, {base})</span>"
+        )
+
+    def _vol_view(self, paths: pd.DataFrame | None) -> None:
+        """Modo "volatilidade anual": retorno em 12 meses em volta do esperado (± σ, ± 2σ)."""
+        b = self._bands
+        mu = sum(b.potential) / 2 * 100
+        sig = b.vol[1] * 100
+        n = b.horizon_years
+        t = np.array([0.0, float(n)])
+        one = np.ones(2)
+        self.c_center.setData(t, mu * one)
+        self.c_in_lo.setData(t, (mu - sig) * one)
+        self.c_in_hi.setData(t, (mu + sig) * one)
+        self.c_out_lo.setData(t, (mu - 2 * sig) * one)
+        self.c_out_hi.setData(t, (mu + 2 * sig) * one)
+        self.c_floor.setData(t, -b.max_dd * 100 * one)
+        self.loss_curve.setData(t, 0 * one)
+        self.loss_curve.setVisible(True)
+        self.loss_zone.setVisible(False)
+        self.fill_loss.setVisible(False)
+        ymax, ymin = mu + 2.3 * sig, min(mu - 2.3 * sig, -b.max_dd * 100, 0.0)
+        if paths is not None and not paths.empty and len(paths) > 12:
+            v = paths.to_numpy(dtype=float)
+            r12 = (v[12:] / v[:-12] - 1.0) * 100.0
+            tt = np.arange(12, v.shape[0], dtype=float) / 12.0
+            xs = np.concatenate([np.append(tt, np.nan) for _ in range(r12.shape[1])])
+            ys = np.concatenate([np.append(r12[:, j], np.nan) for j in range(r12.shape[1])])
+            alpha = int(np.clip(2400 / max(1, r12.shape[1]), 22, 110))
+            self.spaghetti.setPen(pg.mkPen((*SPAGHETTI[:3], alpha), width=1))
+            self.spaghetti.setData(xs, ys)
+            ymax = max(ymax, float(np.nanpercentile(r12, 99.5)))
+            ymin = min(ymin, float(np.nanpercentile(r12, 0.5)))
+        else:
+            self.spaghetti.setData([], [])
+        self.plot.setXRange(0, float(n), padding=0.01)
+        self.plot.setYRange(ymin, ymax + 0.3 * (ymax - ymin), padding=0.03)  # espaço da legenda
+        self.plot.setLabel("left", "retorno em 12 meses (% a.a.)")
+
     def _update_texts(self, paths: pd.DataFrame | None) -> None:
         b = self._bands
         base = "real (acima da inflação)" if b.real else "nominal"
@@ -866,14 +1025,17 @@ class ProfilePage(QWidget):
         c = self._cone
         end = c.iloc[-1]
         n = b.horizon_years
-        self.readout.setText(
-            f"Em {n} {'ano' if n == 1 else 'anos'}, R$ 100 viram "
-            f"<b>{fmt.num(end['center'], 0)}</b> no centro; faixa de 80%: "
-            f"{fmt.num(end['in_lo'], 0)} a {fmt.num(end['in_hi'], 0)}; faixa de 95%: "
-            f"{fmt.num(end['out_lo'], 0)} a {fmt.num(end['out_hi'], 0)} "
-            f"<span style='color:{theme.MUTED}'>({b.currency}, {base}; μ = {pct(mu, 2)} a.a., "
-            f"σ = {pct(sigma)} a.a.)</span>"
-        )
+        if self.rel_btn.isChecked():
+            self.readout.setText(self._vol_readout())
+        else:
+            self.readout.setText(
+                f"Em {n} {'ano' if n == 1 else 'anos'}, R$ 100 viram "
+                f"<b>{fmt.num(end['center'], 0)}</b> no centro; faixa de 80%: "
+                f"{fmt.num(end['in_lo'], 0)} a {fmt.num(end['in_hi'], 0)}; faixa de 95%: "
+                f"{fmt.num(end['out_lo'], 0)} a {fmt.num(end['out_hi'], 0)} "
+                f"<span style='color:{theme.MUTED}'>({b.currency}, {base}; μ = {pct(mu, 2)} a.a., "
+                f"σ = {pct(sigma)} a.a.)</span>"
+            )
         cal = self._calib.get(self._basis())
         data = cal.labels.get(self._label) if cal else None
         ref = pf.describe_portfolio(pf.REFERENCE_PORTFOLIOS[self._label])
@@ -917,6 +1079,18 @@ class ProfilePage(QWidget):
         self.warning.setText(f"⚠ {msg}" if msg else "")
 
         self._update_calib_note(cal)
+        if self.rel_btn.isChecked():
+            self.explain.setText(
+                "<b>Em cima</b>: o retorno de cada período de 12 meses. A linha central é o "
+                "<b>maior retorno esperado</b> que o histórico permitiu dentro dos seus limites; a "
+                "faixa escura é ± a <b>volatilidade</b> que você aceita (2 em cada 3 anos caem "
+                "nela) e a clara, ± 2 volatilidades (19 em 20). <b>Embaixo</b>: o retorno "
+                "<b>médio por ano</b> desde o início — a faixa estreita com o tempo (± "
+                "volatilidade ÷ √anos): num prazo longo os anos ruins e bons se compensam. "
+                "Linhas finas: a carteira-modelo em janelas reais da história. É um modelo, não "
+                "previsão nem promessa; antes do IR, sem custos."
+            )
+            return
         self.explain.setText(
             "A curva central é o <b>maior retorno esperado</b> que o histórico permitiu dentro dos "
             "seus limites; em volta dela, a <b>volatilidade</b> que você aceita (faixas onde o "
@@ -972,16 +1146,7 @@ class ProfilePage(QWidget):
         i = int(np.clip(np.searchsorted(c["t"].to_numpy(), t), 0, len(c) - 1))
         r = c.iloc[i]
         if self.rel_btn.isChecked():
-            m = float(r["center"])
-
-            def d(v: float) -> str:
-                return f"{fmt.num((v / m - 1) * 100, 0)}%"
-
-            self.readout.setText(
-                f"<b>{fmt.num(r['t'], 1)} anos</b>: média {fmt.num(m, 0)} · 80% dos casos de "
-                f"{d(r['in_lo'])} a +{d(r['in_hi'])} · 95%: {d(r['out_lo'])} a "
-                f"+{d(r['out_hi'])} da média · pior queda aceita {d(r['dd_floor'])}"
-            )
+            self.readout.setText(self._vol_readout())
             return
         self.readout.setText(
             f"<b>{fmt.num(r['t'], 1)} anos</b>: centro {fmt.num(r['center'], 0)} · 80%: "
