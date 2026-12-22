@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QScrollArea,
     QSplitter,
     QTabWidget,
     QToolButton,
@@ -522,16 +521,12 @@ class ChartWorkspace(QWidget):
         cv.setContentsMargins(8, 6, 8, 6)
         # itens no gráfico + limpar
         chips_row = QHBoxLayout()
-        self.chips_area = QScrollArea()
-        self.chips_area.setWidgetResizable(True)
-        self.chips_area.setFixedHeight(38)
-        self.chips_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.chips_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        holder = QWidget()
-        self.chips_lay = QHBoxLayout(holder)
+        # séries no gráfico: quebram em mais linhas quando não cabem (sem rolagem horizontal)
+        self.chips_area = QWidget()
+        self.chips_area.setObjectName("chipsArea")
+        self.chips_area.setStyleSheet("QWidget#chipsArea { border: none; background: transparent; }")
+        self.chips_lay = FlowLayout(self.chips_area, spacing=6)
         self.chips_lay.setContentsMargins(0, 2, 0, 2)
-        self.chips_lay.addStretch(1)
-        self.chips_area.setWidget(holder)
         self.empty_hint = QLabel(
             "Use o + nas abas à esquerda (ou no painel Mercado hoje) para adicionar ativos."
         )
@@ -691,10 +686,12 @@ class ChartWorkspace(QWidget):
         self.redraw()
 
     def _refresh_chips(self) -> None:
-        while self.chips_lay.count() > 1:
+        while self.chips_lay.count() > 0:
             taken = self.chips_lay.takeAt(0)
             w = taken.widget() if taken is not None else None
             if w is not None:
+                w.hide()  # fora do layout ficaria visível (640×480) até ser apagado
+                w.setParent(None)
                 w.deleteLater()
         for key in self.keys:
             label = self.items[key].label if key in self.items else label_of(key)
@@ -702,7 +699,7 @@ class ChartWorkspace(QWidget):
             chip.removed.connect(self.remove_key)
             chip.clicked.connect(self._focus)
             chip.detail.connect(self.configure_curve)
-            self.chips_lay.insertWidget(self.chips_lay.count() - 1, chip)
+            self.chips_lay.addWidget(chip)
         self.empty_hint.setVisible(not self.keys)
         self.browser.set_active(set(self.keys), self.colors)
         self.keys_changed.emit(set(self.keys))

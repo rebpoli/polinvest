@@ -33,7 +33,7 @@ from polinvest.gui.info_dock import InfoDock
 from polinvest.gui.market_panel import Fetcher, MarketPanel, default_fetcher
 from polinvest.gui.optimizer_page import OptimizerPage
 from polinvest.gui.overview import OverviewPage
-from polinvest.gui.pages import PAGES, InfoPage
+from polinvest.gui.pages import PAGES
 from polinvest.gui.portfolios_page import PortfoliosPage
 from polinvest.gui.profile_page import ProfilePage
 from polinvest.gui.simulator import SimulatorPage
@@ -64,7 +64,7 @@ class TipFilter(QObject):
         return super().eventFilter(watched, event)
 
 
-_GROUP_ENDS = {"synthetic", "optimizer"}  # separador na barra depois destas sessões
+_GROUP_ENDS = {"funds", "optimizer"}  # separador na barra depois destas sessões
 
 
 class MainWindow(QMainWindow):
@@ -139,7 +139,6 @@ class MainWindow(QMainWindow):
             ("overview", "Overview", self.overview),
             ("chart", "Gráfico", self.workspace),
             ("funds", "Fundos", self.funds),
-            ("synthetic", pages["synthetic"].nav, InfoPage(pages["synthetic"])),
             # montar a carteira
             ("profile", pages["profile"].nav, self.profile),
             ("portfolios", "Carteiras", self.portfolios),
@@ -411,6 +410,8 @@ class MainWindow(QMainWindow):
 
     def set_session(self, key: str) -> None:
         key = "status" if key == "data" else key  # nome antigo
+        if key not in self.session_actions:  # sessão que saiu (ex.: Sintéticos e futuros)
+            key = "overview"
         idx = next(i for i, (k, _l, _w) in enumerate(self.sessions) if k == key)
         self.stack.setCurrentIndex(idx)
         self.session_actions[key].setChecked(True)

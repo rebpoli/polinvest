@@ -44,7 +44,7 @@ from polinvest.market.overview import (
 
 def heat_color(r: float | None, scale: float) -> QColor:
     """Verde/vermelho com intensidade proporcional ao retorno (saturando em ``scale``)."""
-    if r is None or not math.isfinite(r):
+    if r is None or not math.isfinite(r) or abs(r) < 5e-5:  # aparece como 0,00%: neutro
         return QColor("#22272e")
     t = max(-1.0, min(1.0, r / scale))
     base = QColor(theme.UP if t >= 0 else theme.DOWN)
@@ -93,7 +93,7 @@ class Tile(QFrame):
         ytd = QLabel(f"ano {pct(row.returns.get('No ano'))}")
         ytd.setObjectName("muted")
         spark = Sparkline()
-        spark.set_values([float(v) for v in row.spark.to_numpy()])
+        spark.set_values([float(v) for v in row.spark.to_numpy()], border)  # cor do dia
         lay.addWidget(name, 0, 0, 1, 2)
         lay.addWidget(value, 1, 0)
         lay.addWidget(change, 1, 1, Qt.AlignmentFlag.AlignRight)

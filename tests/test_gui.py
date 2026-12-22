@@ -41,7 +41,7 @@ def test_sessions_in_top_bar(qtbot: QtBot) -> None:
     w = make(qtbot)
     assert w.session == "chart"  # sessão padrão
     assert [k for k, _l, _w in w.sessions] == [
-        "overview", "chart", "funds", "synthetic",
+        "overview", "chart", "funds",
         "profile", "portfolios", "simulator", "optimizer",
         "status",
     ]  # fmt: skip
@@ -270,3 +270,10 @@ def test_background_jobs_keep_garbage_collection_in_gui_thread(qtbot: QtBot) -> 
     assert blocker.args == [42]
     assert not gc.isenabled()
     assert workers._collector is not None and workers._collector.timer.isActive()
+
+
+def test_removed_session_falls_back_to_overview(qtbot: QtBot) -> None:
+    w = MainWindow(Settings(), persist=False, auto_refresh=False, fetcher=lambda k, y: [])
+    qtbot.addWidget(w)
+    w.set_session("synthetic")
+    assert w.stack.currentWidget() is w.overview

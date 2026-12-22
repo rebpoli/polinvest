@@ -10,15 +10,18 @@ from polinvest.gui import theme
 
 
 class Sparkline(QWidget):
-    """Mini-gráfico de linha. Verde se o último valor ≥ primeiro, vermelho caso contrário."""
+    """Mini-gráfico de linha, na cor dada (a do dia, no card) ou, sem cor, verde se o último
+    valor ≥ o primeiro e vermelho caso contrário."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._values: tuple[float, ...] = ()
+        self._color: str | None = None
         self.setMinimumSize(QSize(70, 22))
 
-    def set_values(self, values: Sequence[float]) -> None:
+    def set_values(self, values: Sequence[float], color: str | None = None) -> None:
         self._values = tuple(values)
+        self._color = color
         self.update()
 
     def values(self) -> tuple[float, ...]:
@@ -37,7 +40,7 @@ class Sparkline(QWidget):
                 for i, v in enumerate(self._values)
             ]
         )
-        color = theme.UP if self._values[-1] >= self._values[0] else theme.DOWN
+        color = self._color or (theme.UP if self._values[-1] >= self._values[0] else theme.DOWN)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor(color), 1.4, Qt.PenStyle.SolidLine))

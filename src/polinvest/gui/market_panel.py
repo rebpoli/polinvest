@@ -195,7 +195,7 @@ class QuoteRow(QFrame):
             detail += "\nCotação com mais de 30 min (mercado fechado ou dado atrasado)."
         self._set_state(f"cotação de {when}{' · atrasado' if stale else ''}",
                         "⏱" if stale else "", detail)  # fmt: skip
-        self.spark.set_values(q.history[-30:])
+        self.spark.set_values(q.history[-30:], color)  # mesma cor da variação do dia
         self.last_ok = q
 
 
