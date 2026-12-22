@@ -406,7 +406,7 @@ class ProfilePage(QWidget):
         root.setSpacing(14)
 
         left = QWidget()
-        left.setMinimumWidth(380)
+        left.setMinimumWidth(320)
         left.setMaximumWidth(440)
         col = QVBoxLayout(left)
         col.setContentsMargins(0, 0, 8, 0)
@@ -516,7 +516,7 @@ class ProfilePage(QWidget):
         scroll.setWidget(left)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(400)
+        scroll.setMinimumWidth(340)
         scroll.setMaximumWidth(460)
         root.addWidget(scroll)
 

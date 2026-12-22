@@ -378,7 +378,7 @@ class OptimizerPage(QWidget):
 
     def _build_left(self) -> QWidget:
         left = QFrame()
-        left.setFixedWidth(330)
+        left.setFixedWidth(300)
         lay = QVBoxLayout(left)
         lay.setContentsMargins(0, 0, 8, 0)
         title = QLabel("Otimizador")
@@ -646,7 +646,7 @@ class OptimizerPage(QWidget):
         self.heat.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.heat.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.heat.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.heat.setFixedWidth(330)
+        self.heat.setFixedWidth(270)
         heat_box.addWidget(self.heat, 1)
         lay.addLayout(heat_box)
         # dispersão vol × potencial

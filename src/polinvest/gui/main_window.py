@@ -152,6 +152,7 @@ class MainWindow(QMainWindow):
         wide = (self.portfolios, self.simulator, self.profile, self.optimizer)
         for _key, _label, widget in self.sessions:
             # telas largas rolam na horizontal em vez de alargar a janela (painéis laterais abertos)
+            _relax_widths(widget)  # nenhuma sessão deve alargar a janela além da tela
             self.stack.addWidget(_scrolling(widget) if widget in wide else widget)
         # a largura mínima vale só para a sessão visível (senão a mais larga trava a janela toda)
         self.stack.currentChanged.connect(self._fit_stack)
@@ -636,6 +637,19 @@ class MainWindow(QMainWindow):
         )
         self.simulator.show_portfolio(p.id)
         self.set_session("simulator")
+
+
+def _relax_widths(page: QWidget) -> None:
+    """Tira as larguras mínimas "acidentais" que empurram a janela para fora da tela: textos
+    longos passam a quebrar linha e caixas de seleção não exigem caber o item mais longo (a
+    lista aberta mostra tudo)."""
+    for label in page.findChildren(QLabel):
+        if not label.wordWrap() and len(label.text()) > 40:
+            label.setWordWrap(True)
+    for combo in page.findChildren(QComboBox):
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(8)
+        combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 24)
 
 
 def _scrolling(page: QWidget) -> QScrollArea:

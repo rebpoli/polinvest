@@ -55,6 +55,7 @@ from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, theme, workers
 from polinvest.gui.asset_picker import AssetPicker
+from polinvest.gui.flow import FlowLayout
 from polinvest.gui.overview import heat_color, squarify
 from polinvest.market.catalog import KIND_TIPS, KINDS, CatalogItem, build_catalog
 from polinvest.market.portfolios import Holding, PortfolioLibrary, SavedPortfolio, Universe
@@ -104,7 +105,7 @@ class AssetMosaic(QWidget):
         self._titles: list[tuple[str, QRectF]] = []
         self._hover: str | None = None
         self.setMouseTracking(True)
-        self.setMinimumSize(QSize(360, 300))
+        self.setMinimumSize(QSize(260, 300))
 
     # dados ----------------------------------------------------------------------------------
     def set_items(self, items: list[CatalogItem]) -> None:
@@ -362,7 +363,7 @@ class PortfoliosPage(QWidget):
         self.editors = QStackedWidget()
         self.editors.addWidget(self._build_universe_editor())
         self.editors.addWidget(self._build_editor())
-        self.editors.setMinimumWidth(380)
+        self.editors.setMinimumWidth(300)
         split.addWidget(self.editors)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
@@ -470,8 +471,9 @@ class PortfoliosPage(QWidget):
         self.mode_label.setTextFormat(Qt.TextFormat.RichText)
         self.mode_label.setWordWrap(True)
         lay.addWidget(self.mode_label)
-        chips = QHBoxLayout()
-        chips.setSpacing(4)
+        chips_box = QWidget()
+        chips = FlowLayout(chips_box, spacing=4)  # quebra em duas linhas quando falta largura
+        chips.setContentsMargins(0, 0, 0, 0)
         self.only_universe = QPushButton("Só o universo")
         self.only_universe.setCheckable(True)
         self.only_universe.setChecked(True)
@@ -501,8 +503,7 @@ class PortfoliosPage(QWidget):
             b.clicked.connect(self._chip_clicked)
             self.chips[kind] = b
             chips.addWidget(b)
-        chips.addStretch(1)
-        lay.addLayout(chips)
+        lay.addWidget(chips_box)
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("Filtrar o mosaico: código, nome, classe…")
         self.filter_edit.setClearButtonEnabled(True)
