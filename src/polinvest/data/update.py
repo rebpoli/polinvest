@@ -194,8 +194,9 @@ def update_funds(
     n = store.compute_fund_stats()
     say("Fundos: análise de estilo e índice de comparação…")
     store.compute_fund_style()
-    # 6) regulamentos e anexos na CVM (taxas): aos poucos, com limite de tempo por atualização
-    update_fund_regulations(store, say, budget_s=REG_BUDGET_S)
+    # 6) taxas lidas dos regulamentos: o arquivo publicado (o robô roda à parte, ~12 h); a
+    # atualização não consulta a CVM fundo a fundo; isso só na tela Fundos, sob demanda
+    update_regulation_pack(store, dl, say)
     say("Fundos: taxa total (própria + fundos investidos)…")
     store.compute_fee_total()
     say("Fundos: classificação efetiva (tipo, risco, liquidez) e estrelas…")
@@ -408,6 +409,22 @@ def _fmt_eta(minutes: float) -> str:
     if minutes < 48 * 60:
         return f"{minutes / 60:.0f} h"
     return f"{minutes / 1440:.0f} dias"
+
+
+def update_regulation_pack(store: DataStore, dl: Downloader, say: Callable[[str], None]) -> int:
+    """Baixa o arquivo de regulamentos publicado (alguns MB) e junta o que for novo."""
+    from polinvest.data import seed
+
+    say("Fundos: taxas dos regulamentos (arquivo publicado)…")
+    try:
+        with store.released():
+            raw = dl.get("github", seed.REG_URL, name=seed.REG_FILE)
+    except Exception as exc:  # sem rede ou ainda não publicado: fica o que já está na base
+        say(f"Fundos: arquivo de regulamentos indisponível ({exc}); mantidas as taxas da base")
+        return 0
+    n = seed.merge_regulations(store, raw.path)
+    say(f"Fundos: regulamentos: {n} fundos novos ou atualizados")
+    return n
 
 
 def update_fund_regulations(

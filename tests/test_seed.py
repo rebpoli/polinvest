@@ -96,3 +96,22 @@ def test_download_resumes_after_dropped_connection(
     path = seed.download(m, tmp_path / "dl" / m.file, lambda _m: None, "https://x", client)
     assert path.read_bytes() == body
     assert ranges[0] == "" and ranges[1] == f"bytes={len(body) // 2}-"
+
+
+def test_regulation_pack_merge_keeps_newest_reading(tmp_path: Path) -> None:
+    """Arquivo de regulamentos: entra o que falta e o mais novo; leitura local mais nova fica."""
+    fee = {"status": "ok", "adm": 1.0}
+    with DataStore(tmp_path / "robo.duckdb") as robo:
+        robo.save_regdoc("111", True, [("anexo", "a.pdf", "2026-01-01")], fee)
+        robo.save_regdoc("222", True, [("anexo", "b.pdf", "2026-01-01")], fee)
+        path, rows = seed.build_regulations(robo, tmp_path / "out")
+    assert rows == 2 and path.stat().st_size < 50_000
+    with DataStore(tmp_path / "user.duckdb") as user:
+        user.save_regdoc(
+            "222", True, [("anexo", "novo.pdf", "2026-06-01")], {"status": "ok", "adm": 0.5}
+        )
+        user.con.execute("UPDATE fund_regdoc SET checked_at = now() + INTERVAL 1 DAY")
+        assert seed.merge_regulations(user, path) == 1  # só o 111; o 222 local é mais novo
+        got = dict(user.con.execute("SELECT fund_id, adm FROM fund_regdoc").fetchall())
+        assert got == {"111": 1.0, "222": 0.5}
+        assert seed.merge_regulations(user, path) == 0

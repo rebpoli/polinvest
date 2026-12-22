@@ -184,6 +184,19 @@ def _cmd_data_seed_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_data_regulation_pack(args: argparse.Namespace) -> int:
+    """Grava os regulamentos lidos num arquivo pequeno, para publicar junto da base pronta."""
+    from polinvest.data import seed
+    from polinvest.data.store import DataStore
+
+    with DataStore() as store:
+        path, rows = seed.build_regulations(store, Path(args.saida))
+    _say(f"{rows} fundos em {path} ({path.stat().st_size / 1e6:.1f} MB)")
+    _say(f"Publicar: anexar à release '{seed.RELEASE_TAG}' (substituindo o anterior), ex.:")
+    _say(f"  gh release upload {seed.RELEASE_TAG} {path} --clobber -R {seed.REPO}")
+    return 0
+
+
 def _cmd_data_check_b3(args: argparse.Namespace) -> int:
     from polinvest.data.b3_quality import JUMP, suspicious_jumps
     from polinvest.data.store import DataStore
@@ -331,6 +344,12 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--arquivos-agora", action="store_true",
                     help="apaga já todos os arquivos baixados (todos podem ser baixados de novo)")  # fmt: skip
     cl.set_defaults(func=_cmd_data_clean)
+    rp = dsub.add_parser(
+        "regulamentos-pacote",
+        help="grava as taxas lidas dos regulamentos num arquivo pequeno, para publicar no GitHub",
+    )
+    rp.add_argument("--saida", required=True, metavar="PASTA", help="pasta de saída")
+    rp.set_defaults(func=_cmd_data_regulation_pack)
     sb = dsub.add_parser(
         "base-construir",
         help="monta a base pronta (arquivo comprimido + manifest.json) para publicar no GitHub",

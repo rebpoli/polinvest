@@ -31,6 +31,14 @@ def yahoo_off_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_auto_regulation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tela Fundos busca na CVM o regulamento do fundo aberto: nos testes, nunca."""
+    from polinvest.gui import funds
+
+    monkeypatch.setattr(funds, "AUTO_REGULATION", False)
+
+
+@pytest.fixture(autouse=True)
 def no_prebuilt_base_download(monkeypatch: pytest.MonkeyPatch) -> None:
     """A base pronta vem do GitHub: nos testes, "indisponível" (quem precisa passa a sua)."""
     from polinvest.gui import main_window

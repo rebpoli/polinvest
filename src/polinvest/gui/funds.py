@@ -21,6 +21,7 @@ from PySide6.QtCore import (
     QPersistentModelIndex,
     QPoint,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter
@@ -73,6 +74,9 @@ from polinvest.market.items import FUND_PREFIX
 REG_LABEL = "Baixar regulamentos"
 REG_WARN = 200  # acima disso, pede confirmação (demora: a CVM limita o ritmo)
 REG_PER_MIN = 25  # ritmo médio medido do robô
+# fundo aberto (linha atual) por este tempo e sem regulamento lido: consulta a CVM só para ele
+AUTO_REG_MS = 1500
+AUTO_REGULATION = True  # os testes desligam (não vão à CVM)
 
 CREDIT_HINT = {
     "Soberano": "Renda fixa quase toda em títulos públicos e compromissadas lastreadas neles.",
@@ -926,6 +930,12 @@ class FundsPage(QWidget):
         self.reg_btn.clicked.connect(self.toggle_regulations)
         self._reg_stop = False
         self._reg_running = False
+        self._reg_asked: set[str] = set()  # já consultados sob demanda nesta sessão
+        self._reg_timer = QTimer(self)
+        self._reg_timer.setSingleShot(True)
+        self._reg_timer.setInterval(AUTO_REG_MS)
+        self._reg_timer.timeout.connect(self._auto_regulation)
+        self._reg_focus = ""
         head.addWidget(self.reg_btn)
         lay.addLayout(head)
 
@@ -1397,6 +1407,32 @@ class FundsPage(QWidget):
         fid = self._fund_at(current)
         if fid:
             self.focused.emit(FUND_PREFIX + fid)
+            self._reg_focus = fid
+            self._reg_timer.start()  # espera parar num fundo (setas passam rápido por vários)
+
+    def _auto_regulation(self) -> None:
+        """Fundo aberto sem regulamento lido (ou lido há mais de 120 dias): consulta a CVM só
+        para ele. É assim que os fundos são atualizados fora do arquivo publicado: sob demanda."""
+        fid = self._reg_focus
+        if not AUTO_REGULATION or not fid or fid in self._reg_asked or self._reg_running:
+            return
+        self._reg_asked.add(fid)
+        db_path = self._db_path
+
+        def task(_p: Callable[[str], None]) -> str:
+            from polinvest.data.update import fetch_fund_regulation
+
+            with DataStore(db_path) as store:
+                if not store.regdoc_candidates(1, only=[fid]):
+                    return ""  # já lido e recente
+                status = fetch_fund_regulation(store, fid)
+                store.compute_fee_total()
+                store.rate_funds()
+            return status
+
+        job = workers.Job(task, "buscando o regulamento do fundo na CVM")
+        job.signals.done.connect(lambda st: self._auto_regulation_done(fid, str(st)))
+        workers.start(job)
 
     def _clicked(self, index: QModelIndex) -> None:
         fid = self._fund_at(index)
@@ -1489,6 +1525,10 @@ class FundsPage(QWidget):
             lambda m: self.status.setText(f"Falha ao buscar regulamento: {m}")
         )
         workers.start(job)
+
+    def _auto_regulation_done(self, fund_id: str, status: str) -> None:
+        if status:  # vazio: já estava lido e recente, nada a avisar
+            self._regulation_done(fund_id, status)
 
     def _regulation_done(self, fund_id: str, status: str) -> None:
         msg = {"ok": "taxas lidas", "parcial": "só o teto das taxas foi lido",

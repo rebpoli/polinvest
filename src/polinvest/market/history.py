@@ -30,7 +30,7 @@ REFRESH_OVERLAP_DAYS = 7
 class HistorySpec:
     key: str
     label: str
-    provider: str  # yahoo | bitstamp | local (série da base local)
+    provider: str  # yahoo | bitstamp | local (série da base local) | cross (par × câmbio)
     symbol: str
     currency: str  # BRL | USD | % | -
     ohlc: bool  # se a fonte tem abertura/máxima/mínima (candles)
@@ -61,7 +61,10 @@ _SPECIAL: list[HistorySpec] = [
     HistorySpec("USDBRL", "Dólar PTAX (BRL por USD)", "local", "PTAX_USD", "BRL", False,
                 "PTAX oficial do Banco Central; antes de 07/1994 em moedas antigas"),
     HistorySpec("EURBRL", "Euro (EUR/BRL)", "yahoo", "EURBRL=X", "BRL", True),
-    HistorySpec("BTCBRL", "Bitcoin (BRL)", "yahoo", "BTC-BRL", "BRL", True),
+    # o Yahoo não tem o histórico diário do BTC-BRL (404): BTCUSD da Bitstamp × PTAX
+    HistorySpec("BTCBRL", "Bitcoin (BRL)", "cross", "BTCUSD*PTAX_USD", "BRL", True,
+                "calculado: BTCUSD (Bitstamp) × dólar PTAX do dia (fim de semana e feriado: "
+                "última PTAX)"),
     HistorySpec("CDI", "CDI acumulado (índice)", "local", "CDI", "BRL", False),
     HistorySpec("SELIC", "Selic meta (% a.a.)", "local", "SELIC_META", "%", False),
     HistorySpec("IPCA12", "IPCA 12 meses (%)", "local", "IPCA", "%", False),
@@ -386,6 +389,9 @@ def _load_history(
             return hist
         if spec.provider == "b3":
             raise MissingSeries(key)  # ticker da B3 ainda sem cotações na base (COTAHIST)
+    if spec.provider == "cross":
+        return _cross(spec, store, enable_yahoo=enable_yahoo, refresh=refresh,
+                      downloader=downloader)  # fmt: skip
     if spec.provider == "yahoo" and not enable_yahoo:
         if spec.fallback_local:
             local = replace(spec, provider="local", symbol=spec.fallback_local, ohlc=False)
@@ -403,6 +409,28 @@ def _load_history(
             f"{spec.label} vem do provedor opcional Yahoo: ative-o no painel 'Mercado hoje'."
         )
     return _load_remote(key, spec, store, refresh, downloader)
+
+
+def _cross(
+    spec: HistorySpec,
+    store: DataStore,
+    *,
+    enable_yahoo: bool,
+    refresh: bool,
+    downloader: Downloader | None,
+) -> History:
+    """Par em moeda estrangeira × câmbio local (ex.: BTCUSD × PTAX = BTCBRL), dia a dia. O par
+    negocia todo dia; o câmbio só em dia útil: vale a última cotação conhecida."""
+    pair_key, fx_id = spec.symbol.split("*")
+    fx = store.get_series(fx_id)
+    if fx.empty:
+        raise MissingSeries(fx_id)
+    pair = _load_history(pair_key, store, enable_yahoo=enable_yahoo, refresh=refresh,
+                         downloader=downloader).frame  # fmt: skip
+    fx = fx.astype(float).sort_index()
+    rate = fx.reindex(fx.index.union(pair.index)).ffill().reindex(pair.index)
+    frame = pair[["open", "high", "low", "close"]].mul(rate, axis=0).dropna(subset=["close"])
+    return History(spec, frame, "Bitstamp × PTAX (Banco Central)", spec.note)
 
 
 def _load_remote(

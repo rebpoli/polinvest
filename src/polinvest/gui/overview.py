@@ -268,7 +268,6 @@ class OverviewPage(QScrollArea):
 
         sub = QLabel("Retornos por horizonte")
         sub.setStyleSheet("font-weight: 600; font-size: 11pt; margin-top: 8px;")
-        lay.addWidget(sub)
         self.table = QTableWidget(0, len(HORIZONS) + 1)
         self.table.setHorizontalHeaderLabels(["Ativo", *[h for h, _d, _a in HORIZONS]])
         self.table.verticalHeader().setVisible(False)
@@ -278,7 +277,6 @@ class OverviewPage(QScrollArea):
             0, self.table.horizontalHeader().ResizeMode.Stretch
         )
         self.table.cellDoubleClicked.connect(self._table_double)
-        lay.addWidget(self.table)
 
         map_head = QHBoxLayout()
         sub2 = QLabel("Mapa das ações mais negociadas da B3")
@@ -302,6 +300,8 @@ class OverviewPage(QScrollArea):
         note.setObjectName("muted")
         note.setWordWrap(True)
         lay.addWidget(note)
+        lay.addWidget(sub)  # retornos por horizonte: por último
+        lay.addWidget(self.table)
         self.set_horizon("Dia")
         self.data: OverviewData | None = None
         self._loading = False

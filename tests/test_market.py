@@ -376,3 +376,20 @@ def test_load_or_fetch_downloads_missing_series_on_demand(
         with pytest.raises(ondemand.WaitForLoad, match="cotações da B3"):
             ondemand.load_or_fetch("PETR4", store)  # só com o COTAHIST
         assert asked == [["IBOV"]]
+
+
+def test_btcbrl_is_btcusd_times_ptax_with_last_rate_on_weekends(tmp_path: Path) -> None:
+    from polinvest.data.catalog import SERIES
+
+    with DataStore(tmp_path / "t.duckdb") as store:
+        days = [date(2024, 1, 5), date(2024, 1, 6), date(2024, 1, 8)]  # sex, sáb, seg
+        frame = pd.DataFrame({"date": days, "open": [10.0] * 3, "high": [12.0] * 3,
+                              "low": [9.0] * 3, "close": [11.0] * 3})  # fmt: skip
+        store.upsert_ohlc("BTCUSD", frame, "bitstamp")
+        store.register_series(SERIES["PTAX_USD"])
+        ptax = pd.DataFrame({"date": [date(2024, 1, 5), date(2024, 1, 8)], "value": [5.0, 6.0]})
+        store.upsert_observations("PTAX_USD", ptax, None)
+        h = load_history("BTCBRL", store, refresh=False)
+    assert h.has_ohlc and h.spec.provider == "cross"
+    assert h.frame["close"].tolist() == [55.0, 55.0, 66.0]  # sábado usa a PTAX de sexta
+    assert h.frame["high"].iloc[-1] == 72.0
