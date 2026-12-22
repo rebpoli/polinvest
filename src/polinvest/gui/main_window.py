@@ -113,13 +113,14 @@ class MainWindow(QMainWindow):
         )
         self.simulator = SimulatorPage(db_path)
         self.simulator.set_library(lambda: list(self.portfolios.library.items))
-        self.portfolios.simulate.connect(self._to_simulator)
+        self.portfolios.simulate.connect(self._simulate_current)
         self.simulator.manage_portfolios.connect(lambda: self.set_session("portfolios"))
-        self.simulator.save_portfolio.connect(self._save_portfolio)
+        self.simulator.edit_portfolio.connect(self._edit_portfolio)
+        self.portfolios.library_changed.connect(self.simulator.refresh_from_library)
         self.profile = ProfilePage(db_path)
         self.optimizer = OptimizerPage(db_path)
         self.profile.bands_changed.connect(self.optimizer.set_bands)
-        self.optimizer.send_to_simulator.connect(self._to_simulator)
+        self.optimizer.send_to_simulator.connect(self._optimized_to_simulator)
         self.optimizer.approved.connect(self._approve_portfolio)
         self.optimizer.set_library(self.portfolios.library)
         self.optimizer.save_subset.connect(self.portfolios.save_subset)
@@ -596,9 +597,9 @@ class MainWindow(QMainWindow):
         self.settings.market_only_favorites = on
         self._save()
 
-    def _save_portfolio(self, weights: dict[str, float], name: str) -> None:
-        """Otimizador/Simulador → Carteiras: guarda e abre a carteira para editar."""
-        self.portfolios.save_from(weights, name)
+    def _edit_portfolio(self, pid: str) -> None:
+        """Simulador → Carteiras: abre a carteira para editar."""
+        self.portfolios.select(pid)
         self.set_session("portfolios")
 
     def _approve_portfolio(
@@ -613,9 +614,20 @@ class MainWindow(QMainWindow):
         self.optimizer.select_universe(universe_id)
         self.set_session("optimizer")
 
-    def _to_simulator(self, weights: dict[str, float], name: str) -> None:
-        """Otimizador → Simulador: a carteira escolhida vai para a simulação com aportes."""
-        self.simulator.load_portfolio(weights, name)
+    def _simulate_current(self, _weights: dict[str, float], _name: str) -> None:
+        """Carteiras → Simulador: a carteira em edição (já salva) entra na simulação."""
+        p = self.portfolios.current
+        if p is not None:
+            self.simulator.show_portfolio(p.id)
+            self.set_session("simulator")
+
+    def _optimized_to_simulator(self, weights: dict[str, float], name: str) -> None:
+        """Otimizador → Simulador: o Simulador só usa carteiras da sessão Carteiras, então a
+        candidata é guardada lá (no universo do otimizador) antes de ir para a simulação."""
+        p = self.portfolios.add_approved(
+            weights, name, "Levada do Otimizador ao Simulador.", self.optimizer.universe_id
+        )
+        self.simulator.show_portfolio(p.id)
         self.set_session("simulator")
 
 

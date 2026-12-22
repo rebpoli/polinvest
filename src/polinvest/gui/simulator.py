@@ -14,12 +14,12 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import QDate, QLocale, Qt, QTimer, Signal, SignalInstance
+from PySide6.QtCore import QDate, QLocale, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -50,7 +49,6 @@ from PySide6.QtWidgets import (
 from polinvest import fmt
 from polinvest.data.store import DataStore
 from polinvest.gui import icons, plotkit, theme, workers
-from polinvest.gui.asset_picker import AssetPicker
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, ContributionKind, Rebalance, Result
 from polinvest.market.portfolios import SavedPortfolio
@@ -592,45 +590,19 @@ def transparency_text(out: SimOutput, assets: dict[str, Asset], *, extra: str = 
     return html
 
 
-# --- seletor de ativos ------------------------------------------------------------------------
-class PickerLike(Protocol):
-    changed: SignalInstance
+# --- carteira (somente leitura: definida na sessão Carteiras) ---------------------------------
+class PortfolioView(QWidget):
+    """Uma carteira da sessão Carteiras, só para ver: nome, pesos e um atalho para editar lá."""
 
-    def weights(self) -> dict[str, float]: ...
+    edit_requested = Signal(str)  # id da carteira
 
-    def set_weights(self, weights: dict[str, float]) -> None: ...
-
-
-def search_in_base(db_path: Path | None, enable_yahoo: bool) -> Callable[[str], list[Asset]]:
-    """Busca do seletor abrindo a base só durante a consulta (não prende o arquivo)."""
-
-    def search(text: str) -> list[Asset]:
-        try:
-            with DataStore(db_path, wait_seconds=1.0) as store:
-                return universe.search_assets(text, store, limit=40, enable_yahoo=enable_yahoo)
-        except Exception:  # base ocupada ou indisponível: a busca só fica vazia
-            return []
-
-    return search
-
-
-def make_picker(assets: list[Asset], db_path: Path | None, enable_yahoo: bool) -> QWidget:
-    """Seletor de ativos com pesos do app (AssetPicker)."""
-    return AssetPicker(
-        search=search_in_base(db_path, enable_yahoo),
-        universe=assets or None,
-        enable_yahoo=enable_yahoo,
-    )
-
-
-class PortfolioEditor(QWidget):
-    """Uma carteira: nome editável e seletor de ativos com pesos."""
-
-    changed = Signal()
-
-    def __init__(self, letter: str, name: str, picker: QWidget) -> None:
+    def __init__(self, letter: str, pid: str, name: str, weights: dict[str, float],
+                 labels: dict[str, str] | None = None) -> None:  # fmt: skip
         super().__init__()
         self.letter = letter
+        self.pid = pid
+        self._name = name
+        self._weights: dict[str, float] = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 6, 4, 4)
         lay.setSpacing(4)
@@ -638,29 +610,41 @@ class PortfolioEditor(QWidget):
         dot = QLabel("●")
         dot.setStyleSheet(f"color: {COLORS[LETTERS.index(letter)]}; font-size: 14pt;")
         row.addWidget(dot)
-        self.name = QLineEdit(name)
-        self.name.setPlaceholderText(f"Carteira {letter}")
-        self.name.setToolTip(
-            icons.tip("Nome da carteira", "Aparece na legenda, na tabela e nas abas.")
-        )
-        self.name.editingFinished.connect(self.changed.emit)
-        row.addWidget(self.name, 1)
+        self.title = QLabel()
+        self.title.setStyleSheet("font-weight: 600;")
+        row.addWidget(self.title, 1)
+        self.edit_btn = icons.button("Editar em Carteiras", "grid", "Editar em Carteiras",
+                                     "A carteira é definida na sessão Carteiras: abre lá para "
+                                     "mudar ativos e pesos.")  # fmt: skip
+        self.edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.pid))
+        row.addWidget(self.edit_btn)
         lay.addLayout(row)
-        self.picker = picker
-        cast(PickerLike, picker).changed.connect(self.changed.emit)
-        lay.addWidget(picker, 1)
+        self.table = _table(0, 2)
+        self.table.setHorizontalHeaderLabels(["Peso", "Ativo"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.table, 1)
+        self.update_from(name, weights, labels)
+
+    def update_from(self, name: str, weights: dict[str, float],
+                    labels: dict[str, str] | None = None) -> None:  # fmt: skip
+        self._name = name
+        self._weights = normalized(weights) if weights else {}
+        self.title.setText(name)
+        rows = sorted(self._weights.items(), key=lambda kv: (-kv[1], kv[0]))
+        self.table.setRowCount(len(rows))
+        for i, (k, w) in enumerate(rows):
+            self.table.setItem(i, 0, _item(pct(w, decimals=1)))
+            label = (labels or {}).get(k, k)
+            self.table.setItem(i, 1, _item(label if label == k else f"{label} · {k}"))
+        self.table.resizeColumnToContents(0)
 
     def display_name(self) -> str:
-        return self.name.text().strip() or f"Carteira {self.letter}"
+        return self._name or f"Carteira {self.letter}"
 
     def weights(self) -> dict[str, float]:
-        return dict(cast(PickerLike, self.picker).weights())
-
-    def set_weights(self, weights: dict[str, float]) -> None:
-        cast(PickerLike, self.picker).set_weights(dict(weights))
+        return dict(self._weights)
 
 
-# --- página -----------------------------------------------------------------------------------
 def _money_spin(maximum: float = 1e10) -> QDoubleSpinBox:
     s = QDoubleSpinBox()
     s.setLocale(QLocale(QLocale.Language.Portuguese, QLocale.Country.Brazil))
@@ -731,11 +715,12 @@ def _muted(text: str = " ") -> QLabel:
 
 
 class SimulatorPage(QWidget):
-    """Sessão Simulador. Contrato com a janela principal: ``load_portfolio`` (recebe carteira do
-    otimizador) e ``set_enable_yahoo``."""
+    """Sessão Simulador: simula só as carteiras definidas na sessão Carteiras. Contrato com a
+    janela principal: ``set_library``, ``show_portfolio(id)``, ``refresh_from_library`` e
+    ``set_enable_yahoo``."""
 
     manage_portfolios = Signal()  # ir para a sessão Carteiras
-    save_portfolio = Signal(dict, str)  # pesos, nome → guardar em Carteiras
+    edit_portfolio = Signal(str)  # id da carteira → editar na sessão Carteiras
 
     def __init__(self, db_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -753,8 +738,8 @@ class SimulatorPage(QWidget):
         self._rolling_cache: dict[tuple[int, int, str], RollingSummary] = {}
         self._crisis_rows: list[CrisisRow] = []
         self._flow: tuple[tuple[pd.Timestamp, float], ...] = ()
-        self._pending: list[tuple[str, dict[str, float]]] = []
-        self.editors: list[PortfolioEditor] = []
+        self._pending: list[str] = []  # ids pedidos antes de a tela abrir
+        self.editors: list[PortfolioView] = []
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(DEBOUNCE_MS)
@@ -824,22 +809,22 @@ class SimulatorPage(QWidget):
         sect0 = QLabel("Carteiras")
         sect0.setStyleSheet("font-weight: 600;")
         top.addWidget(sect0)
-        top.addWidget(_muted("cada aba é uma carteira; pesos são normalizados para somar 100%"), 1)
+        top.addWidget(_muted("as definidas na sessão Carteiras; até 4 lado a lado"), 1)
         self.add_btn = icons.button(
             "carteira",
             "plus",
-            "Nova carteira",
-            f"Acrescenta uma carteira para comparar (até {MAX_PORTFOLIOS} lado a lado).",
+            "Acrescentar carteira",
+            f"Uma das carteiras da sessão Carteiras (até {MAX_PORTFOLIOS} lado a lado).",
         )
-        # o botão abre um menu: carteiras salvas (sessão Carteiras), em branco, ou ir criar uma
+        # o botão abre um menu com as carteiras da sessão Carteiras (só elas são simuladas)
         self.add_menu = QMenu(self.add_btn)
         self.add_menu.aboutToShow.connect(self._fill_add_menu)
         self.add_btn.setMenu(self.add_menu)
         self.add_btn.setToolTip(
             icons.tip(
                 "Acrescentar carteira",
-                "Escolha uma das suas carteiras salvas (sessão Carteiras), comece uma em branco "
-                f"ou vá criar uma no mosaico. Até {MAX_PORTFOLIOS} lado a lado.",
+                "Escolha uma das carteiras definidas na sessão Carteiras (para criar ou mudar uma, "
+                f"vá até lá). Até {MAX_PORTFOLIOS} lado a lado.",
             )
         )
         top.addWidget(self.add_btn)
@@ -852,6 +837,11 @@ class SimulatorPage(QWidget):
         self.ptabs.tabCloseRequested.connect(self.remove_portfolio)
         self.ptabs.setMinimumHeight(260)
         lay.addWidget(self.ptabs, 1)
+        self.empty_note = QLabel()
+        self.empty_note.setWordWrap(True)
+        self.empty_note.setObjectName("muted")
+        self.empty_note.hide()
+        lay.addWidget(self.empty_note)
 
         params = QWidget()
         form = QFormLayout(params)
@@ -1191,55 +1181,72 @@ class SimulatorPage(QWidget):
 
     # --- contrato com a janela principal ------------------------------------------------------
     def set_library(self, provider: Callable[[], list[SavedPortfolio]]) -> None:
-        """De onde vêm as carteiras salvas do menu "+ carteira" (sessão Carteiras)."""
+        """De onde vêm as carteiras (sessão Carteiras): só elas são simuladas aqui."""
         self._library = provider
+
+    def _saved(self) -> list[SavedPortfolio]:
+        return list(self._library()) if self._library is not None else []
 
     def _fill_add_menu(self) -> None:
         menu = self.add_menu
         menu.clear()
-        saved = self._library() if self._library is not None else []
-        if saved:
-            title = menu.addAction("Minhas carteiras")
-            title.setEnabled(False)
-            for sp in saved:
-                act = menu.addAction(f"{sp.name}  ·  {len(sp.holdings)} ativos")
-                act.triggered.connect(
-                    lambda _c=False, p=sp: self.load_portfolio(p.weights(), p.name)
-                )
-            menu.addSeparator()
-        blank = menu.addAction(icons.icon("plus"), "Carteira em branco")
-        blank.triggered.connect(lambda: self.add_portfolio("", {}))
-        manage = menu.addAction(icons.icon("grid"), "Criar ou editar em Carteiras (mosaico)…")
-        manage.triggered.connect(self.manage_portfolios.emit)
-        current = self.ptabs.currentWidget()
-        if isinstance(current, PortfolioEditor):
-            save = menu.addAction(
-                icons.icon("save"), f"Salvar “{current.display_name()}” em Carteiras"
-            )
-            save.triggered.connect(
-                lambda: self.save_portfolio.emit(current.weights(), current.display_name())
-            )
+        saved = self._saved()
+        shown = {e.pid for e in self.editors}
         full = len(self.editors) >= MAX_PORTFOLIOS
-        blank.setEnabled(not full)
+        if saved:
+            for sp in saved:
+                on = sp.id in shown
+                act = menu.addAction(f"{'✓ ' if on else ''}{sp.name}  ·  {len(sp.holdings)} ativos")
+                act.setEnabled(not on and not full)
+                act.triggered.connect(lambda _c=False, pid=sp.id: self.show_portfolio(pid))
+            menu.addSeparator()
+        else:
+            menu.addAction("Nenhuma carteira definida ainda").setEnabled(False)
+        manage = menu.addAction(icons.icon("grid"), "Criar ou editar em Carteiras…")
+        manage.triggered.connect(self.manage_portfolios.emit)
 
-    def load_portfolio(self, weights: dict[str, float], name: str) -> None:
-        """Recebe uma carteira (ex.: do otimizador): substitui a de mesmo nome ou cria uma nova
-        (se já houver 4, substitui a última) e simula."""
+    def show_portfolio(self, pid: str) -> None:
+        """Põe na simulação a carteira ``pid`` da sessão Carteiras (se já há 4, troca a última)."""
         if not self._started:
-            self._pending.append((name, dict(weights)))
+            self._pending.append(pid)
             self._ensure_started()
             return
-        target = next((e for e in self.editors if e.display_name() == name), None)
-        if target is None and len(self.editors) < MAX_PORTFOLIOS:
-            target = self.add_portfolio(name, weights, run=False)
-        elif target is None:
-            target = self.editors[-1]
-            target.name.setText(name)
+        sp = next((p for p in self._saved() if p.id == pid), None)
+        if sp is None:
+            self.status.setText("Carteira não encontrada na sessão Carteiras.")
+            return
+        target = next((e for e in self.editors if e.pid == pid), None)
+        if target is None and len(self.editors) >= MAX_PORTFOLIOS:
+            self.remove_portfolio(self.ptabs.indexOf(self.editors[-1]))
+        if target is None:
+            target = self.add_portfolio(sp, run=False)
+        else:
+            target.update_from(sp.name, sp.weights(), self._labels(sp))
+            self._portfolio_changed()
         if target is not None:
-            target.set_weights(weights)
             self.ptabs.setCurrentWidget(target)
         self.rtabs.setCurrentIndex(0)
         self.simulate()
+
+    def refresh_from_library(self) -> None:
+        """A sessão Carteiras mudou: atualiza as abas (ou tira as de carteiras apagadas)."""
+        saved = {p.id: p for p in self._saved()}
+        changed = False
+        for ed in list(self.editors):
+            sp = saved.get(ed.pid)
+            if sp is None:
+                self.remove_portfolio(self.ptabs.indexOf(ed))
+                changed = True
+            elif sp.name != ed.display_name() or normalized(sp.weights()) != ed.weights():
+                ed.update_from(sp.name, sp.weights(), self._labels(sp))
+                changed = True
+        if changed:
+            self._portfolio_changed()
+        self._update_empty()
+
+    @staticmethod
+    def _labels(sp: SavedPortfolio) -> dict[str, str]:
+        return {h.key: h.label for h in sp.holdings if h.label}
 
     def set_enable_yahoo(self, on: bool) -> None:
         if on == self._yahoo:
@@ -1279,47 +1286,51 @@ class SimulatorPage(QWidget):
         self._assets = list(cast(list[Asset], assets))
         if error:
             self.status.setText(f"Universo de ativos indisponível: {_readable(error)}")
-        for e in self.editors:
-            if isinstance(e.picker, AssetPicker) and self._assets:
-                e.picker.set_universe(self._assets)
-        if examples and not self.editors:
-            available = {a.key for a in self._assets}
-            for name, w in EXAMPLES:
-                fitted = fit_example(w, available) if available else dict(w)
-                if fitted and len(self.editors) < MAX_PORTFOLIOS - 1:
-                    self.add_portfolio(name, fitted, run=False)
+        if examples and not self.editors and not self._pending:
+            # abre com as carteiras mais recentes da sessão Carteiras
+            recent = sorted(self._saved(), key=lambda p: p.updated, reverse=True)
+            for sp in recent[: MAX_PORTFOLIOS - 1]:
+                if sp.holdings:
+                    self.add_portfolio(sp, run=False)
+        self._update_empty()
         pending, self._pending = self._pending, []
-        for name, w in pending:
-            self.load_portfolio(w, name)
+        for pid in pending:
+            self.show_portfolio(pid)
         if then_simulate and not pending:
             self.simulate()
 
     # --- carteiras ----------------------------------------------------------------------------
-    def add_portfolio(
-        self, name: str, weights: dict[str, float], *, run: bool = True
-    ) -> PortfolioEditor | None:
+    def add_portfolio(self, sp: SavedPortfolio, *, run: bool = True) -> PortfolioView | None:
         if len(self.editors) >= MAX_PORTFOLIOS:
             self.status.setText(f"No máximo {MAX_PORTFOLIOS} carteiras lado a lado.")
             return None
         used = {e.letter for e in self.editors}
         letter = next(ch for ch in LETTERS if ch not in used)
-        picker = make_picker(self._assets, self._db_path, self._yahoo)
-        ed = PortfolioEditor(letter, name or f"Carteira {letter}", picker)
-        if weights:
-            ed.set_weights(weights)
-        ed.changed.connect(self._portfolio_changed)
+        ed = PortfolioView(letter, sp.id, sp.name, sp.weights(), self._labels(sp))
+        ed.edit_requested.connect(self.edit_portfolio.emit)
         self.editors.append(ed)
         self.editors.sort(key=lambda e: e.letter)
         i = self.editors.index(ed)
         self.ptabs.insertTab(i, ed, f"{letter}: {ed.display_name()}")
         self.ptabs.setCurrentWidget(ed)
+        self._update_empty()
         if run:
             self._param_changed()
         return ed
 
+    def _update_empty(self) -> None:
+        empty = not self.editors
+        self.empty_note.setVisible(empty)
+        if empty:
+            self.empty_note.setText(
+                "Nenhuma carteira na simulação. Escolha uma em <b>+ carteira</b>"
+                if self._saved()
+                else "Nenhuma carteira definida ainda: crie na sessão <b>Carteiras</b> e volte aqui."
+            )
+
     def remove_portfolio(self, index: int) -> None:
         ed = self.ptabs.widget(index)
-        if not isinstance(ed, PortfolioEditor):
+        if not isinstance(ed, PortfolioView):
             return
         self.ptabs.removeTab(index)
         self.editors.remove(ed)
@@ -1329,7 +1340,7 @@ class SimulatorPage(QWidget):
     def _portfolio_changed(self) -> None:
         for i in range(self.ptabs.count()):
             ed = self.ptabs.widget(i)
-            if isinstance(ed, PortfolioEditor):
+            if isinstance(ed, PortfolioView):
                 self.ptabs.setTabText(i, f"{ed.letter}: {ed.display_name()}")
         self._param_changed()
 
@@ -1429,7 +1440,7 @@ class SimulatorPage(QWidget):
             return
         portfolios = [p for p in self.portfolios() if normalized(p.weights)]
         if not portfolios:
-            self.status.setText("Monte ao menos uma carteira com ativos e pesos.")
+            self.status.setText("Escolha ao menos uma carteira da sessão Carteiras (+ carteira).")
             return
         params = self.params()
         if params.contribution.kind == "flow" and not params.contribution.flow:

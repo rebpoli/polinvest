@@ -12,6 +12,7 @@ from pytestqt.qtbot import QtBot
 from polinvest.gui import simulator as sim
 from polinvest.market import backtest, universe
 from polinvest.market.backtest import Contribution, Crisis, Rebalance, Result, RollingResult
+from polinvest.market.portfolios import Holding, SavedPortfolio
 from polinvest.market.universe import Asset, ReturnsPanel
 
 IDX = pd.date_range("2005-01-31", periods=12 * 18, freq="ME")
@@ -203,19 +204,37 @@ def test_formatting() -> None:
 
 
 # --- tela ---------------------------------------------------------------------------------------
-def make_page(qtbot: QtBot, tmp_path: Path) -> sim.SimulatorPage:
+def _saved(name: str, weights: dict[str, float], updated: str) -> SavedPortfolio:
+    return SavedPortfolio(name, [Holding(k, w, k, "") for k, w in weights.items()],
+                          updated=updated)  # fmt: skip
+
+
+def make_page(
+    qtbot: QtBot, tmp_path: Path, library: list[SavedPortfolio] | None = None
+) -> sim.SimulatorPage:
     page = sim.SimulatorPage(tmp_path / "x.duckdb")
     qtbot.addWidget(page)
     page.resize(1600, 950)
+    lib = (
+        library
+        if library is not None
+        else [
+            _saved("Conservadora", {"CDI": 0.7, "IMAB5": 0.2, "BOVA11": 0.1}, "2026-12-02"),
+            _saved("60/40 Brasil", {"BOVA11": 0.6, "IMAB5": 0.4}, "2026-12-01"),
+        ]
+    )
+    page.set_library(lambda: lib)
     return page
 
 
-def test_page_opens_with_examples_and_simulates(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:
+def test_page_opens_with_saved_portfolios_and_simulates(
+    qtbot: QtBot, tmp_path: Path, fakes: None
+) -> None:
     page = make_page(qtbot, tmp_path)
     page.show()
     qtbot.waitUntil(lambda: page._out is not None, timeout=5000)
     names = [e.display_name() for e in page.editors]
-    assert names[:2] == ["Conservadora", "60/40 Brasil"]
+    assert names == ["Conservadora", "60/40 Brasil"]  # as da sessão Carteiras, mais recente 1º
     t = page.table
     assert t.columnCount() == len(page.editors)
     assert t.rowCount() == len(sim.METRIC_ROWS)
@@ -234,21 +253,45 @@ def test_page_opens_with_examples_and_simulates(qtbot: QtBot, tmp_path: Path, fa
     assert (c := page.crisis_table.item(0, 0)) is not None and c.text().startswith("-")
 
 
-def test_load_portfolio_adds_and_replaces(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:
-    page = make_page(qtbot, tmp_path)
+def test_only_portfolios_from_library(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:
+    lib = [_saved(f"P{i}", {"CDI": 1.0 - 0.1 * i, "BOVA11": 0.1 * i}, f"2026-12-0{i + 1}")
+           for i in range(5)]  # fmt: skip
+    page = make_page(qtbot, tmp_path, lib)
     page.show()
     qtbot.waitUntil(lambda: page._out is not None, timeout=5000)
     n = len(page.editors)
-    page.load_portfolio({"CDI": 0.5, "BOVA11": 0.5}, "Otimizada")
-    assert len(page.editors) == n + 1
-    assert page.editors[-1].weights() == pytest.approx({"CDI": 0.5, "BOVA11": 0.5})
-    page.load_portfolio({"CDI": 1.0}, "Otimizada")
-    assert len(page.editors) == n + 1
-    assert page.editors[-1].weights() == pytest.approx({"CDI": 1.0})
-    qtbot.waitUntil(lambda: page.table.columnCount() == n + 1, timeout=5000)
-    page.load_portfolio({"IMAB5": 1.0}, "Outra")  # já são 4: substitui a última
-    assert len(page.editors) == sim.MAX_PORTFOLIOS
-    assert page.editors[-1].display_name() == "Outra"
+    assert n == sim.MAX_PORTFOLIOS - 1
+    assert not hasattr(page, "save_portfolio")  # não cria nem salva carteira aqui
+    page._fill_add_menu()
+    texts = [a.text() for a in page.add_menu.actions()]
+    assert not any("em branco" in t for t in texts) and any("Carteiras" in t for t in texts)
+    shown = {e.pid for e in page.editors}
+    other = next(p for p in lib if p.id not in shown)
+    page.show_portfolio(other.id)
+    assert len(page.editors) == n + 1 and page.editors[-1].pid == other.id
+    # mudou na sessão Carteiras → a aba acompanha; apagou → a aba sai
+    other.holdings[0].weight = 0.25
+    other.holdings[1].weight = 0.75
+    other.name = "Renomeada"
+    page.refresh_from_library()
+    view = next(e for e in page.editors if e.pid == other.id)
+    assert view.display_name() == "Renomeada"
+    assert view.weights() == pytest.approx({"CDI": 0.25, "BOVA11": 0.75})
+    lib.remove(other)
+    page.refresh_from_library()
+    assert other.id not in {e.pid for e in page.editors}
+    # pedir para editar → sinal com o id
+    got: list[str] = []
+    page.edit_portfolio.connect(got.append)
+    page.editors[0].edit_btn.click()
+    assert got == [page.editors[0].pid]
+
+
+def test_empty_library_shows_hint(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:
+    page = make_page(qtbot, tmp_path, [])
+    page.show()
+    qtbot.waitUntil(lambda: page.empty_note.isVisibleTo(page), timeout=5000)
+    assert "Carteiras" in page.empty_note.text() and not page.editors
 
 
 def test_contribution_fields_follow_kind(qtbot: QtBot, tmp_path: Path, fakes: None) -> None:
