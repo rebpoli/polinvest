@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -179,3 +180,26 @@ def test_download_404_is_empty_not_error(no_sleep: list[float]) -> None:
 
     c = CvmDocsClient(httpx.Client(transport=httpx.MockTransport(handler)), Pacer())
     assert c.download_regulation({"id": 1}, "x.pdf") == b""
+
+
+def test_candidates_prefer_user_funds(tmp_path: Path) -> None:
+    from datetime import date
+
+    from polinvest.data.store import DataStore
+    from polinvest.market.portfolios import Holding, PortfolioLibrary, SavedPortfolio, Universe
+
+    with DataStore(tmp_path / "polinvest.duckdb") as st:
+        for fid, pl in (("111", 9e9), ("222", 5e9), ("333", 1e6)):
+            st.con.execute(
+                "INSERT INTO fund_stats (fund_id, first_date, last_date, pl) VALUES (?, ?, ?, ?)",
+                [fid, date(2025, 1, 2), date(2026, 12, 1), pl],
+            )
+        assert st.regdoc_candidates(10) == ["111", "222", "333"]  # maior PL primeiro
+        assert st.regdoc_candidates(10, prefer={"333"}) == ["333", "111", "222"]
+
+    lib = PortfolioLibrary(tmp_path / "carteiras.json")
+    lib.put(SavedPortfolio("Minha", [Holding("FI:333", 0.5), Holding("CDI", 0.5)]))
+    lib.put_universe(Universe("U", [Holding("FI:222-1", 0.0)]))
+    assert lib.fund_ids() == {"333", "222"}
+    assert update._user_funds(tmp_path) == {"333", "222"}
+    assert update._user_funds(tmp_path / "nada") == set()

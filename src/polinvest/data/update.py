@@ -292,7 +292,7 @@ def run_regulation_robot(
         say("Regulamentos não lidos — instale poppler-utils (pdftotext)")
         return stats
     with open_store() as store:
-        todo = store.regdoc_candidates(batch)
+        todo = store.regdoc_candidates(batch, prefer=_user_funds(store.path.parent))
         known = {c: store.regdoc_names(c) for c in todo}
         summary = store.system_summary()
     base = summary.get("reg_checked")
@@ -358,6 +358,16 @@ def run_regulation_robot(
             + (f", {busy} avisos de CVM ocupada (o ritmo foi reduzido)" if busy else "")
         )
     return stats
+
+
+def _user_funds(data_dir: Path) -> set[str]:
+    """Fundos das carteiras e universos do usuário (``carteiras.json`` ao lado da base)."""
+    from polinvest.market.portfolios import FILE_NAME, PortfolioLibrary
+
+    try:
+        return PortfolioLibrary(data_dir / FILE_NAME).fund_ids()
+    except Exception:  # o arquivo é do usuário: se não der para ler, segue a ordem normal
+        return set()
 
 
 def _reg_head(checked: int, active: object, done: int, elapsed: float) -> str:

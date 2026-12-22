@@ -257,6 +257,14 @@ class PortfolioLibrary:
             n += 1
         return f"{base} ({n})"
 
+    def fund_ids(self) -> set[str]:
+        """CNPJs (da classe) dos fundos que aparecem nas carteiras e nos universos do usuário: o
+        robô de regulamentos lê esses primeiro."""
+        keys = [h.key for p in self.items for h in p.holdings]
+        for u in self.universes:
+            keys += u.asset_keys() + [k for ks in u.subsets.values() for k in ks]
+        return {k[3:].split("-")[0] for k in keys if k.startswith("FI:")}
+
     # universos ---------------------------------------------------------------------------------
     def all_universes(self) -> list[Universe]:
         return [*self.predefined, *self.universes]

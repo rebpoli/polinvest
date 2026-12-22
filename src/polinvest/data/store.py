@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -758,9 +758,12 @@ class DataStore:
             [fund_id, found, names, vig, *[row.get(c) for c in cols]],
         )
 
-    def regdoc_candidates(self, limit: int, recheck_days: int = 120) -> list[str]:
-        """Fundos (CNPJ da classe) a consultar: nunca consultados ou vencidos; primeiro os sem
-        taxa, depois os que investem em outros fundos, depois os maiores."""
+    def regdoc_candidates(
+        self, limit: int, recheck_days: int = 120, prefer: Iterable[str] = ()
+    ) -> list[str]:
+        """Fundos (CNPJ da classe) a consultar: nunca consultados ou vencidos; primeiro os de
+        ``prefer`` (os das carteiras e universos do usuário), depois os sem taxa, os que investem
+        em outros fundos e os maiores."""
         rows = self._run(
             f"""
             WITH f AS (
@@ -774,10 +777,12 @@ class DataStore:
             SELECT f.id FROM f
             LEFT JOIN fund_regdoc r ON r.fund_id = f.id
             WHERE r.checked_at IS NULL OR r.checked_at < now() - INTERVAL {int(recheck_days)} DAY
-            ORDER BY (f.id IN (SELECT id FROM fees)), (f.id NOT IN (SELECT id FROM fic)),
-                     r.checked_at NULLS FIRST, f.pl DESC NULLS LAST
+            ORDER BY NOT list_contains(?::VARCHAR[], f.id), (f.id IN (SELECT id FROM fees)),
+                     (f.id NOT IN (SELECT id FROM fic)), r.checked_at NULLS FIRST,
+                     f.pl DESC NULLS LAST
             LIMIT {int(limit)}
-            """
+            """,
+            [sorted(set(prefer))],
         )
         return [str(r[0]) for r in rows]
 
