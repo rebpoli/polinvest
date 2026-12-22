@@ -329,6 +329,8 @@ def to_text(content: bytes) -> str:
             input=content,
             capture_output=True,
             timeout=120,
+            # Windows: sem isso cada PDF abre (e fecha) uma janela de terminal no app gráfico
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return run.stdout.decode("utf-8", "replace")
     if content[:2] == b"PK":
