@@ -274,5 +274,5 @@ polinvest/
 | D-12 | Faixas padrão por rótulo de perfil | fixas vs. calibradas | calibradas a partir da base histórica, por moeda; ADR |
 | D-13 | Frequência da otimização | mensal vs. diária | mensal (robusta e rápida); diária só para métricas finais |
 | D-08 | Público e mercados | só Brasil vs. multi-país | **Decidido:** investidor brasileiro com mercados BR + internacional (EUA primeiro); moeda de exibição BRL/USD |
-| D-10 | Fonte de cotações do dia e de futuros | fontes oficiais/abertas vs. Yahoo Finance | abertas onde houver (BCB, AwesomeAPI, Coinbase/Kraken); **Yahoo como provedor opcional, ativado pelo usuário** para uso pessoal, por causa dos termos de uso; ver `04-base-de-dados.md` §2.2 |
+| D-10 | Fonte de cotações do dia e de futuros | fontes oficiais/abertas vs. Yahoo Finance | abertas onde houver (BCB, AwesomeAPI, Coinbase/Kraken); **Yahoo como provedor opcional, ligado por padrão (revisto em 12/2026) e desligável pelo usuário**, para uso pessoal, por causa dos termos de uso; ver `04-base-de-dados.md` §2.2 |
 | D-11 | Significado de "índices futuros" | contratos futuros vs. projeções | especificado como **ambos** (RF-12): contratos futuros/curvas + expectativas Focus; confirmar prioridade |

@@ -422,7 +422,9 @@ class ChartWindow(QWidget):
                 "Ative-o para ver este gráfico.",
                 yahoo=True,
             )
-            self.footer.setText("Yahoo: fonte não oficial, desligada por padrão (decisão D-10).")
+            self.footer.setText(
+                "Yahoo: fonte não oficial, desligada nas preferências (decisão D-10)."
+            )
         elif (
             isinstance(exc, MissingSeries)
             and (ids := ondemand.fetch_ids(self.key, exc.series_id))

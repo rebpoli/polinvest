@@ -7,7 +7,7 @@ O usuário quer clicar num indicador do painel "Mercado hoje" e ver a série com
 
 ## Decisão
 - **Fontes do histórico**, guardadas em cache na tabela `ohlc` da base local, com download incremental (só o que falta, com 7 dias de sobreposição):
-  - Yahoo (opcional, desligado por padrão, D-10): índices, futuros e câmbio com OHLC desde o início (S&P 500 desde 1928; Ibovespa desde 1993).
+  - Yahoo (opcional, ligado por padrão desde 12/2026, D-10): índices, futuros e câmbio com OHLC desde o início (S&P 500 desde 1928; Ibovespa desde 1993).
   - Bitstamp: BTC/USD diário desde 2011, API pública.
   - Banco Central (base local): PTAX, CDI acumulado, Selic meta, IPCA 12 meses (só fechamento).
 - **Gráficos com pyqtgraph** (MIT), num componente compartilhado (`gui/plotkit.py`):

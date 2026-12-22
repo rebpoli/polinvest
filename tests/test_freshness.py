@@ -54,3 +54,12 @@ def test_interrupted_b3_load_is_incomplete(tmp_path: Path) -> None:
         _b3(store, "1994-01-03", "1994-06-30")
         plan = freshness.plan(store)
         assert "COTAHIST" not in plan.incomplete and "COTAHIST" not in plan.ids
+
+
+def test_yahoo_is_on_by_default_in_the_app() -> None:
+    """Decisão D-10 revista (12/2026): Yahoo ligado por padrão; os testes o desligam."""
+    from dataclasses import fields
+
+    from polinvest.settings import Settings
+
+    assert next(f for f in fields(Settings) if f.name == "enable_yahoo").default is True

@@ -360,7 +360,8 @@ class MarketPanel(QFrame):
                 "Provedor opcional Yahoo",
                 "Habilita S&amp;P 500, Nasdaq, VIX, Treasuries, ETFs americanos e commodities, "
                 "além dos candles e do histórico de preço dos ETFs da B3 no visualizador.",
-                "Fonte não oficial, com termos de uso restritivos: desligada por padrão (D-10).",
+                "Fonte não oficial, com termos de uso restritivos (uso pessoal): ligada por padrão, "
+                "desligue para usar só as fontes oficiais (D-10).",
             )
         )
         self.yahoo_box.setChecked(enable_yahoo)

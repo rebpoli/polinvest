@@ -15,7 +15,7 @@ tudo (IBOV, S&P 500, futuros, câmbio, cripto, juros). Testes em 21/12/2026 est�
 | USD/BRL, EUR/BRL, BTC/BRL | AwesomeAPI | último valor + histórico diário de 30 dias |
 | BTC/USD | Kraken (API pública) | variação desde 00:00 UTC; Binance bloqueia algumas regiões |
 | CDI, Selic meta, IPCA 12 m | Banco Central (SGS) | consulta por intervalo até hoje, porque a série 432 vem preenchida com datas futuras |
-| IBOV, S&P 500, Nasdaq, DXY, ouro, ES, Treasury 10a | Yahoo, **opcional e desligado por padrão** | o usuário ativa no painel; termos de uso restritivos, API não oficial |
+| IBOV, S&P 500, Nasdaq, DXY, ouro, ES, Treasury 10a | Yahoo, **opcional, ligado por padrão desde 12/2026** | o usuário desliga no painel; termos de uso restritivos, API não oficial |
 
 - Variação diária no Yahoo vem de `range=1d` (`chartPreviousClose`), não da série de 1 mês: a série
   contínua de futuros mistura contratos na rolagem (observado no ES em dez/2026: +2,46% falso contra

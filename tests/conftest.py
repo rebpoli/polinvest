@@ -17,6 +17,20 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
 
 
 @pytest.fixture(autouse=True)
+def yahoo_off_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """O Yahoo é ligado por padrão no app, mas os testes não usam a rede."""
+    from polinvest.settings import Settings
+
+    original = Settings.__init__
+
+    def init(self: Settings, *args: object, **kwargs: object) -> None:
+        kwargs.setdefault("enable_yahoo", False)
+        original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Settings, "__init__", init)
+
+
+@pytest.fixture(autouse=True)
 def no_leftover_jobs() -> Iterator[None]:
     """Tarefas em segundo plano de um teste (calibração do Perfil, universo do Simulador…)
     não podem continuar rodando no teste seguinte nem no fim da sessão."""

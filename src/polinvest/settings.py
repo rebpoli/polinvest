@@ -26,7 +26,7 @@ def config_dir() -> Path:
 class Settings:
     currency: str = "BRL"  # moeda de exibição: BRL | USD
     real_terms: bool = False  # False = nominal, True = descontada a inflação
-    enable_yahoo: bool = False  # provedor opcional (D-10), desligado por padrão
+    enable_yahoo: bool = True  # provedor Yahoo (D-10): ligado por padrão, o usuário pode desligar
     refresh_seconds: int = 60
     panel_keys: list[str] = field(default_factory=list)  # vazio = lista padrão
     show_market: bool = True  # painel "Mercado hoje"

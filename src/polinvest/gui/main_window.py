@@ -105,7 +105,7 @@ class MainWindow(QMainWindow):
             icons.tip(
                 "Provedor opcional Yahoo",
                 "Liga a fonte não oficial (uso pessoal) para EUA, commodities e preços de ETFs. "
-                "Desligada por padrão (decisão D-10).",
+                "Ligada por padrão; desligue para usar só as fontes oficiais (decisão D-10).",
             )
         )
         self.status_page = StatusPage(self.data_page, db_path, self.yahoo_action)

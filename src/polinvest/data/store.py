@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -324,16 +325,22 @@ class SeriesStatus:
     errors: int
 
 
+_SCHEMA_LOCK = threading.Lock()
+
+
 class DataStore:
     def __init__(self, path: Path | None = None, *, wait_seconds: float = 8.0) -> None:
         self.path = path or default_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = _connect(self.path, wait_seconds)
-        for stmt in filter(str.strip, SCHEMA.split(";")):
-            self._run(stmt)
-        if "detail_date" not in self._columns("fund_portfolio"):  # base de versão anterior
-            self._run("ALTER TABLE fund_portfolio ADD COLUMN detail_date DATE")
-            self._run("ALTER TABLE fund_portfolio ADD COLUMN sigilo DOUBLE")
+        # várias conexões do mesmo processo (gráfico buscando sob demanda durante a carga)
+        # criando o esquema ao mesmo tempo dariam conflito de escrita no catálogo
+        with _SCHEMA_LOCK:
+            for stmt in filter(str.strip, SCHEMA.split(";")):
+                self._run(stmt)
+            if "detail_date" not in self._columns("fund_portfolio"):  # base de versão anterior
+                self._run("ALTER TABLE fund_portfolio ADD COLUMN detail_date DATE")
+                self._run("ALTER TABLE fund_portfolio ADD COLUMN sigilo DOUBLE")
 
     def _run(self, sql: str, params: list[object] | None = None) -> list[tuple[object, ...]]:
         """Executa e consome o resultado (o DuckDB 2 exige isso antes do próximo comando)."""
