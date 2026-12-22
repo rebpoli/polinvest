@@ -93,6 +93,7 @@ class MainWindow(QMainWindow):
             presets=self.settings.chart_presets,
             enable_yahoo=lambda: self.settings.enable_yahoo,
         )
+        self.data_page.update_finished.connect(lambda _m, _f: self.workspace.reload_after_update())
         self.overview = OverviewPage(db_path, enable_yahoo=lambda: self.settings.enable_yahoo)
         self.funds = FundsPage(db_path)
         # provedor opcional Yahoo: o botão fica na sessão Status (e no painel Mercado hoje)

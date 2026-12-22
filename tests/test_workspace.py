@@ -282,3 +282,26 @@ def test_monthly_contributions_toggle(qtbot: QtBot) -> None:
     # presets antigos (sem os campos) continuam valendo, com aportes desligados
     old = Preset.from_dict({"name": "velho", "keys": ["IBOV"]})
     assert old.contributions is False and old.contribution_amount == 1000.0
+
+
+def test_waits_for_series_still_loading_and_retries(qtbot: QtBot) -> None:
+    """Base ainda carregando (1ª execução): não é falha; aparece sozinho depois da carga."""
+    from polinvest.gui.workspace import WAITING, ChartWorkspace
+    from polinvest.market.history import MissingSeries
+
+    ready: set[str] = set()
+
+    def loader(k: str):  # type: ignore[no-untyped-def]
+        if k not in ready:
+            raise MissingSeries(f"série {k} ainda não está na base local")
+        return _item(k)
+
+    ws = ChartWorkspace(None, loader=loader)
+    qtbot.addWidget(ws)
+    ws.add_key("IBOV")
+    qtbot.waitUntil(lambda: ws.errors.get("IBOV") == WAITING, timeout=3000)
+    assert "aguardando" in ws.note.text()
+    ready.add("IBOV")
+    ws.reload_after_update()
+    qtbot.waitUntil(lambda: "IBOV" in ws.items, timeout=3000)
+    assert "IBOV" not in ws.errors

@@ -60,6 +60,8 @@ from polinvest.market.items import Item, load_item
 from polinvest.quotes.catalog import INDICATORS
 
 DAY = 86_400.0
+WAITING = "aguardando a carga da base (aparece sozinho quando a série chegar)"
+
 PALETTE = ["#58a6ff", "#f0883e", "#3fb950", "#d2a8ff", "#ff7b72", "#e3b341", "#39c5cf",
            "#f778ba", "#a5d6ff", "#7ee787", "#ffa657", "#bc8cff"]  # fmt: skip
 
@@ -680,8 +682,13 @@ class ChartWorkspace(QWidget):
         self.note.setText(f"Carregando {label_of(key)}…")
         loader = self._loader
 
-        def task(_progress: Callable[[str], None]) -> Item:
-            return loader(key)
+        def task(_progress: Callable[[str], None]) -> Item | str:
+            try:
+                return loader(key)
+            except LookupError as exc:
+                if "ainda não está na base" in str(exc):
+                    return WAITING  # carga da base em andamento: tenta de novo ao fim dela
+                raise
 
         job = workers.Job(task, f"carregando {label_of(key)}")
         job.signals.done.connect(lambda item, k=key: self._loaded(k, item))
@@ -693,7 +700,16 @@ class ChartWorkspace(QWidget):
         if isinstance(item, Item):
             self.items[key] = item
             self.errors.pop(key, None)
+        elif item == WAITING:
+            self.errors[key] = WAITING
         self.redraw()
+
+    def reload_after_update(self) -> None:
+        """Depois de uma atualização da base: recarrega as séries do gráfico — as que faltavam e
+        as mostradas por substituto (ex.: BOVA11 pelo Ibovespa até as cotações da B3 chegarem,
+        sem candles)."""
+        for key in [k for k in self.keys if k not in self._pending]:
+            self._load(key)
 
     def _failed(self, key: str, message: str) -> None:
         self._pending.discard(key)

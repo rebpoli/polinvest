@@ -340,3 +340,12 @@ def test_live_today_not_spliced_into_substitute_series() -> None:
     # escala incompatível também é recusada mesmo num ativo da B3
     b3 = History(HistorySpec("XPTO3", "XPTO3", "b3", "XPTO3.SA", "BRL", True), index_frame, "x")
     assert len(with_live_today("XPTO3", b3, fetch=lambda _s: today).frame) == 1
+
+
+def test_etf_missing_names_the_etf_not_the_index(tmp_path: Path) -> None:
+    """1ª carga: sem cotações do BOVA11 e sem IBOV, o erro fala do BOVA11 (o que falta)."""
+    from polinvest.market.history import MissingSeries, load_history
+
+    with DataStore(tmp_path / "t.duckdb") as store, pytest.raises(MissingSeries) as exc:
+        load_history("BOVA11", store, refresh=False)
+    assert exc.value.series_id == "BOVA11"

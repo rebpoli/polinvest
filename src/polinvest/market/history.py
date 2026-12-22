@@ -391,7 +391,12 @@ def _load_history(
                 f"mostrando o índice {spec.fallback_local}, que o ETF replica (sem taxas nem "
                 f"diferenças de preço); para o preço do ETF, ative o Yahoo"
             )
-            return History(local, _from_local(store, local), "base local (índice replicado)", note)
+            try:
+                frame = _from_local(store, local)
+            except MissingSeries:
+                # nem o ETF (COTAHIST) nem o índice chegaram ainda: o que falta é o próprio ETF
+                raise MissingSeries(key) from None
+            return History(local, frame, "base local (índice replicado)", note)
         raise ProviderDisabled(
             f"{spec.label} vem do provedor opcional Yahoo: ative-o no painel 'Mercado hoje'."
         )
