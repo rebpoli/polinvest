@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -281,6 +281,7 @@ def run_regulation_robot(
     workers: int = REG_WORKERS,
     stop: Callable[[], bool] = lambda: False,
     client: cvm_docs.CvmDocsClient | None = None,
+    only: Collection[str] | None = None,
 ) -> dict[str, int]:
     """Robô dos regulamentos com ``workers`` leitores em paralelo, que dividem um cliente só (o
     ritmo dos pedidos à CVM é comum e se ajusta às respostas). O banco só é aberto para escolher
@@ -294,7 +295,7 @@ def run_regulation_robot(
         say("Regulamentos não lidos — instale poppler-utils (pdftotext)")
         return stats
     with open_store() as store:
-        todo = store.regdoc_candidates(batch, prefer=_user_funds(store.path.parent))
+        todo = store.regdoc_candidates(batch, prefer=_user_funds(store.path.parent), only=only)
         known = {c: store.regdoc_names(c) for c in todo}
         summary = store.system_summary()
     base = summary.get("reg_checked")
@@ -370,6 +371,13 @@ def _user_funds(data_dir: Path) -> set[str]:
         return PortfolioLibrary(data_dir / FILE_NAME).fund_ids()
     except Exception:  # o arquivo é do usuário: se não der para ler, segue a ordem normal
         return set()
+
+
+def regulation_interest(store: DataStore) -> set[str]:
+    """Fundos de interesse para o robô em modo padrão: os das carteiras e universos do usuário e
+    os que já tiveram o regulamento baixado (para revê-los a cada 120 dias)."""
+    read = {str(r[0]) for r in store._run("SELECT fund_id FROM fund_regdoc")}
+    return {x.split("-")[0] for x in _user_funds(store.path.parent)} | read
 
 
 def _reg_head(checked: int, active: object, done: int, elapsed: float) -> str:
@@ -802,13 +810,14 @@ def run_regulation_loop(
     *,
     stop: Callable[[], bool] = lambda: False,
     on_round: Callable[[], None] = lambda: None,
+    only: Collection[str] | None = None,
 ) -> dict[str, int]:
     """Lotes do robô até não haver mais o que ler (ou ``stop``); depois de cada lote recalcula a
-    taxa total e as notas dos fundos."""
+    taxa total e as notas dos fundos. ``only``: só estes fundos (os de interesse do usuário)."""
     total: dict[str, int] = {}
     while not stop():
         stats = run_regulation_robot(
-            lambda: DataStore(db_path), say, budget_s=3600, batch=REG_ROUND, stop=stop
+            lambda: DataStore(db_path), say, budget_s=3600, batch=REG_ROUND, stop=stop, only=only
         )
         for k, v in stats.items():
             total[k] = total.get(k, 0) + v

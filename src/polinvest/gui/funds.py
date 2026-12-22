@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -68,6 +69,10 @@ from polinvest.market.fund_rating import (
 )
 from polinvest.market.fund_style import SHORT as BENCH_SHORT
 from polinvest.market.items import FUND_PREFIX
+
+REG_LABEL = "Baixar regulamentos"
+REG_WARN = 200  # acima disso, pede confirmação (demora: a CVM limita o ritmo)
+REG_PER_MIN = 25  # ritmo médio medido do robô
 
 CREDIT_HINT = {
     "Soberano": "Renda fixa quase toda em títulos públicos e compromissadas lastreadas neles.",
@@ -907,15 +912,16 @@ class FundsPage(QWidget):
         self.update_btn.clicked.connect(lambda: self.update_requested.emit(["FUNDOS"]))
         head.addWidget(self.update_btn)
         self.reg_btn = icons.button(
-            "Ler regulamentos",
+            REG_LABEL,
             "doc",
-            "Robô de regulamentos (taxas)",
-            "Lê na CVM o anexo/regulamento vigente de cada fundo e extrai as taxas (adm., gestão, "
-            "global, máxima, performance, se já inclui a dos fundos investidos). Roda em segundo "
-            f"plano com {REG_WORKERS} leitores em paralelo, sem travar a tela, num ritmo que se "
-            "ajusta à resposta da CVM; a lista se atualiza a cada lote. Clique de novo para parar.",
-            "Começa pelos fundos sem taxa e pelos que investem em outros fundos. Os já lidos só "
-            "são revistos após 120 dias ou se o regulamento mudar.",
+            "Regulamentos dos fundos filtrados (taxas)",
+            "Baixa da CVM o anexo/regulamento vigente só dos fundos que estão no filtro (todos os "
+            "que passam no filtro, não só as linhas visíveis) e extrai as taxas (adm., gestão, "
+            "global, máxima, performance, se já inclui a dos fundos investidos). Filtre os fundos "
+            "de interesse e clique; pode repetir com outros filtros. Roda em segundo plano com "
+            f"{REG_WORKERS} leitores; clique de novo para parar.",
+            f"A CVM limita o ritmo (~{REG_PER_MIN} fundos/min): acima de {REG_WARN} fundos o app "
+            "pede confirmação. Os já lidos só são revistos após 120 dias.",
         )
         self.reg_btn.clicked.connect(self.toggle_regulations)
         self._reg_stop = False
@@ -1036,12 +1042,50 @@ class FundsPage(QWidget):
         job.signals.failed.connect(lambda m: self.status.setText(f"Falha: {m}"))
         workers.start(job)
 
+    def filtered_fund_ids(self) -> list[str]:
+        """Todos os fundos que passam no filtro atual (não só as linhas mostradas)."""
+        if self.all.empty:
+            return []
+        if self.peer_of is not None:
+            df = self.model.df
+        else:
+            classe = self.classe.currentText() if self.classe.currentIndex() > 0 else ""
+            df = filter_funds(
+                self.all, self.search.text(), classe, self.publico.currentText(),
+                PL_OPTIONS[self.min_pl.currentIndex()][1], self.lamina_only.isChecked(),
+                self.quick.selected(),
+            )  # fmt: skip
+        return [str(x) for x in df["fund_id"]] if "fund_id" in df else []
+
     def toggle_regulations(self) -> None:
         if self._reg_running:
             self._reg_stop = True
             self.reg_btn.setText("Parando…")
             self.reg_btn.setEnabled(False)
             return
+        ids = self.filtered_fund_ids()
+        if not ids:
+            self.message.emit("Nenhum fundo no filtro.")
+            return
+        with DataStore(self._db_path) as store:
+            todo = store.regdoc_candidates(len(ids) + 1, only=ids)
+        if not todo:
+            self.message.emit(
+                f"Os {len(ids)} fundos do filtro já têm o regulamento lido há menos de 120 dias."
+            )
+            return
+        if len(todo) > REG_WARN:
+            minutes = max(1, round(len(todo) / REG_PER_MIN))
+            when = f"{minutes} min" if minutes < 90 else f"{minutes / 60:.1f} h".replace(".", ",")
+            ans = QMessageBox.question(
+                self,
+                "Baixar regulamentos",
+                f"Baixar o regulamento de {len(todo)} fundos leva cerca de {when} (a CVM limita "
+                f"o ritmo a ~{REG_PER_MIN} fundos/min). Dá para parar a qualquer momento; o que "
+                "já foi lido fica gravado.\n\nContinuar?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         db_path = self._db_path
         from polinvest.data.update import RegLock
 
@@ -1063,7 +1107,8 @@ class FundsPage(QWidget):
 
             try:
                 return run_regulation_loop(db_path, progress, stop=lambda: self._reg_stop,
-                                           on_round=lambda: progress(REFRESH_MARK))  # fmt: skip
+                                           on_round=lambda: progress(REFRESH_MARK),
+                                           only=todo)  # fmt: skip
             finally:
                 lock.release()
 
@@ -1083,12 +1128,12 @@ class FundsPage(QWidget):
         self._reg_running = False
         self.reg_running.emit(False)
         self.reg_btn.setEnabled(True)
-        self.reg_btn.setText("Ler regulamentos")
+        self.reg_btn.setText(REG_LABEL)
         n = sum(stats.values()) if isinstance(stats, dict) else 0
         ok = stats.get("ok", 0) if isinstance(stats, dict) else 0
         self.message.emit(
             f"Regulamentos: {n} consultados, {ok} com taxa lida"
-            if n else "Regulamentos: nada novo para ler (todos lidos há menos de 120 dias)"
+            if n else "Regulamentos: nada novo para ler (lidos há menos de 120 dias)"
         )  # fmt: skip
         self.refresh()
 

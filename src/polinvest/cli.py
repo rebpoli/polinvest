@@ -72,9 +72,19 @@ def _cmd_data_regulations(args: argparse.Namespace) -> int:
         print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
 
     say(f"Base: {db} — Ctrl+C para parar (o que já foi lido fica gravado)")
+    if not args.todos:
+        say("Só os fundos de interesse: os das carteiras e universos e os já baixados "
+            "(use --todos para todos os fundos; leva horas).")  # fmt: skip
     try:
         while True:
-            stats = run_regulation_loop(None, say)
+            only = None
+            if not args.todos:
+                from polinvest.data.store import DataStore
+                from polinvest.data.update import regulation_interest
+
+                with DataStore(db) as store:
+                    only = regulation_interest(store)
+            stats = run_regulation_loop(None, say, only=only)
             n, ok = sum(stats.values()), stats.get("ok", 0)
             say(f"Rodada completa: {n} fundos consultados, {ok} com taxa lida."
                 if n else "Nada novo para ler (todos lidos há menos de 120 dias).")  # fmt: skip
@@ -220,6 +230,9 @@ def build_parser() -> argparse.ArgumentParser:
         "regulamentos",
         help="robô que lê na CVM os regulamentos dos fundos (taxas), fora do app",
     )
+    rg.add_argument("--todos", action="store_true",
+                    help="todos os fundos ativos (padrão: só os das carteiras/universos e os já "
+                    "baixados; os demais se pedem na aba Fundos)")  # fmt: skip
     rg.add_argument("--continuo", action="store_true",
                     help="não termina: depois de ler tudo, verifica de novo a cada --intervalo")  # fmt: skip
     rg.add_argument("--intervalo", type=float, default=6.0, metavar="HORAS",

@@ -196,6 +196,9 @@ def test_candidates_prefer_user_funds(tmp_path: Path) -> None:
             )
         assert st.regdoc_candidates(10) == ["111", "222", "333"]  # maior PL primeiro
         assert st.regdoc_candidates(10, prefer={"333"}) == ["333", "111", "222"]
+        # só os de interesse (aceita o id com sufixo de classe)
+        assert st.regdoc_candidates(10, only=["222-X", "333"]) == ["222", "333"]
+        assert st.regdoc_candidates(10, only=[]) == []
 
     lib = PortfolioLibrary(tmp_path / "carteiras.json")
     lib.put(SavedPortfolio("Minha", [Holding("FI:333", 0.5), Holding("CDI", 0.5)]))

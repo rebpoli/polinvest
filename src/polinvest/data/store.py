@@ -759,11 +759,16 @@ class DataStore:
         )
 
     def regdoc_candidates(
-        self, limit: int, recheck_days: int = 120, prefer: Iterable[str] = ()
+        self,
+        limit: int,
+        recheck_days: int = 120,
+        prefer: Iterable[str] = (),
+        only: Iterable[str] | None = None,
     ) -> list[str]:
         """Fundos (CNPJ da classe) a consultar: nunca consultados ou vencidos; primeiro os de
         ``prefer`` (os das carteiras e universos do usuário), depois os sem taxa, os que investem
-        em outros fundos e os maiores."""
+        em outros fundos e os maiores. ``only``: só entre estes (CNPJ, com ou sem sufixo)."""
+        only_ids = None if only is None else sorted({str(x).split("-")[0] for x in only})
         rows = self._run(
             f"""
             WITH f AS (
@@ -776,13 +781,14 @@ class DataStore:
             ), fic AS (SELECT DISTINCT fund_id AS id FROM cda_positions WHERE bucket = 'FUNDO')
             SELECT f.id FROM f
             LEFT JOIN fund_regdoc r ON r.fund_id = f.id
-            WHERE r.checked_at IS NULL OR r.checked_at < now() - INTERVAL {int(recheck_days)} DAY
+            WHERE (r.checked_at IS NULL OR r.checked_at < now() - INTERVAL {int(recheck_days)} DAY)
+              AND (?::VARCHAR[] IS NULL OR list_contains(?::VARCHAR[], f.id))
             ORDER BY NOT list_contains(?::VARCHAR[], f.id), (f.id IN (SELECT id FROM fees)),
                      (f.id NOT IN (SELECT id FROM fic)), r.checked_at NULLS FIRST,
                      f.pl DESC NULLS LAST
             LIMIT {int(limit)}
             """,
-            [sorted(set(prefer))],
+            [only_ids, only_ids, sorted(set(prefer))],
         )
         return [str(r[0]) for r in rows]
 
