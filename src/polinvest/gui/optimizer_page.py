@@ -917,6 +917,7 @@ class OptimizerPage(QWidget):
             return
         panel, res = out
         self.panel, self.result = panel, res
+        self._sync_windows()
         bands = self._job_bands
         self.progress_label.setText("Interrompida." if res.cancelled else "Pronto.")
         self._show_result(res, bands)
@@ -1139,6 +1140,38 @@ class OptimizerPage(QWidget):
             return replace(b, potential=(float(p), float(p)), vol=(float(v), float(v)))
         return b
 
+    def _history_info(self) -> tuple[float, str]:
+        """Anos do histórico comum do painel e o ativo que começa por último (o que o limita)."""
+        panel = self.panel
+        if panel is None or len(panel.returns) == 0:
+            return 0.0, ""
+        years = len(panel.returns) / panel.periods_per_year
+        starts = getattr(panel, "starts", {}) or {}
+        cols = [c for c in panel.returns.columns if c in starts]
+        if not cols:
+            return years, ""
+        key = max(cols, key=lambda c: pd.Timestamp(starts[c]))
+        label = (getattr(panel, "labels", {}) or {}).get(key, key)
+        return years, f"{label} (dados desde {pd.Timestamp(starts[key]):%m/%Y})"
+
+    def _sync_windows(self) -> None:
+        """Desabilita as janelas maiores que o histórico comum; escolhe a maior que cabe."""
+        years, limit = self._history_info()
+        model = self.window_combo.model()
+        best = 0
+        for i in range(self.window_combo.count()):
+            ok = int(self.window_combo.itemData(i)) <= years + 1e-9
+            item = model.item(i) if hasattr(model, "item") else None
+            if item is not None:
+                item.setEnabled(ok)
+                item.setToolTip("" if ok else f"O histórico comum tem só {fmt.num(years, 1)} anos"
+                                + (f"; limitado por {limit}." if limit else "."))  # fmt: skip
+            if ok:
+                best = i
+        cur = self.window_combo.currentIndex()
+        if cur < 0 or int(self.window_combo.itemData(cur)) > years + 1e-9:
+            self.window_combo.setCurrentIndex(best)
+
     def _draw_spaghetti(self) -> None:
         p = self.spaghetti
         p.clear()
@@ -1156,8 +1189,14 @@ class OptimizerPage(QWidget):
             return
         self.spaghetti_title.setText(f"<b>Janelas sobre o cone</b> — {row['name']}")
         if paths.shape[1] == 0:
+            have, limit = self._history_info()
             self.spaghetti_note.setText(
-                f"Dados insuficientes: o histórico comum não tem {years} anos completos."
+                f"Sem janelas de {years} anos: o histórico comum dos ativos do universo tem "
+                f"{fmt.num(have, 1)} anos"
+                + (f", limitado por {limit}" if limit else "")
+                + ". Para janelas longas, use um universo com ativos de histórico longo (CDI, "
+                'Ibovespa, IPCA, dólar, ETFs alongados pelo índice) ou suba o "Histórico mín.", '
+                "que tira do grid os ativos com menos anos. Fundos da CVM têm dados só desde 2015."
             )
             return
         t = paths.index.to_numpy(float)
