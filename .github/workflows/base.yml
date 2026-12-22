@@ -22,10 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 330
     env:
-      POLINVEST_DATA_DIR: ${{ runner.temp }}/polinvest
       GH_TOKEN: ${{ github.token }}
       TAG: base-dados
     steps:
+      - name: Pasta de dados
+        # o contexto runner não existe no env do job, só nos passos
+        run: echo "POLINVEST_DATA_DIR=$RUNNER_TEMP/polinvest" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -33,7 +35,7 @@ jobs:
       - name: Instalar
         run: pip install .
       - name: Partir da base da semana anterior
-        run: polinvest data base-instalar || echo "sem base anterior: monta do zero"
+        run: polinvest data base-instalar || echo "sem base anterior, monta do zero"
       - name: Atualizar e montar a base pronta
         run: polinvest data base-construir --saida out
       - name: Publicar (arquivo primeiro, manifesto depois)
